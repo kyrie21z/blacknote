@@ -130,3 +130,71 @@ test('extractPlainSummary truncates to maxLen with ellipsis', () => {
   assert.equal(extractPlainSummary('short', 140), 'short');
   assert.equal(extractPlainSummary('abcdef', 3), 'ab…');
 });
+
+test('extractPlainSummary preserves # in language names while stripping ATX headings', () => {
+  assert.equal(extractPlainSummary('# 标题 ##'), '标题');
+  assert.equal(extractPlainSummary('# C# 与 F# 入门 ##'), 'C# 与 F# 入门');
+  assert.equal(extractPlainSummary('# C#'), 'C#');
+  assert.equal(extractPlainSummary('学习 C# 和 F# 语言'), '学习 C# 和 F# 语言');
+  assert.equal(extractPlainSummary('> # 引用标题 ##'), '引用标题');
+  assert.equal(extractPlainSummary('# foo# ##'), 'foo#');
+});
+
+test('extractPlainSummary preserves snake_case identifiers in prose', () => {
+  assert.equal(extractPlainSummary('foo_bar_baz'), 'foo_bar_baz');
+  assert.equal(
+    extractPlainSummary('foo_bar_baz 和 alpha_beta'),
+    'foo_bar_baz 和 alpha_beta'
+  );
+  assert.equal(
+    extractPlainSummary('调用 epoll_create1(0) 与 head_dim、d_k'),
+    '调用 epoll_create1(0) 与 head_dim、d_k'
+  );
+  assert.equal(
+    extractPlainSummary('保留 foo_bar_baz，但剥离 _斜体_ 和 alpha_beta'),
+    '保留 foo_bar_baz，但剥离 斜体 和 alpha_beta'
+  );
+});
+
+test('extractPlainSummary protects inline code and fenced code block contents', () => {
+  assert.equal(extractPlainSummary('`foo_bar_baz`'), 'foo_bar_baz');
+  assert.equal(
+    extractPlainSummary('使用 `foo_bar_baz`、`C#` 和 `_raw_`'),
+    '使用 foo_bar_baz、C# 和 _raw_'
+  );
+  assert.equal(extractPlainSummary('`# literal ##` 和 `**keep**`'), '# literal ## 和 **keep**');
+  assert.equal(
+    extractPlainSummary('```python\ndef foo_bar_baz(x):\n    return x * 2 # calc ~~raw~~\n```'),
+    'def foo_bar_baz(x): return x * 2 # calc ~~raw~~'
+  );
+  assert.equal(
+    extractPlainSummary('```js\nconst a = foo_bar_baz;'),
+    'const a = foo_bar_baz;'
+  );
+  assert.equal(
+    extractPlainSummary('```py\nprint("foo_bar_baz")\n```'),
+    'print("foo_bar_baz")'
+  );
+});
+
+test('extractPlainSummary strips paired emphasis and strikethrough syntax markers', () => {
+  assert.equal(
+    extractPlainSummary('**粗体** __粗体__ *斜体* _斜体_ ~~删除~~'),
+    '粗体 粗体 斜体 斜体 删除'
+  );
+  assert.equal(
+    extractPlainSummary('中文_斜体_中文，还有中文__粗体__中文。'),
+    '中文斜体中文，还有中文粗体中文。'
+  );
+  assert.equal(
+    extractPlainSummary('(_斜体_)与（__粗体__）'),
+    '(斜体)与（粗体）'
+  );
+  assert.equal(
+    extractPlainSummary('**a** **b** _c_ _d_ *e* *f* ~~g~~ ~~h~~'),
+    'a b c d e f g h'
+  );
+  assert.equal(extractPlainSummary('_a_**b** 和 **c**_d_'), 'ab 和 cd');
+  assert.equal(extractPlainSummary('***粗斜体*** 和 ___粗斜体___'), '粗斜体 和 粗斜体');
+  assert.equal(extractPlainSummary('2 * 3 * 4'), '2 * 3 * 4');
+});

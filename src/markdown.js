@@ -170,10 +170,22 @@ export function renderMarkdown(markdown) {
 }
 
 const FENCED_BLOCK_RE = /^ {0,3}```[^\n]*\n([\s\S]*?)^ {0,3}```\s*$/gm;
+const INLINE_CODE_RE = /(`+)([\s\S]*?)\1/g;
 
 export function extractPlainSummary(markdown, maxLen = 140) {
   const limit = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : 140;
   let text = String(markdown ?? '').replace(/\r\n?/g, '\n');
+
+  let sentinel = '\u0000';
+  while (text.includes(sentinel)) {
+    sentinel += '\u0000';
+  }
+  const protectedSegments = [];
+  const protect = (value) => {
+    const token = `${sentinel}${protectedSegments.length}${sentinel}`;
+    protectedSegments.push(value);
+    return token;
+  };
 
   // Keep a brief code snippet without fence markers or excessive formatting.
   text = text.replace(FENCED_BLOCK_RE, (_full, code) => {
@@ -184,20 +196,32 @@ export function extractPlainSummary(markdown, maxLen = 140) {
       .slice(0, 2)
       .join(' ')
       .slice(0, 60);
-    return snippet ? ` ${snippet} ` : ' ';
+    return snippet ? ` ${protect(snippet)} ` : ' ';
   });
   // Unclosed fence: remove the marker line.
   text = text.replace(/^ {0,3}```[^\n]*$/gm, ' ');
 
+  // Protect inline code content before stripping markdown syntax.
+  text = text.replace(INLINE_CODE_RE, (_full, _ticks, code) => protect(code));
+
   text = text
     .replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g, '$1')
-    .replace(/^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/gm, ' ')
-    .replace(/^ {0,3}#{1,6}\s+/gm, '')
     .replace(/^ {0,3}>\s?/gm, '')
+    .replace(/^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/gm, ' ')
+    .replace(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+[ \t]*)?$/gm, '$1')
     .replace(/^ {0,3}(?:[-*+]\s+|\d+\.\s+)/gm, '')
-    .replace(/(\*\*|__|~~|\*|_|`|#)/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/(^|[^A-Za-z0-9_])__(\S(?:[^\n]*?\S)??)__(?![A-Za-z0-9_])/g, '$1$2')
+    .replace(/(^|[^A-Za-z0-9_])_(\S(?:[^\n]*?\S)??)_(?![A-Za-z0-9_])/g, '$1$2')
+    .replace(/\*\*(\S(?:[^\n]*?\S)??)\*\*/g, '$1')
+    .replace(/~~(\S(?:[^\n]*?\S)??)~~/g, '$1')
+    .replace(/\*(\S(?:[^\n]*?\S)??)\*/g, '$1');
+
+  if (protectedSegments.length > 0) {
+    const tokenRe = new RegExp(`${sentinel}(\\d+)${sentinel}`, 'g');
+    text = text.replace(tokenRe, (_full, idx) => protectedSegments[Number(idx)]);
+  }
+
+  text = text.replace(/\s+/g, ' ').trim();
 
   if (text.length <= limit) return text;
   if (limit === 0) return '';
