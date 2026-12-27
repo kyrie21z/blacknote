@@ -358,23 +358,31 @@ function bindCopyButton(button, codeEl, defaultLabel) {
   button.setAttribute('data-copy-bound', 'true');
   button.addEventListener('click', async () => {
     const codeText = codeEl.textContent || '';
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
         await navigator.clipboard.writeText(codeText);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = codeText;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      const textarea = document.createElement('textarea');
+      textarea.value = codeText;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      try {
         document.body.appendChild(textarea);
         textarea.select();
-        document.execCommand('copy');
+        copied = Boolean(document.execCommand('copy'));
+      } catch (_) {
+        copied = false;
+      } finally {
         textarea.remove();
       }
-      button.textContent = '已复制';
-    } catch (_) {
-      button.textContent = '复制失败';
     }
+    button.textContent = copied ? '已复制' : '复制失败';
     clearTimeout(button._copyResetTimer);
     button._copyResetTimer = setTimeout(() => { button.textContent = defaultLabel; }, 1600);
   });
