@@ -500,3 +500,42 @@ test('malformed JSON and oversized bodies are handled cleanly', async (t) => {
   });
   assert.equal(tooBig.status, 413);
 });
+
+test('HEAD / and HEAD /api/health preserve headers with empty bodies alongside GET baselines', async (t) => {
+  const ctx = await withApp(t);
+  fs.mkdirSync(ctx.publicDir, { recursive: true });
+  const html = '<h1>blacknote</h1>';
+  fs.writeFileSync(path.join(ctx.publicDir, 'index.html'), html);
+
+  const headRoot = await ctx.req('HEAD', '/');
+  assert.equal(headRoot.status, 200);
+  assert.equal(headRoot.text, '');
+  assert.equal(headRoot.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(headRoot.headers.get('cache-control'), 'no-cache');
+
+  const getRoot = await ctx.get('/');
+  assert.equal(getRoot.status, 200);
+  assert.equal(getRoot.text, html);
+  assert.equal(getRoot.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(getRoot.headers.get('cache-control'), 'no-cache');
+
+  const headHealth = await ctx.req('HEAD', '/api/health');
+  assert.equal(headHealth.status, 200);
+  assert.equal(headHealth.text, '');
+  assert.equal(headHealth.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.equal(headHealth.headers.get('cache-control'), 'no-store');
+
+  const getHealth = await ctx.get('/api/health');
+  assert.equal(getHealth.status, 200);
+  assert.deepEqual(getHealth.body, { ok: true });
+  assert.equal(getHealth.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.equal(getHealth.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(headHealth.setCookies, getHealth.setCookies);
+
+  const unknownApi = await ctx.req('HEAD', '/api/unknown');
+  assert.equal(unknownApi.status, 404);
+  assert.equal(unknownApi.text, '');
+
+  const disallowedStatic = await ctx.post('/', {});
+  assert.equal(disallowedStatic.status, 405);
+});

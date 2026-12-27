@@ -49,6 +49,10 @@ function sendJson(res, status, payload, cookies = []) {
   };
   if (cookies.length) headers['Set-Cookie'] = cookies;
   res.writeHead(status, headers);
+  if (res.req?.method === 'HEAD') {
+    res.end();
+    return;
+  }
   res.end(JSON.stringify(payload));
 }
 
@@ -120,6 +124,10 @@ function serveStaticFile(res, filePath) {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
     'Cache-Control': 'no-cache',
   });
+  if (res.req?.method === 'HEAD') {
+    res.end();
+    return;
+  }
   res.end(content);
 }
 
@@ -175,7 +183,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/health') {
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/api/health') {
         sendJson(res, 200, { ok: true }, newCookies);
         return;
       }
@@ -495,7 +503,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         return;
       }
 
-      if (method !== 'GET') {
+      if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { error: '不支持的请求方法' }, newCookies);
         return;
       }
