@@ -1,4 +1,4 @@
-import { renderMarkdown, extractPlainSummary, escapeHtml } from '/shared/markdown.js';
+import { renderMarkdown, extractPlainSummary, escapeHtml, estimateReadingTime, formatReadingTime } from '/shared/markdown.js';
 
 const PRESET_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers'];
 const RECOMMENDED_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers', 'PyTorch', 'Distributed', 'Compiler', 'CUDA'];
@@ -58,6 +58,13 @@ function formatTime(iso) {
   if (Number.isNaN(date.getTime())) return '';
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function getNoteReadingTimeText(note) {
+  const content = note && typeof note.content === 'string' && note.content.trim()
+    ? note.content
+    : (note && note.summary) || '';
+  return formatReadingTime(estimateReadingTime(content));
 }
 
 function heartSvg() {
@@ -293,6 +300,7 @@ function renderCard(note) {
 
   const liked = Boolean(note.liked);
   const summary = safeText(extractPlainSummary(note.summary || note.content || ''));
+  const readingTime = safeText(getNoteReadingTimeText(note));
   const count = Math.max(0, Number(note.likeCount) || 0);
 
   return (
@@ -305,6 +313,8 @@ function renderCard(note) {
     `<span class="card-author">@${safeText(note.authorUsername)}</span>` +
     '<span class="meta-dot" aria-hidden="true">·</span>' +
     `<time class="card-time">${formatTime(note.createdAt)}</time>` +
+    '<span class="meta-dot" aria-hidden="true">·</span>' +
+    `<span class="card-reading-time" data-testid="card-reading-time">${readingTime}</span>` +
     '</div>' +
     `<button class="like-btn" type="button" data-testid="card-like-btn" aria-pressed="${liked}" aria-label="${liked ? '取消点赞' : '点赞'}">` +
     `${heartSvg()}<span class="like-count">${count}</span>` +
@@ -425,6 +435,7 @@ function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
   const timeEl = $('detail-time');
+  const readingTimeEl = $('detail-reading-time');
   const tagsEl = $('detail-tags');
   const bodyEl = $('detail-body');
   const likeBtn = $('detail-like-btn');
@@ -433,6 +444,7 @@ function renderDetail(note, loading = false) {
     titleEl.textContent = '';
     authorEl.textContent = '';
     timeEl.textContent = '';
+    readingTimeEl.textContent = '';
     tagsEl.innerHTML = '';
     bodyEl.innerHTML = loading ? '<p class="detail-loading">加载笔记中...</p>' : '<p class="detail-loading">无法加载该笔记</p>';
     syncLikeButton(likeBtn, false, 0);
@@ -442,6 +454,7 @@ function renderDetail(note, loading = false) {
   titleEl.textContent = note.title || '';
   authorEl.textContent = `@${note.authorUsername || ''}`;
   timeEl.textContent = formatTime(note.createdAt);
+  readingTimeEl.textContent = getNoteReadingTimeText(note);
   const activeLower = state.activeTag.toLowerCase();
   const detailTags = Array.isArray(note.tags) ? note.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
   tagsEl.innerHTML = detailTags.map((tag) => {
@@ -822,6 +835,51 @@ async function submitCompose(event) {
   }
 }
 
+/* ---------- Keyboard Shortcuts ---------- */
+function isEditableTarget(target) {
+  if (!target) return false;
+  const tagName = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+  if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+    return true;
+  }
+  if (target.isContentEditable === true) {
+    return true;
+  }
+  const hasEditableAttr = (el) => {
+    if (!el || typeof el.getAttribute !== 'function') return false;
+    const raw = el.getAttribute('contenteditable');
+    if (raw === null || raw === undefined) return false;
+    const value = String(raw).toLowerCase();
+    return value === '' || value === 'true' || value === 'plaintext-only';
+  };
+  if (hasEditableAttr(target)) {
+    return true;
+  }
+  if (typeof target.closest === 'function') {
+    const editableAncestor = target.closest('[contenteditable]');
+    if (editableAncestor && hasEditableAttr(editableAncestor)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveGlobalKeyAction(event, activeModal) {
+  if (!event) return null;
+  if (event.key === 'Escape') {
+    return activeModal ? 'close-modal' : null;
+  }
+  if (event.key === '/') {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
+      return null;
+    }
+    if (activeModal) return null;
+    if (isEditableTarget(event.target)) return null;
+    return 'focus-search';
+  }
+  return null;
+}
+
 /* ---------- Static Event Bindings ---------- */
 function bindStaticListeners() {
   $('brand-home').addEventListener('click', (e) => {
@@ -944,9 +1002,13 @@ function bindStaticListeners() {
   $('compose-form').addEventListener('submit', submitCompose);
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.activeModal) {
+    const action = resolveGlobalKeyAction(e, state.activeModal);
+    if (action === 'close-modal') {
       e.preventDefault();
       closeModal();
+    } else if (action === 'focus-search') {
+      e.preventDefault();
+      els.searchInput.focus();
     }
   });
 }

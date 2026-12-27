@@ -171,9 +171,10 @@ export function renderMarkdown(markdown) {
 
 const FENCED_BLOCK_RE = /^ {0,3}```[^\n]*\n([\s\S]*?)^ {0,3}```\s*$/gm;
 const INLINE_CODE_RE = /(`+)([\s\S]*?)\1/g;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+const WORD_TOKEN_RE = /[A-Za-z0-9]+(?:['’_.-][A-Za-z0-9]+)*[#+]*/g;
 
-export function extractPlainSummary(markdown, maxLen = 140) {
-  const limit = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : 140;
+function markdownToPlainText(markdown, { truncateFences = false } = {}) {
   let text = String(markdown ?? '').replace(/\r\n?/g, '\n');
 
   let sentinel = '\u0000';
@@ -187,15 +188,15 @@ export function extractPlainSummary(markdown, maxLen = 140) {
     return token;
   };
 
-  // Keep a brief code snippet without fence markers or excessive formatting.
+  // Preserve code block content without fence markers; optionally truncate for summaries.
   text = text.replace(FENCED_BLOCK_RE, (_full, code) => {
-    const snippet = code
+    const lines = code
       .split('\n')
       .map((l) => l.trim())
-      .filter(Boolean)
-      .slice(0, 2)
-      .join(' ')
-      .slice(0, 60);
+      .filter(Boolean);
+    const snippet = truncateFences
+      ? lines.slice(0, 2).join(' ').slice(0, 60)
+      : lines.join(' ');
     return snippet ? ` ${protect(snippet)} ` : ' ';
   });
   // Unclosed fence: remove the marker line.
@@ -221,9 +222,34 @@ export function extractPlainSummary(markdown, maxLen = 140) {
     text = text.replace(tokenRe, (_full, idx) => protectedSegments[Number(idx)]);
   }
 
-  text = text.replace(/\s+/g, ' ').trim();
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+export function extractPlainSummary(markdown, maxLen = 140) {
+  const limit = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : 140;
+  const text = markdownToPlainText(markdown, { truncateFences: true });
 
   if (text.length <= limit) return text;
   if (limit === 0) return '';
   return `${text.slice(0, limit - 1)}…`;
+}
+
+export function estimateReadingTime(markdown) {
+  const plain = markdownToPlainText(markdown, { truncateFences: false });
+  if (!plain) return 1;
+
+  const cjkMatches = plain.match(CJK_CHAR_RE);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkText = plain.replace(CJK_CHAR_RE, ' ');
+  const wordMatches = nonCjkText.match(WORD_TOKEN_RE);
+  const wordCount = wordMatches ? wordMatches.length : 0;
+
+  // 300 CJK chars/min + 200 words/min using exact integer numerator/denominator (LCM = 600).
+  return Math.max(1, Math.ceil((cjkCount * 2 + wordCount * 3) / 600));
+}
+
+export function formatReadingTime(minutes) {
+  const parsed = Number(minutes);
+  const normalized = Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 1;
+  return `约 ${normalized} 分钟`;
 }

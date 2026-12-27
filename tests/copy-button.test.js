@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { renderMarkdown, extractPlainSummary, escapeHtml } from '../src/markdown.js';
+import { renderMarkdown, extractPlainSummary, escapeHtml, estimateReadingTime, formatReadingTime } from '../src/markdown.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -125,6 +125,8 @@ function createHarness({ navigator = {}, execCommandImpl = () => true } = {}) {
     renderMarkdown,
     extractPlainSummary,
     escapeHtml,
+    estimateReadingTime,
+    formatReadingTime,
   });
 
   const scriptSource = appSource.replace(
