@@ -19,6 +19,7 @@ import {
 } from './auth.js';
 import { validateAuthInput, validateNoteInput } from './validation.js';
 import { extractPlainSummary } from './markdown.js';
+import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.js';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SHARED_MARKDOWN_PATH = fileURLToPath(new URL('./markdown.js', import.meta.url));
@@ -90,10 +91,6 @@ function readJsonBody(req) {
       resolve({ ok: false, status: 400, error: '读取请求体失败' });
     });
   });
-}
-
-function escapeLike(str) {
-  return str.replace(/[\\%_]/g, '\\$&');
 }
 
 function formatNote(row, tagsForNote, liked) {
@@ -299,7 +296,10 @@ export function createApp({ dbPath, publicDir } = {}) {
 
       if (method === 'GET' && pathname === '/api/notes') {
         const rawSort = String(url.searchParams.get('sort') || 'latest').trim().toLowerCase();
-        const sort = rawSort === 'popular' || rawSort === 'hot' ? rawSort : 'latest';
+        const sort =
+          rawSort === 'popular' || rawSort === 'hot' || rawSort === 'relevant'
+            ? rawSort
+            : 'latest';
         const tag = String(url.searchParams.get('tag') || '').trim();
         const q = String(url.searchParams.get('q') || '').trim();
         const actorKey = sessionUser
@@ -314,6 +314,42 @@ export function createApp({ dbPath, publicDir } = {}) {
           );
           params.push(tag.toLowerCase());
         }
+
+        const tagsByNote = getAllTagsByNote();
+        const likedSet = new Set(selectLikesByActor.all(actorKey).map((r) => r.note_id));
+
+        if (sort === 'relevant' && q) {
+          const parsedQuery = parseQuery(q);
+          if (parsedQuery.tokens.length === 0) {
+            const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY n.created_at DESC, n.id DESC`;
+            const rows = db.prepare(sql).all(...params);
+            const notes = rows.map((row) =>
+              formatNote(row, tagsByNote.get(row.id) || [], likedSet.has(row.id))
+            );
+            sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+            return;
+          }
+
+          const likeFilter = buildSqlLikeFilter(parsedQuery.tokens);
+          if (likeFilter.canPreFilter) {
+            where.push(likeFilter.clause);
+            params.push(...likeFilter.params);
+          }
+
+          const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY n.created_at DESC, n.id DESC`;
+          const rows = db.prepare(sql).all(...params);
+          const candidates = rows.map((row) => ({
+            ...row,
+            tags: tagsByNote.get(row.id) || [],
+          }));
+          const ranked = rankNotes(candidates, q);
+          const notes = ranked.map(({ note }) =>
+            formatNote(note, note.tags, likedSet.has(note.id))
+          );
+          sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+          return;
+        }
+
         if (q) {
           const needle = `%${escapeLike(q.toLowerCase())}%`;
           where.push(
@@ -323,13 +359,11 @@ export function createApp({ dbPath, publicDir } = {}) {
           params.push(needle, needle, needle);
         }
         const orderBy =
-          sort === 'latest'
-            ? 'n.created_at DESC, n.id DESC'
-            : 'n.like_count DESC, n.created_at DESC, n.id DESC';
+          sort === 'popular' || sort === 'hot'
+            ? 'n.like_count DESC, n.created_at DESC, n.id DESC'
+            : 'n.created_at DESC, n.id DESC';
         const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY ${orderBy}`;
         const rows = db.prepare(sql).all(...params);
-        const tagsByNote = getAllTagsByNote();
-        const likedSet = new Set(selectLikesByActor.all(actorKey).map((r) => r.note_id));
         const notes = rows.map((row) =>
           formatNote(row, tagsByNote.get(row.id) || [], likedSet.has(row.id))
         );
