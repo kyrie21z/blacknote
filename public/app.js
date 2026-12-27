@@ -243,7 +243,7 @@ function renderErrorState(message) {
     '<div class="empty-mark">ERROR</div>' +
     `<p class="empty-title">${safeText(message)}</p>` +
     '<p class="empty-desc">请稍后重试。</p>' +
-    '<button class="btn btn-outline" type="button" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
+    '<button class="btn btn-outline" type="button" id="reset-filters-btn" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
     '</div>';
   $('reset-filters-btn').addEventListener('click', resetFilters);
 }
@@ -268,7 +268,7 @@ function renderEmptyState() {
     '<div class="empty-mark">NO RESULTS</div>' +
     `<h2 class="empty-title">${safeText(title)}</h2>` +
     `<p class="empty-desc">${safeText(desc)}</p>` +
-    '<button class="btn btn-outline" type="button" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
+    '<button class="btn btn-outline" type="button" id="reset-filters-btn" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
     '</div>'
   );
 }
@@ -348,41 +348,58 @@ function closeModal() {
   });
   state.activeModal = null;
   state.detailNote = null;
+  state.pendingCompose = false;
   document.body.classList.remove('modal-open');
 }
 
 /* ---------- Code Copy Enhancement ---------- */
+function bindCopyButton(button, codeEl, defaultLabel) {
+  if (!button || !codeEl || button.getAttribute('data-copy-bound') === 'true') return;
+  button.setAttribute('data-copy-bound', 'true');
+  button.addEventListener('click', async () => {
+    const codeText = codeEl.textContent || '';
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(codeText);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = codeText;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+      }
+      button.textContent = '已复制';
+    } catch (_) {
+      button.textContent = '复制失败';
+    }
+    clearTimeout(button._copyResetTimer);
+    button._copyResetTimer = setTimeout(() => { button.textContent = defaultLabel; }, 1600);
+  });
+}
+
 function enhanceCodeBlocks(container) {
+  container.querySelectorAll('.code-block').forEach((block) => {
+    const button = block.querySelector('[data-copy-code]');
+    const pre = block.querySelector('pre');
+    const codeEl = pre ? (pre.querySelector('code') || pre) : null;
+    if (!button || !codeEl) return;
+    if (!button.hasAttribute('aria-label')) button.setAttribute('aria-label', '复制代码');
+    bindCopyButton(button, codeEl, '复制');
+  });
+
   container.querySelectorAll('pre').forEach((pre) => {
+    if (pre.closest('.code-block')) return;
     if (pre.querySelector('.code-copy-btn')) return;
-    const codeEl = pre.querySelector('code');
-    const codeText = (codeEl || pre).textContent || '';
+    const codeEl = pre.querySelector('code') || pre;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'code-copy-btn';
     button.textContent = '复制代码';
     button.setAttribute('aria-label', '复制代码');
-    button.addEventListener('click', async () => {
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(codeText);
-        } else {
-          const textarea = document.createElement('textarea');
-          textarea.value = codeText;
-          textarea.style.position = 'fixed';
-          textarea.style.opacity = '0';
-          document.body.appendChild(textarea);
-          textarea.select();
-          document.execCommand('copy');
-          textarea.remove();
-        }
-        button.textContent = '已复制';
-      } catch (_) {
-        button.textContent = '复制失败';
-      }
-      clearTimeout(button._copyResetTimer);
-      button._copyResetTimer = setTimeout(() => { button.textContent = '复制代码'; }, 1600);
-    });
+    bindCopyButton(button, codeEl, '复制代码');
     pre.appendChild(button);
   });
 }

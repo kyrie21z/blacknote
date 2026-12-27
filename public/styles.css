@@ -639,6 +639,38 @@ a { color: inherit; }
   line-height: 1.5;
 }
 .code-copy-btn:hover { background: var(--white); color: var(--black); border-color: var(--white); }
+.markdown-body .code-block {
+  margin: 1em 0;
+  border: 1px solid var(--black);
+  border-radius: 2px;
+  background: var(--black);
+  overflow: hidden;
+}
+.markdown-body .code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--ink);
+  background: #141414;
+}
+.markdown-body .code-lang {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--line);
+  letter-spacing: 0.04em;
+  min-height: 16px;
+}
+.markdown-body .code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 14px 16px;
+}
+.markdown-body .code-block .code-copy-btn {
+  position: static;
+}
 
 /* ---------- Forms & Auth ---------- */
 .auth-tabs,
