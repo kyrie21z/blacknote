@@ -1,0 +1,125 @@
+import { PRESET_TAGS } from './seed.js';
+
+const USERNAME_RE = /^[A-Za-z0-9_.\-\u4e00-\u9fff]+$/;
+const PRESET_BY_NORM = new Map(PRESET_TAGS.map((tag) => [tag.toLowerCase(), tag]));
+
+function firstError(errors) {
+  return Object.values(errors)[0] || null;
+}
+
+export function validateAuthInput(input, mode = 'register') {
+  const errors = {};
+  const body = input && typeof input === 'object' ? input : {};
+  const rawUsername = body.username;
+  const rawPassword = body.password;
+
+  if (typeof rawUsername !== 'string' || !rawUsername.trim()) {
+    errors.username = '请输入用户名';
+  } else {
+    const username = rawUsername.trim();
+    if (username.length < 2 || username.length > 24) {
+      errors.username = '用户名长度需为 2-24 个字符';
+    } else if (!USERNAME_RE.test(username)) {
+      errors.username = '用户名只能包含字母、数字、下划线、连字符、点号或中文字符';
+    } else {
+      var cleanUsername = username;
+    }
+  }
+
+  if (typeof rawPassword !== 'string' || !rawPassword) {
+    errors.password = '请输入密码';
+  } else if (!rawPassword.trim()) {
+    errors.password = '密码不能只包含空白字符';
+  } else if (rawPassword.length < 6 || rawPassword.length > 128) {
+    errors.password = '密码长度需为 6-128 个字符';
+  } else {
+    var cleanPassword = rawPassword;
+  }
+
+  const ok = Object.keys(errors).length === 0;
+  return {
+    ok,
+    data: ok ? { username: cleanUsername, password: cleanPassword } : null,
+    errors,
+    error: firstError(errors),
+  };
+}
+
+function normalizeTagsValue(rawTags) {
+  if (Array.isArray(rawTags)) return rawTags;
+  if (typeof rawTags === 'string') return rawTags.split(/[,，]/);
+  return null;
+}
+
+export function validateNoteInput(input) {
+  const errors = {};
+  const body = input && typeof input === 'object' ? input : {};
+  const rawTitle = body.title;
+  const rawContent = body.content;
+  const rawTags = normalizeTagsValue(body.tags);
+
+  let title = '';
+  if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
+    errors.title = '请输入笔记标题';
+  } else {
+    title = rawTitle.trim();
+    if (title.length > 80) errors.title = '标题最多 80 个字符';
+  }
+
+  let content = '';
+  if (typeof rawContent !== 'string') {
+    errors.content = '请输入笔记内容';
+  } else {
+    content = rawContent.trim();
+    if (!content) {
+      errors.content = '请输入笔记内容';
+    } else if (rawContent.length > 20000 || content.length > 20000) {
+      errors.content = '笔记内容最多 20000 个字符';
+    }
+  }
+
+  let tags = [];
+  if (rawTags === null) {
+    errors.tags = '请至少添加 1 个标签';
+  } else {
+    const normalized = [];
+    let badTag = false;
+    for (const item of rawTags) {
+      if (typeof item !== 'string') {
+        badTag = true;
+        continue;
+      }
+      const tag = item.trim().replace(/\s+/g, ' ');
+      if (!tag) {
+        badTag = true;
+        continue;
+      }
+      if (tag.length > 24) {
+        errors.tags = '每个标签最多 24 个字符';
+        continue;
+      }
+      normalized.push(tag);
+    }
+
+    if (badTag && !errors.tags) errors.tags = '标签不能为空';
+
+    const seen = new Map();
+    for (const tag of normalized) {
+      const norm = tag.toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.set(norm, PRESET_BY_NORM.get(norm) || tag);
+    }
+    tags = Array.from(seen.values());
+
+    if (tags.length < 1 && !errors.tags) errors.tags = '请至少添加 1 个标签';
+    if (tags.length > 5) errors.tags = '最多只能添加 5 个标签';
+  }
+
+  const ok = Object.keys(errors).length === 0;
+  return {
+    ok,
+    data: { title, content, tags },
+    errors,
+    error: firstError(errors),
+  };
+}

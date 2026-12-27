@@ -1,0 +1,502 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp } from '../src/app.js';
+
+async function withApp(t, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bn-api-'));
+  const dbPath = options.dbPath || path.join(dir, 'app.db');
+  const publicDir = options.publicDir || path.join(dir, 'public');
+  const app = createApp({ dbPath, publicDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const req = async (method, urlPath, { body, headers = {}, rawBody } = {}) => {
+    const h = { ...headers };
+    let payload;
+    if (rawBody !== undefined) payload = rawBody;
+    else if (body !== undefined) {
+      h['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    const res = await fetch(base + urlPath, { method, headers: h, body: payload });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // Non-JSON response (static file).
+    }
+    return {
+      status: res.status,
+      body: json,
+      text,
+      headers: res.headers,
+      setCookies: res.headers.getSetCookie(),
+    };
+  };
+
+  return {
+    app,
+    base,
+    dbPath,
+    publicDir,
+    dir,
+    req,
+    get: (p, opts) => req('GET', p, opts),
+    post: (p, body, opts = {}) => req('POST', p, { ...opts, body }),
+  };
+}
+
+function cookieHeader(res) {
+  return res.setCookies.map((c) => c.split(';')[0]).join('; ');
+}
+
+function cookieValue(res, name) {
+  const found = res.setCookies.find((c) => c.startsWith(`${name}=`));
+  return found ? found.split(';')[0].slice(name.length + 1) : null;
+}
+
+async function register(t, username = 'alice', password = 'secret123') {
+  const ctx = await withApp(t);
+  const res = await ctx.post('/api/auth/register', { username, password });
+  assert.equal(res.status, 201);
+  return { ...ctx, regRes: res, cookie: cookieHeader(res), session: cookieValue(res, 'bn_session'), visitor: cookieValue(res, 'bn_visitor') };
+}
+
+test('GET /api/health and GET /shared/markdown.js', async (t) => {
+  const ctx = await withApp(t);
+  const health = await ctx.get('/api/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.body, { ok: true });
+
+  const shared = await ctx.get('/shared/markdown.js');
+  assert.equal(shared.status, 200);
+  assert.match(shared.headers.get('content-type'), /^application\/javascript/);
+  assert.match(shared.text, /export function renderMarkdown/);
+  assert.doesNotMatch(shared.text, /node:|import .* from/);
+});
+
+test('static serving honors publicDir and blocks path traversal', async (t) => {
+  const ctx = await withApp(t);
+  fs.mkdirSync(ctx.publicDir, { recursive: true });
+  fs.writeFileSync(path.join(ctx.publicDir, 'index.html'), '<h1>blacknote</h1>');
+  fs.writeFileSync(path.join(ctx.publicDir, 'app.css'), 'body { color: black; }');
+
+  const root = await ctx.get('/');
+  assert.equal(root.status, 200);
+  assert.equal(root.text, '<h1>blacknote</h1>');
+  assert.match(root.headers.get('content-type'), /text\/html/);
+
+  const css = await ctx.get('/app.css');
+  assert.equal(css.status, 200);
+  assert.match(css.headers.get('content-type'), /text\/css/);
+
+  const encoded = await ctx.get('/%2e%2e%2fpackage.json');
+  assert.equal(encoded.status, 403);
+
+  const encodedMixed = await ctx.get('/%2e%2e%2fsrc%2fdb.js');
+  assert.equal(encodedMixed.status, 403);
+
+  const encodedSlash = await ctx.get('/..%2fpackage.json');
+  assert.equal(encodedSlash.status, 403);
+
+  const missing = await ctx.get('/does-not-exist.js');
+  assert.equal(missing.status, 404);
+});
+
+test('GET /api/auth/me ensures visitor cookie and reports unauthenticated', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.get('/api/auth/me');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { authenticated: false, user: null });
+  assert.equal(res.setCookies.length, 1);
+  assert.match(res.setCookies[0], /^bn_visitor=[0-9a-f-]{36}; HttpOnly; SameSite=Lax; Path=\/; Max-Age=31536000$/);
+
+  const second = await ctx.get('/api/auth/me', { headers: { Cookie: cookieHeader(res) } });
+  assert.equal(second.setCookies.length, 0);
+});
+
+test('POST /api/auth/register validates username and password', async (t) => {
+  const ctx = await withApp(t);
+  const cases = [
+    { username: 'a', password: 'secret123', field: 'username' },
+    { username: 'x'.repeat(25), password: 'secret123', field: 'username' },
+    { username: '   ', password: 'secret123', field: 'username' },
+    { username: 'bad name!', password: 'secret123', field: 'username' },
+    { username: 'bad\nname', password: 'secret123', field: 'username' },
+    { username: 'alice', password: '', field: 'password' },
+    { username: 'alice', password: '      ', field: 'password' },
+    { username: 'alice', password: '12345', field: 'password' },
+    { username: 'alice', password: 'a'.repeat(129), field: 'password' },
+  ];
+  for (const c of cases) {
+    const res = await ctx.post('/api/auth/register', { username: c.username, password: c.password });
+    assert.equal(res.status, 400, JSON.stringify(c));
+    assert.ok(res.body.error, JSON.stringify(c));
+    assert.ok(res.body.errors[c.field], JSON.stringify(c));
+  }
+});
+
+test('register creates persistent session, sets cookies, and rejects duplicate case-insensitively', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.post('/api/auth/register', {
+    username: '  Alice_01  ',
+    password: 'correct-horse',
+    authorUsername: 'forged',
+  });
+  assert.equal(res.status, 201);
+  assert.equal(res.body.user.username, 'Alice_01');
+  assert.equal(typeof res.body.user.id, 'number');
+  assert.ok(cookieValue(res, 'bn_session'));
+  assert.match(res.setCookies.find((c) => c.startsWith('bn_session=')), /HttpOnly; SameSite=Lax; Path=\/; Max-Age=2592000$/);
+  assert.match(cookieValue(res, 'bn_visitor'), /^[0-9a-f-]{36}$/);
+
+  const me = await ctx.get('/api/auth/me', { headers: { Cookie: cookieHeader(res) } });
+  assert.deepEqual(me.body, { authenticated: true, user: res.body.user });
+
+  const dup = await ctx.post('/api/auth/register', { username: 'alice_01', password: 'another-pass' });
+  assert.equal(dup.status, 409);
+  assert.deepEqual(dup.body, {
+    error: '该用户名已被注册',
+    errors: { username: '该用户名已被注册' },
+  });
+});
+
+test('register allows CJK usernames', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.post('/api/auth/register', { username: '张三_笔记', password: 'secret123' });
+  assert.equal(res.status, 201);
+  assert.equal(res.body.user.username, '张三_笔记');
+});
+
+test('POST /api/auth/login verifies credentials case-insensitively', async (t) => {
+  const ctx = await withApp(t);
+  await ctx.post('/api/auth/register', { username: 'Bob', password: 'secret123' });
+
+  const bad = await ctx.post('/api/auth/login', { username: 'bob', password: 'wrongpass' });
+  assert.equal(bad.status, 401);
+  assert.deepEqual(bad.body, { error: '用户名或密码错误' });
+
+  const invalid = await ctx.post('/api/auth/login', { username: 'b', password: 'secret123' });
+  assert.equal(invalid.status, 400);
+  assert.ok(invalid.body.errors.username);
+
+  const ok = await ctx.post('/api/auth/login', { username: 'BOB', password: 'secret123' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.user.username, 'Bob');
+  assert.ok(cookieValue(ok, 'bn_session'));
+
+  const me = await ctx.get('/api/auth/me', { headers: { Cookie: cookieHeader(ok) } });
+  assert.equal(me.body.authenticated, true);
+});
+
+test('POST /api/auth/logout deletes session and expires cookie', async (t) => {
+  const auth = await register(t);
+  const logout = await auth.post('/api/auth/logout', {}, { headers: { Cookie: auth.cookie } });
+  assert.equal(logout.status, 200);
+  assert.deepEqual(logout.body, { ok: true });
+  assert.match(logout.setCookies[0], /^bn_session=; HttpOnly; SameSite=Lax; Path=\/; Max-Age=0$/);
+
+  const me = await auth.get('/api/auth/me', { headers: { Cookie: auth.cookie } });
+  assert.equal(me.body.authenticated, false);
+});
+
+test('expired session is not accepted', async (t) => {
+  const auth = await register(t);
+  auth.app.db
+    .prepare('UPDATE sessions SET expires_at = ? WHERE token = ?')
+    .run('2020-01-01T00:00:00.000Z', auth.session);
+
+  const me = await auth.get('/api/auth/me', { headers: { Cookie: auth.cookie } });
+  assert.equal(me.body.authenticated, false);
+
+  const publish = await auth.post(
+    '/api/notes',
+    { title: 'nope', content: 'body', tags: ['LLM'] },
+    { headers: { Cookie: auth.cookie } }
+  );
+  assert.equal(publish.status, 401);
+});
+
+test('POST /api/notes requires authentication and writes nothing when unauthenticated', async (t) => {
+  const ctx = await withApp(t);
+  const before = ctx.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c;
+  const res = await ctx.post('/api/notes', {
+    title: 'hack',
+    content: '# nope',
+    tags: ['LLM'],
+    authorUsername: 'admin',
+  });
+  assert.equal(res.status, 401);
+  assert.deepEqual(res.body, { error: '请先登录后再发布笔记' });
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, before);
+});
+
+test('POST /api/notes ignores forged author and normalizes/deduplicates tags', async (t) => {
+  const auth = await register(t, 'author_me');
+  const res = await auth.post(
+    '/api/notes',
+    {
+      title: '  RAG 实践  ',
+      content: '\n\n# 检索增强\n\n使用 `FAISS` 做向量检索。\n\n',
+      tags: ['llm', 'LLM', '  rag    pipeline ', 'RAG Pipeline', 'Systems'],
+      author: 'root',
+      authorUsername: 'root',
+    },
+    { headers: { Cookie: auth.cookie } }
+  );
+  assert.equal(res.status, 201);
+  const note = res.body.note;
+  assert.equal(note.authorUsername, 'author_me');
+  assert.equal(note.title, 'RAG 实践');
+  assert.deepEqual(note.tags, ['LLM', 'rag pipeline', 'Systems']);
+  assert.equal(note.likeCount, 0);
+  assert.equal(note.liked, false);
+  assert.equal(note.summary, '检索增强 使用 FAISS 做向量检索。');
+  const expectedUserId = auth.app.db
+    .prepare('SELECT id FROM users WHERE username = ?')
+    .get('author_me').id;
+  assert.equal(
+    auth.app.db.prepare('SELECT author_id FROM notes WHERE id = ?').get(note.id).author_id,
+    expectedUserId
+  );
+
+  const comma = await auth.post(
+    '/api/notes',
+    { title: '逗号标签', content: '内容', tags: 'LLM, CUDA' },
+    { headers: { Cookie: auth.cookie } }
+  );
+  assert.equal(comma.status, 201);
+  assert.deepEqual(comma.body.note.tags, ['LLM', 'CUDA']);
+});
+
+test('POST /api/notes validates all field boundaries and returns field errors', async (t) => {
+  const auth = await register(t);
+  const headers = { Cookie: auth.cookie };
+  const cases = [
+    { body: { title: '', content: 'x', tags: ['LLM'] }, field: 'title' },
+    { body: { title: 'a'.repeat(81), content: 'x', tags: ['LLM'] }, field: 'title' },
+    { body: { title: 'ok', content: '   \n  ', tags: ['LLM'] }, field: 'content' },
+    { body: { title: 'ok', content: 'x'.repeat(20001), tags: ['LLM'] }, field: 'content' },
+    { body: { title: 'ok', content: 'x', tags: [] }, field: 'tags' },
+    { body: { title: 'ok', content: 'x', tags: ['LLM', '   '] }, field: 'tags' },
+    { body: { title: 'ok', content: 'x', tags: Array.from({ length: 6 }, (_, i) => `t${i}`) }, field: 'tags' },
+    { body: { title: 'ok', content: 'x', tags: ['a'.repeat(25)] }, field: 'tags' },
+  ];
+  for (const c of cases) {
+    const res = await auth.post('/api/notes', c.body, { headers });
+    assert.equal(res.status, 400, JSON.stringify(c.body));
+    assert.ok(res.body.error);
+    assert.ok(res.body.errors[c.field], `${c.field}: ${JSON.stringify(res.body.errors)}`);
+  }
+
+  const boundary = await auth.post(
+    '/api/notes',
+    { title: 'a'.repeat(80), content: 'x'.repeat(20000), tags: ['a'.repeat(24)] },
+    { headers }
+  );
+  assert.equal(boundary.status, 201);
+});
+
+test('GET /api/notes orders latest and popular/hot with deterministic tie-breaker', async (t) => {
+  const ctx = await withApp(t);
+  const latest = await ctx.get('/api/notes');
+  assert.equal(latest.status, 200);
+  assert.equal(latest.body.sort, 'latest');
+  assert.equal(latest.body.total, 6);
+  assert.deepEqual(
+    latest.body.notes.map((n) => n.id),
+    [6, 5, 4, 3, 2, 1]
+  );
+  assert.ok(latest.body.notes[0].createdAt > latest.body.notes[5].createdAt);
+  assert.equal(latest.body.notes[5].likeCount, 58);
+  assert.equal(latest.body.notes[0].likeCount, 9);
+
+  const popular = await ctx.get('/api/notes?sort=popular');
+  const hot = await ctx.get('/api/notes?sort=hot');
+  assert.deepEqual(popular.body.notes.map((n) => n.id), [1, 3, 2, 4, 5, 6]);
+  assert.deepEqual(hot.body.notes.map((n) => n.id), popular.body.notes.map((n) => n.id));
+  assert.deepEqual(
+    popular.body.notes.map((n) => n.likeCount),
+    [58, 42, 42, 27, 19, 9]
+  );
+
+  const invalidSort = await ctx.get('/api/notes?sort=weird');
+  assert.equal(invalidSort.body.sort, 'latest');
+  assert.deepEqual(invalidSort.body.notes.map((n) => n.id), [6, 5, 4, 3, 2, 1]);
+});
+
+test('GET /api/notes filters by tag case-insensitively and matches exact tag', async (t) => {
+  const ctx = await withApp(t);
+  const llm = await ctx.get('/api/notes?tag=LLM');
+  assert.deepEqual(llm.body.notes.map((n) => n.id), [6, 2, 1]);
+  assert.equal(llm.body.tag, 'LLM');
+
+  const lower = await ctx.get('/api/notes?tag=%20llm%20');
+  assert.deepEqual(lower.body.notes.map((n) => n.id), [6, 2, 1]);
+
+  const partial = await ctx.get('/api/notes?tag=LL');
+  assert.equal(partial.body.total, 0);
+});
+
+test('GET /api/notes searches title, content and tags case-insensitively', async (t) => {
+  const ctx = await withApp(t);
+  const byTitle = await ctx.get('/api/notes?q=%20kv-cache%20');
+  assert.deepEqual(byTitle.body.notes.map((n) => n.id), [2]);
+
+  const byContent = await ctx.get('/api/notes?q=epoll');
+  assert.deepEqual(byContent.body.notes.map((n) => n.id), [3]);
+
+  const byTag = await ctx.get('/api/notes?q=pytorch');
+  assert.deepEqual(byTag.body.notes.map((n) => n.id), [5, 1]);
+
+  const byContentUnique = await ctx.get('/api/notes?q=Inductor');
+  assert.deepEqual(byContentUnique.body.notes.map((n) => n.id), [5]);
+
+  const blank = await ctx.get('/api/notes?q=%20%20%20');
+  assert.equal(blank.body.q, '');
+  assert.equal(blank.body.total, 6);
+
+  const none = await ctx.get('/api/notes?q=这个关键词一定不存在');
+  assert.equal(none.body.total, 0);
+  assert.deepEqual(none.body.notes, []);
+});
+
+test('GET /api/notes intersects tag, q and sort', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.get('/api/notes?tag=llm&q=attention&sort=popular');
+  assert.equal(res.body.sort, 'popular');
+  assert.equal(res.body.tag, 'llm');
+  assert.equal(res.body.q, 'attention');
+  assert.equal(res.body.total, 2);
+  assert.deepEqual(res.body.notes.map((n) => n.id), [1, 2]);
+
+  const narrow = await ctx.get('/api/notes?tag=llm&q=缩放点积&sort=popular');
+  assert.equal(narrow.body.total, 1);
+  assert.equal(narrow.body.notes[0].id, 1);
+
+  const empty = await ctx.get('/api/notes?tag=Algorithms&q=epoll');
+  assert.equal(empty.body.total, 0);
+});
+
+test('GET /api/notes/:id returns note or 404', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.get('/api/notes/1');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.note.id, 1);
+  assert.equal(res.body.note.liked, false);
+  assert.deepEqual(res.body.note.tags, ['LLM', 'Transformer', 'Papers']);
+  assert.ok(res.body.note.summary.length <= 140);
+
+  assert.equal((await ctx.get('/api/notes/99999')).status, 404);
+  assert.equal((await ctx.get('/api/notes/abc')).status, 404);
+  assert.equal((await ctx.get('/api/notes/0')).status, 404);
+});
+
+test('GET /api/tags returns presets first then custom tags by count and name', async (t) => {
+  const ctx = await withApp(t);
+  const res = await ctx.get('/api/tags');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.presetTags, ['LLM', 'Systems', 'Algorithms', 'Papers']);
+  assert.deepEqual(res.body.recommendedTags, [
+    'LLM', 'Systems', 'Algorithms', 'Papers',
+    'PyTorch', 'Distributed', 'Compiler', 'CUDA',
+  ]);
+  assert.deepEqual(res.body.tags.slice(0, 4), [
+    { name: 'LLM', count: 3, isPreset: true },
+    { name: 'Systems', count: 2, isPreset: true },
+    { name: 'Algorithms', count: 1, isPreset: true },
+    { name: 'Papers', count: 2, isPreset: true },
+  ]);
+  const custom = res.body.tags.slice(4);
+  assert.ok(custom.every((x) => x.isPreset === false));
+  assert.deepEqual(
+    custom.map((x) => x.name),
+    [...custom.map((x) => x.name)].sort((a, b) => a.localeCompare(b))
+  );
+  assert.ok(custom.every((x) => x.count === 1));
+});
+
+test('user like/unlike toggles exactly once without double counting', async (t) => {
+  const auth = await register(t, 'liker');
+  const headers = { Cookie: auth.cookie };
+
+  const first = await auth.post('/api/notes/1/like', {}, { headers });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body, { noteId: 1, liked: true, likeCount: 59 });
+
+  const detail = await auth.get('/api/notes/1', { headers });
+  assert.equal(detail.body.note.liked, true);
+  assert.equal(detail.body.note.likeCount, 59);
+
+  const list = await auth.get('/api/notes?tag=LLM', { headers });
+  assert.equal(list.body.notes.find((n) => n.id === 1).liked, true);
+
+  const second = await auth.post('/api/notes/1/like', {}, { headers });
+  assert.deepEqual(second.body, { noteId: 1, liked: false, likeCount: 58 });
+
+  const third = await auth.post('/api/notes/1/like', {}, { headers });
+  assert.deepEqual(third.body, { noteId: 1, liked: true, likeCount: 59 });
+});
+
+test('visitor likes are independent and cannot drive like_count below zero', async (t) => {
+  const ctx = await withApp(t);
+  const first = await ctx.post('/api/notes/6/like', {});
+  assert.equal(first.status, 200);
+  assert.equal(first.body.liked, true);
+  assert.equal(first.body.likeCount, 10);
+  const visitorA = cookieHeader(first);
+
+  const second = await ctx.post('/api/notes/6/like', {});
+  assert.equal(second.body.likeCount, 11);
+  const visitorB = cookieHeader(second);
+  assert.notEqual(visitorA, visitorB);
+
+  const repeatA = await ctx.post('/api/notes/6/like', {}, { headers: { Cookie: visitorA } });
+  assert.deepEqual(repeatA.body, { noteId: 6, liked: false, likeCount: 10 });
+
+  const repeatB = await ctx.post('/api/notes/6/like', {}, { headers: { Cookie: visitorB } });
+  assert.deepEqual(repeatB.body, { noteId: 6, liked: false, likeCount: 9 });
+
+  // New note with zero likes: unlike first must clamp at 0.
+  const reg = await ctx.post('/api/auth/register', { username: 'zero', password: 'secret123' });
+  const created = await ctx.post(
+    '/api/notes',
+    { title: '零赞', content: '测试', tags: ['Systems'] },
+    { headers: { Cookie: cookieHeader(reg) } }
+  );
+  const id = created.body.note.id;
+  const unlike = await ctx.post(`/api/notes/${id}/like`, {}, { headers: { Cookie: cookieHeader(reg) } });
+  assert.deepEqual(unlike.body, { noteId: id, liked: true, likeCount: 1 });
+  const unlikeAgain = await ctx.post(`/api/notes/${id}/like`, {}, { headers: { Cookie: cookieHeader(reg) } });
+  assert.deepEqual(unlikeAgain.body, { noteId: id, liked: false, likeCount: 0 });
+  assert.equal(ctx.app.db.prepare('SELECT like_count FROM notes WHERE id = ?').get(id).like_count, 0);
+
+  const missing = await ctx.post('/api/notes/99999/like', {});
+  assert.equal(missing.status, 404);
+  assert.equal((await ctx.post('/api/notes/abc/like', {})).status, 404);
+});
+
+test('malformed JSON and oversized bodies are handled cleanly', async (t) => {
+  const ctx = await withApp(t);
+  const badJson = await ctx.req('POST', '/api/auth/login', {
+    rawBody: '{"username": ',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  assert.equal(badJson.status, 400);
+  assert.ok(badJson.body.error);
+
+  const tooBig = await ctx.req('POST', '/api/auth/login', {
+    rawBody: JSON.stringify({ username: 'x'.repeat(300 * 1024), password: 'secret123' }),
+    headers: { 'Content-Type': 'application/json' },
+  });
+  assert.equal(tooBig.status, 413);
+});
