@@ -418,6 +418,74 @@ test('7-9. HTTP API integration: seed matrix, fallback, wildcards, regex chars, 
   assert.equal(under.body.notes.some((n) => n.id === specialId), false);
   assert.equal(under.body.total, 6);
 
+  // Additional literal '_', escaped wildcards, compound sequence, and padded wildcard queries.
+  const abNote = await ctx.post(
+    '/api/notes',
+    { title: 'Pair', content: 'literal a_b value', tags: ['Systems'] },
+    cookie
+  );
+  const axbNote = await ctx.post(
+    '/api/notes',
+    { title: 'Decoy', content: 'axb and 100x_ok', tags: ['Systems'] },
+    cookie
+  );
+  const escPctNote = await ctx.post(
+    '/api/notes',
+    { title: 'EscPct', content: 'token \\% here', tags: ['Systems'] },
+    cookie
+  );
+  const escUnderNote = await ctx.post(
+    '/api/notes',
+    { title: 'EscUnder', content: 'token \\_ here', tags: ['Systems'] },
+    cookie
+  );
+  const escSlashNote = await ctx.post(
+    '/api/notes',
+    { title: 'EscSlash', content: 'token \\\\ here', tags: ['Systems'] },
+    cookie
+  );
+  const compoundNote = await ctx.post(
+    '/api/notes',
+    { title: 'Compound', content: 'exact 100%_\\ok marker', tags: ['Systems'] },
+    cookie
+  );
+  const abId = abNote.body.note.id;
+  const axbId = axbNote.body.note.id;
+  const escPctId = escPctNote.body.note.id;
+  const escUnderId = escUnderNote.body.note.id;
+  const escSlashId = escSlashNote.body.note.id;
+  const compoundId = compoundNote.body.note.id;
+
+  const expectIds = async (q, expected) => {
+    const res = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent(q)}`);
+    assert.equal(res.status, 200, q);
+    assert.equal(res.body.q, q.trim(), q);
+    assert.deepEqual(
+      res.body.notes.map((n) => n.id).sort((a, b) => a - b),
+      [...expected].sort((a, b) => a - b),
+      q
+    );
+  };
+
+  await expectIds('a_b', [abId]);
+  await expectIds('\\%', [escPctId]);
+  await expectIds('\\_', [escUnderId]);
+  await expectIds('\\\\', [escSlashId]);
+  await expectIds('100%_\\ok', [compoundId]);
+  await expectIds('  %  ', [specialId, escPctId, compoundId]);
+  await expectIds('  a_b  ', [abId]);
+  await expectIds('  \\  ', [specialId, escPctId, escUnderId, escSlashId, compoundId]);
+
+  const paddedUnder = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent('  _  ')}`);
+  assert.equal(paddedUnder.status, 200);
+  assert.equal(paddedUnder.body.q, '_');
+  const paddedUnderIds = paddedUnder.body.notes.map((n) => n.id);
+  for (const id of [abId, axbId, escUnderId, compoundId]) {
+    assert.equal(paddedUnderIds.includes(id), true);
+  }
+  assert.equal(paddedUnderIds.includes(specialId), false);
+  assert.equal(paddedUnderIds.includes(escPctId), false);
+
   // Unicode NFC & case-insensitive match across SQLite -> JS ranking.
   const cafe = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent('café')}`);
   assert.deepEqual(cafe.body.notes.map((n) => n.id), [specialId]);
@@ -429,11 +497,14 @@ test('7-9. HTTP API integration: seed matrix, fallback, wildcards, regex chars, 
   // Non-relevant sorts preserve exact backwards-compatible behavior and response shape.
   const latest = await ctx.get('/api/notes?sort=latest');
   assert.equal(latest.body.sort, 'latest');
-  assert.equal(latest.body.notes[0].id, specialId);
+  assert.equal(latest.body.notes[0].id, compoundId);
 
   const popular = await ctx.get('/api/notes?sort=popular');
   assert.equal(popular.body.sort, 'popular');
-  assert.deepEqual(popular.body.notes.map((n) => n.id), [1, 3, 2, 4, 5, 6, specialId]);
+  assert.deepEqual(
+    popular.body.notes.map((n) => n.id),
+    [1, 3, 2, 4, 5, 6, compoundId, escSlashId, escUnderId, escPctId, axbId, abId, specialId]
+  );
 
   const unknown = await ctx.get('/api/notes?sort=relevance');
   assert.equal(unknown.body.sort, 'latest');

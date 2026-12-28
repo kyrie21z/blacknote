@@ -283,12 +283,12 @@ test('POST /api/notes validates all field boundaries and returns field errors', 
   const headers = { Cookie: auth.cookie };
   const cases = [
     { body: { title: '', content: 'x', tags: ['LLM'] }, field: 'title' },
-    { body: { title: 'a'.repeat(81), content: 'x', tags: ['LLM'] }, field: 'title' },
+    { body: { title: 'a'.repeat(121), content: 'x', tags: ['LLM'] }, field: 'title', error: '标题最多 120 个字符' },
     { body: { title: 'ok', content: '   \n  ', tags: ['LLM'] }, field: 'content' },
     { body: { title: 'ok', content: 'x'.repeat(20001), tags: ['LLM'] }, field: 'content' },
     { body: { title: 'ok', content: 'x', tags: [] }, field: 'tags' },
     { body: { title: 'ok', content: 'x', tags: ['LLM', '   '] }, field: 'tags' },
-    { body: { title: 'ok', content: 'x', tags: Array.from({ length: 6 }, (_, i) => `t${i}`) }, field: 'tags' },
+    { body: { title: 'ok', content: 'x', tags: Array.from({ length: 9 }, (_, i) => `t${i}`) }, field: 'tags', error: '最多只能添加 8 个标签' },
     { body: { title: 'ok', content: 'x', tags: ['a'.repeat(25)] }, field: 'tags' },
   ];
   for (const c of cases) {
@@ -296,14 +296,26 @@ test('POST /api/notes validates all field boundaries and returns field errors', 
     assert.equal(res.status, 400, JSON.stringify(c.body));
     assert.ok(res.body.error);
     assert.ok(res.body.errors[c.field], `${c.field}: ${JSON.stringify(res.body.errors)}`);
+    if (c.error) assert.equal(res.body.errors[c.field], c.error);
   }
 
   const boundary = await auth.post(
     '/api/notes',
-    { title: 'a'.repeat(80), content: 'x'.repeat(20000), tags: ['a'.repeat(24)] },
+    { title: 'a'.repeat(120), content: 'x'.repeat(20000), tags: ['a'.repeat(24)] },
     { headers }
   );
   assert.equal(boundary.status, 201);
+  assert.equal(boundary.body.note.title.length, 120);
+  assert.deepEqual(boundary.body.note.tags, ['a'.repeat(24)]);
+
+  const expandedBoundary = await auth.post(
+    '/api/notes',
+    { title: 'a'.repeat(81), content: 'ok', tags: Array.from({ length: 8 }, (_, i) => `t${i}`) },
+    { headers }
+  );
+  assert.equal(expandedBoundary.status, 201);
+  assert.equal(expandedBoundary.body.note.title.length, 81);
+  assert.equal(expandedBoundary.body.note.tags.length, 8);
 });
 
 test('GET /api/notes orders latest and popular/hot with deterministic tie-breaker', async (t) => {
@@ -345,6 +357,125 @@ test('GET /api/notes filters by tag case-insensitively and matches exact tag', a
 
   const partial = await ctx.get('/api/notes?tag=LL');
   assert.equal(partial.body.total, 0);
+});
+
+test('GET /api/notes normalizes internal and edge whitespace in tag filters', async (t) => {
+  const auth = await register(t, 'tag_ws_user');
+  const created = await auth.post(
+    '/api/notes',
+    {
+      title: 'Whitespace Tag Note',
+      content: 'Pipeline automation details with deploy_token.',
+      tags: ['  dev   ops  ', '  foo\t\tbar  '],
+    },
+    { headers: { Cookie: auth.cookie } }
+  );
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.body.note.tags, ['dev ops', 'foo bar']);
+  const noteId = created.body.note.id;
+
+  const queries = [
+    { raw: 'dev%20%20%20ops', expectedTag: 'dev ops' },
+    { raw: '%20%20DEV%20%20%20OPS%20%20', expectedTag: 'DEV OPS' },
+    { raw: 'dev%20ops', expectedTag: 'dev ops' },
+    { raw: 'dev%09%09ops', expectedTag: 'dev ops' },
+    { raw: '%20foo%09%20%09bar%20', expectedTag: 'foo bar' },
+  ];
+  for (const { raw, expectedTag } of queries) {
+    const res = await auth.get(`/api/notes?tag=${raw}`);
+    assert.equal(res.status, 200, raw);
+    assert.equal(res.body.tag, expectedTag, raw);
+    assert.deepEqual(res.body.notes.map((n) => n.id), [noteId], raw);
+  }
+
+  const withRelevant = await auth.get(
+    '/api/notes?sort=relevant&tag=%20%20DEV%20%20%20OPS%20%20&q=automation'
+  );
+  assert.equal(withRelevant.status, 200);
+  assert.equal(withRelevant.body.sort, 'relevant');
+  assert.equal(withRelevant.body.tag, 'DEV OPS');
+  assert.deepEqual(withRelevant.body.notes.map((n) => n.id), [noteId]);
+
+  const partial = await auth.get('/api/notes?tag=dev');
+  assert.equal(partial.status, 200);
+  assert.equal(partial.body.total, 0);
+
+  const whitespaceOnly = await auth.get('/api/notes?tag=%20%09%20%20');
+  assert.equal(whitespaceOnly.status, 200);
+  assert.equal(whitespaceOnly.body.tag, '');
+  assert.equal(whitespaceOnly.body.total, 7);
+});
+
+test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest and popular sorts', async (t) => {
+  const auth = await register(t, 'like_user');
+  const headers = { Cookie: auth.cookie };
+  const publish = async (title, content, tags) => {
+    const res = await auth.post('/api/notes', { title, content, tags }, { headers });
+    assert.equal(res.status, 201);
+    return res.body.note.id;
+  };
+
+  const pctId = await publish('Discount', 'Guaranteed 100% literal match.', ['Notes']);
+  const underId = await publish('Pattern', 'Contains literal a_b pair.', ['Notes']);
+  const decoyId = await publish('Decoy', 'Contains axb and 100x_ok only.', ['Notes']);
+  const slashId = await publish('Windows', 'Store files at C:\\temp.', ['Notes']);
+  const escPctId = await publish('EscapedPct', 'Syntax uses \\% token.', ['Notes']);
+  const escUnderId = await publish('EscapedUnder', 'Syntax uses \\_ token.', ['Notes']);
+  const escSlashId = await publish('EscapedSlash', 'Syntax uses \\\\ token.', ['Notes']);
+  const compoundId = await publish('Compound', 'Exact string 100%_\\ok here.', ['Notes']);
+  const titleWildId = await publish('Title 50%_\\x', 'plain body', ['Notes']);
+  const tagWildId = await publish('Tag carrier', 'plain body', ['tag%a_b\\z']);
+
+  // Give compoundId and titleWildId distinct like counts so popular sort differs from latest.
+  await auth.post(`/api/notes/${pctId}/like`, {}, { headers });
+  await auth.post(`/api/notes/${tagWildId}/like`, {}, { headers });
+
+  for (const sort of ['latest', 'popular']) {
+    const check = async (q, expectedIds, label = q) => {
+      const res = await auth.get(`/api/notes?sort=${sort}&q=${encodeURIComponent(q)}`);
+      assert.equal(res.status, 200, `${sort}:${label}`);
+      assert.equal(res.body.sort, sort, `${sort}:${label}`);
+      assert.equal(res.body.q, q.trim(), `${sort}:${label}`);
+      assert.deepEqual(
+        res.body.notes.map((n) => n.id).sort((a, b) => a - b),
+        [...expectedIds].sort((a, b) => a - b),
+        `${sort}:${label}`
+      );
+      return res.body.notes;
+    };
+
+    // Single wildcards / escape char.
+    const pctNotes = await check('%', [pctId, escPctId, compoundId, titleWildId, tagWildId]);
+    assert.equal(pctNotes.some((n) => n.id === decoyId || n.id === underId), false);
+
+    const underNotes = await auth.get(`/api/notes?sort=${sort}&q=${encodeURIComponent('_')}`);
+    assert.equal(underNotes.status, 200);
+    const underIds = underNotes.body.notes.map((n) => n.id);
+    for (const id of [underId, decoyId, escUnderId, compoundId, titleWildId, tagWildId]) {
+      assert.equal(underIds.includes(id), true, `${sort}:_ missing ${id}`);
+    }
+    for (const id of [pctId, slashId]) {
+      assert.equal(underIds.includes(id), false, `${sort}:_ falsely matched ${id}`);
+    }
+
+    await check('a_b', [underId, tagWildId]);
+    await check('\\', [slashId, escPctId, escUnderId, escSlashId, compoundId, titleWildId, tagWildId]);
+
+    // Compound escaped/literal sequences.
+    await check('\\%', [escPctId]);
+    await check('\\_', [escUnderId]);
+    await check('\\\\', [escSlashId]);
+    await check('100%_\\ok', [compoundId]);
+
+    // Leading/trailing whitespace around wildcards and escapes.
+    await check('  %  ', [pctId, escPctId, compoundId, titleWildId, tagWildId], 'padded %');
+    await check('  a_b  ', [underId, tagWildId], 'padded a_b');
+    await check('  C:\\temp  ', [slashId], 'padded C:\\temp');
+
+    // Wildcard/backslash matching inside title and tag fields specifically.
+    await check('50%_\\x', [titleWildId]);
+    await check('tag%a_b\\z', [tagWildId]);
+  }
 });
 
 test('GET /api/notes searches title, content and tags case-insensitively', async (t) => {

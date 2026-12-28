@@ -63,7 +63,7 @@ export function validateNoteInput(input) {
     errors.title = '请输入笔记标题';
   } else {
     title = rawTitle.trim();
-    if (title.length > 80) errors.title = '标题最多 80 个字符';
+    if (title.length > 120) errors.title = '标题最多 120 个字符';
   }
 
   let content = '';
@@ -112,7 +112,7 @@ export function validateNoteInput(input) {
     tags = Array.from(seen.values());
 
     if (tags.length < 1 && !errors.tags) errors.tags = '请至少添加 1 个标签';
-    if (tags.length > 5) errors.tags = '最多只能添加 5 个标签';
+    if (tags.length > 8) errors.tags = '最多只能添加 8 个标签';
   }
 
   const ok = Object.keys(errors).length === 0;

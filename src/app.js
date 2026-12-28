@@ -308,7 +308,7 @@ export function createApp({ dbPath, publicDir } = {}) {
           rawSort === 'popular' || rawSort === 'hot' || rawSort === 'relevant'
             ? rawSort
             : 'latest';
-        const tag = String(url.searchParams.get('tag') || '').trim();
+        const tag = String(url.searchParams.get('tag') || '').trim().replace(/\s+/g, ' ');
         const q = String(url.searchParams.get('q') || '').trim();
         const actorKey = sessionUser
           ? `user:${sessionUser.id}`

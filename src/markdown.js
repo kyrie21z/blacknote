@@ -1,38 +1,86 @@
 // Pure ES module: no Node-only imports so it can be served directly to the browser.
 
 const SAFE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
-const ESC_RE = /[&<>"']/g;
-const INLINE_SCAN_RE = /[`[*~_]/g;
+const ESC_TEST_RE = /[&<>"']/;
+const ESC_ALL_RE = /[&<>"']/g;
+const INLINE_OR_ESC_G_RE = /[`[*~_&<>"']/g;
+const PLAIN_INLINE_G_RE = /[`*~_]|\]\(/g;
 
-function escapeChar(ch) {
-  if (ch === '&') return '&amp;';
-  if (ch === '<') return '&lt;';
-  if (ch === '>') return '&gt;';
-  if (ch === '"') return '&quot;';
-  return '&#39;';
+function escapeHtmlRange(str, start, end) {
+  if (start >= end) return '';
+  ESC_ALL_RE.lastIndex = start;
+  let m = ESC_ALL_RE.exec(str);
+  if (m === null || m.index >= end) {
+    return start === 0 && end === str.length ? str : str.slice(start, end);
+  }
+  let out = '';
+  let last = start;
+  do {
+    const idx = m.index;
+    const c = str.charCodeAt(idx);
+    const ent =
+      c === 38 ? '&amp;' : c === 60 ? '&lt;' : c === 62 ? '&gt;' : c === 34 ? '&quot;' : '&#39;';
+    out += last < idx ? str.slice(last, idx) + ent : ent;
+    last = idx + 1;
+    m = ESC_ALL_RE.exec(str);
+  } while (m !== null && m.index < end);
+  return last < end ? out + str.slice(last, end) : out;
 }
 
 export function escapeHtml(str) {
   const s = String(str ?? '');
-  if (s.length === 0) return s;
-  return s.replace(ESC_RE, escapeChar);
+  if (s.length === 0 || !ESC_TEST_RE.test(s)) return s;
+  return escapeHtmlRange(s, 0, s.length);
+}
+
+function indexOfRunBounded(str, code, runLen, from, end) {
+  const limit = end - runLen + 1;
+  let i = from;
+  while (i < limit) {
+    if (str.charCodeAt(i) === code) {
+      let m = 1;
+      while (m < runLen && str.charCodeAt(i + m) === code) m += 1;
+      if (m === runLen) return i;
+      i += m;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
 }
 
 function renderInline(source, start = 0, end = source.length) {
   if (start >= end) return '';
 
+  INLINE_OR_ESC_G_RE.lastIndex = start;
+  const first = INLINE_OR_ESC_G_RE.exec(source);
+  if (first === null || first.index >= end) {
+    return start === 0 && end === source.length ? source : source.slice(start, end);
+  }
+
   let out = '';
   let plainStart = start;
-  let i = start;
+  let i = first.index;
 
-  while (i < end) {
-    INLINE_SCAN_RE.lastIndex = i;
-    const match = INLINE_SCAN_RE.exec(source);
-    if (match === null || match.index >= end) break;
-    i = match.index;
+  while (true) {
     const ch = source.charCodeAt(i);
 
-    if (ch === 96) {
+    if (ch === 38) {
+      out += plainStart < i ? source.slice(plainStart, i) + '&amp;' : '&amp;';
+      plainStart = i + 1;
+    } else if (ch === 60) {
+      out += plainStart < i ? source.slice(plainStart, i) + '&lt;' : '&lt;';
+      plainStart = i + 1;
+    } else if (ch === 62) {
+      out += plainStart < i ? source.slice(plainStart, i) + '&gt;' : '&gt;';
+      plainStart = i + 1;
+    } else if (ch === 34) {
+      out += plainStart < i ? source.slice(plainStart, i) + '&quot;' : '&quot;';
+      plainStart = i + 1;
+    } else if (ch === 39) {
+      out += plainStart < i ? source.slice(plainStart, i) + '&#39;' : '&#39;';
+      plainStart = i + 1;
+    } else if (ch === 96) {
       // Inline code: (`+)([\s\S]*?)\1
       let runEnd = i + 1;
       while (runEnd < end && source.charCodeAt(runEnd) === 96) runEnd += 1;
@@ -40,171 +88,146 @@ function renderInline(source, start = 0, end = source.length) {
       if (runLen === 1) {
         const close = source.indexOf('`', i + 1);
         if (close !== -1 && close < end) {
-          if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-          out += `<code>${escapeHtml(source.slice(i + 1, close))}</code>`;
-          i = close + 1;
-          plainStart = i;
-          continue;
+          if (plainStart < i) out += source.slice(plainStart, i);
+          out += '<code>' + escapeHtmlRange(source, i + 1, close) + '</code>';
+          plainStart = close + 1;
+          INLINE_OR_ESC_G_RE.lastIndex = plainStart;
         }
       } else {
-        let matched = false;
+        let nextPos = -1;
         for (let r = runLen; r >= 1; r -= 1) {
-          const ticks = r === 1 ? '`' : source.slice(i, i + r);
-          const close = source.indexOf(ticks, i + r);
-          if (close !== -1 && close + r <= end) {
-            if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-            out += `<code>${escapeHtml(source.slice(i + r, close))}</code>`;
-            i = close + r;
-            plainStart = i;
-            matched = true;
+          const close =
+            r === 1
+              ? source.indexOf('`', i + 1)
+              : indexOfRunBounded(source, 96, r, i + r, end);
+          if (close !== -1 && close < end) {
+            if (plainStart < i) out += source.slice(plainStart, i);
+            out += '<code>' + escapeHtmlRange(source, i + r, close) + '</code>';
+            nextPos = close + r;
             break;
           }
         }
-        if (matched) continue;
+        if (nextPos !== -1) {
+          plainStart = nextPos;
+          INLINE_OR_ESC_G_RE.lastIndex = nextPos;
+        }
       }
-      i += 1;
-      continue;
-    }
-
-    if (ch === 91) {
+    } else if (ch === 91) {
       // Link: \[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)
-      let closeBracket = i + 1;
-      while (closeBracket < end) {
-        const bc = source.charCodeAt(closeBracket);
-        if (bc === 93 || bc === 10) break;
-        closeBracket += 1;
-      }
+      const closeBracket = source.indexOf(']', i + 1);
       if (
         closeBracket > i + 1 &&
         closeBracket + 1 < end &&
-        source.charCodeAt(closeBracket) === 93 &&
         source.charCodeAt(closeBracket + 1) === 40
       ) {
-        let p = closeBracket + 2;
-        let urlEnd = -1;
-        while (p < end) {
-          const uc = source.charCodeAt(p);
-          if (uc === 10) break;
-          if (uc === 41) {
-            urlEnd = p;
-            break;
-          }
-          if (uc === 40) {
-            let inner = p + 1;
-            let closed = false;
-            while (inner < end) {
-              const ic = source.charCodeAt(inner);
-              if (ic === 10 || ic === 40) break;
-              if (ic === 41) {
-                closed = true;
+        const urlStart = closeBracket + 2;
+        let urlEnd = source.indexOf(')', urlStart);
+        if (urlEnd !== -1 && urlEnd < end) {
+          const openParen = source.indexOf('(', urlStart);
+          if (openParen !== -1 && openParen < urlEnd) {
+            // Balance one level of nested parens.
+            let p = openParen;
+            urlEnd = -1;
+            while (p < end) {
+              const uc = source.charCodeAt(p);
+              if (uc === 10) break;
+              if (uc === 41) {
+                urlEnd = p;
                 break;
               }
-              inner += 1;
+              if (uc === 40) {
+                let inner = p + 1;
+                let closed = false;
+                while (inner < end) {
+                  const ic = source.charCodeAt(inner);
+                  if (ic === 10 || ic === 40) break;
+                  if (ic === 41) {
+                    closed = true;
+                    break;
+                  }
+                  inner += 1;
+                }
+                if (!closed) break;
+                p = inner + 1;
+                continue;
+              }
+              p += 1;
             }
-            if (!closed) break;
-            p = inner + 1;
-            continue;
           }
-          p += 1;
-        }
-        if (urlEnd !== -1) {
-          const url = source.slice(closeBracket + 2, urlEnd).trim();
-          if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-          if (SAFE_URL_RE.test(url)) {
-            out += `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${renderInline(source, i + 1, closeBracket)}</a>`;
-          } else {
-            // Reject javascript:, data:, vbscript:, relative or malformed URLs.
-            out += escapeHtml(source.slice(i + 1, closeBracket));
+          if (urlEnd !== -1 && urlEnd < end) {
+            let us = urlStart;
+            let ue = urlEnd;
+            while (us < ue && isWsChar(source.charCodeAt(us))) us += 1;
+            while (ue > us && isWsChar(source.charCodeAt(ue - 1))) ue -= 1;
+            const url = source.slice(us, ue);
+            if (plainStart < i) out += source.slice(plainStart, i);
+            if (SAFE_URL_RE.test(url)) {
+              out +=
+                '<a href="' +
+                escapeHtml(url) +
+                '" target="_blank" rel="noopener noreferrer">' +
+                renderInline(source, i + 1, closeBracket) +
+                '</a>';
+            } else {
+              // Reject javascript:, data:, vbscript:, relative or malformed URLs.
+              out += escapeHtmlRange(source, i + 1, closeBracket);
+            }
+            plainStart = urlEnd + 1;
+            INLINE_OR_ESC_G_RE.lastIndex = plainStart;
           }
-          i = urlEnd + 1;
-          plainStart = i;
-          continue;
         }
       }
-      i += 1;
-      continue;
-    }
-
-    if (ch === 42) {
+    } else if (ch === 42) {
       // Strong: (\*\*)([\s\S]+?)\*\*
       if (i + 1 < end && source.charCodeAt(i + 1) === 42) {
         const close = source.indexOf('**', i + 3);
-        if (close !== -1 && close + 1 < end) {
-          if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-          out += `<strong>${renderInline(source, i + 2, close)}</strong>`;
-          i = close + 2;
-          plainStart = i;
-          continue;
+        if (close !== -1 && close + 2 <= end) {
+          if (plainStart < i) out += source.slice(plainStart, i);
+          out += '<strong>' + renderInline(source, i + 2, close) + '</strong>';
+          plainStart = close + 2;
+          INLINE_OR_ESC_G_RE.lastIndex = plainStart;
         }
-      } else if (i + 1 < end && source.charCodeAt(i + 1) !== 10) {
+      } else if (i + 2 < end) {
         // Emphasis: (\*)([^*\n]+?)\*
-        let p = i + 2;
-        let matched = false;
-        while (p < end) {
-          const ec = source.charCodeAt(p);
-          if (ec === 10) break;
-          if (ec === 42) {
-            if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-            out += `<em>${renderInline(source, i + 1, p)}</em>`;
-            i = p + 1;
-            plainStart = i;
-            matched = true;
-            break;
-          }
-          p += 1;
+        const close = source.indexOf('*', i + 2);
+        if (close !== -1 && close < end) {
+          if (plainStart < i) out += source.slice(plainStart, i);
+          out += '<em>' + renderInline(source, i + 1, close) + '</em>';
+          plainStart = close + 1;
+          INLINE_OR_ESC_G_RE.lastIndex = plainStart;
         }
-        if (matched) continue;
       }
-      i += 1;
-      continue;
-    }
-
-    if (ch === 126) {
+    } else if (ch === 126) {
       // Strikethrough: (~~)([\s\S]+?)~~
       if (i + 1 < end && source.charCodeAt(i + 1) === 126) {
         const close = source.indexOf('~~', i + 3);
-        if (close !== -1 && close + 1 < end) {
-          if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-          out += `<del>${renderInline(source, i + 2, close)}</del>`;
-          i = close + 2;
-          plainStart = i;
-          continue;
+        if (close !== -1 && close + 2 <= end) {
+          if (plainStart < i) out += source.slice(plainStart, i);
+          out += '<del>' + renderInline(source, i + 2, close) + '</del>';
+          plainStart = close + 2;
+          INLINE_OR_ESC_G_RE.lastIndex = plainStart;
         }
       }
-      i += 1;
-      continue;
+    } else if (i + 2 < end && source.charCodeAt(i + 1) !== 95) {
+      // Emphasis: (_)([^_\n]+?)_
+      const close = source.indexOf('_', i + 2);
+      if (close !== -1 && close < end) {
+        if (plainStart < i) out += source.slice(plainStart, i);
+        out += '<em>' + renderInline(source, i + 1, close) + '</em>';
+        plainStart = close + 1;
+        INLINE_OR_ESC_G_RE.lastIndex = plainStart;
+      }
     }
 
-    // Emphasis: (_)([^_\n]+?)_
-    if (i + 1 < end) {
-      const next = source.charCodeAt(i + 1);
-      if (next !== 95 && next !== 10) {
-        let p = i + 2;
-        let matched = false;
-        while (p < end) {
-          const ec = source.charCodeAt(p);
-          if (ec === 10) break;
-          if (ec === 95) {
-            if (plainStart < i) out += escapeHtml(source.slice(plainStart, i));
-            out += `<em>${renderInline(source, i + 1, p)}</em>`;
-            i = p + 1;
-            plainStart = i;
-            matched = true;
-            break;
-          }
-          p += 1;
-        }
-        if (matched) continue;
-      }
-    }
-    i += 1;
+    const m = INLINE_OR_ESC_G_RE.exec(source);
+    if (m === null || m.index >= end) break;
+    i = m.index;
   }
 
   if (plainStart === start) {
-    return escapeHtml(start === 0 && end === source.length ? source : source.slice(start, end));
+    return start === 0 && end === source.length ? source : source.slice(start, end);
   }
-  if (plainStart < end) out += escapeHtml(source.slice(plainStart, end));
-  return out;
+  return plainStart < end ? out + source.slice(plainStart, end) : out;
 }
 
 function isBlankRange(str, start, end) {
@@ -212,6 +235,38 @@ function isBlankRange(str, start, end) {
     if (!isWsChar(str.charCodeAt(i))) return false;
   }
   return true;
+}
+
+function findFenceCloseLineStart(source, nextPos, len) {
+  let idx = source.indexOf('```', nextPos);
+  while (idx !== -1) {
+    let lineStart = idx;
+    const minStart = idx - 3 > nextPos ? idx - 3 : nextPos;
+    while (lineStart > minStart && source.charCodeAt(lineStart - 1) === 32) {
+      lineStart -= 1;
+    }
+    const atLineStart = lineStart === nextPos || source.charCodeAt(lineStart - 1) === 10;
+    const sNl = source.indexOf('\n', idx + 3);
+    const sEnd = sNl === -1 ? len : sNl;
+    if (atLineStart) {
+      let ok = true;
+      for (let k = idx + 3; k < sEnd; k += 1) {
+        const c = source.charCodeAt(k);
+        if (c > 32 && c < 160) {
+          ok = false;
+          break;
+        }
+        if (!isWsChar(c)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return lineStart;
+    }
+    if (sNl === -1) break;
+    idx = source.indexOf('```', sNl + 1);
+  }
+  return -1;
 }
 
 function parseFenceOpenLang(str, p, lineEnd) {
@@ -305,6 +360,17 @@ function isBlockStartAt(str, start, end) {
   return false;
 }
 
+const BLOCK_OR_WS = new Uint8Array(128);
+for (let c = 0; c <= 32; c += 1) BLOCK_OR_WS[c] = 1;
+BLOCK_OR_WS[35] = 1; // #
+BLOCK_OR_WS[42] = 1; // *
+BLOCK_OR_WS[43] = 1; // +
+BLOCK_OR_WS[45] = 1; // -
+for (let c = 48; c <= 57; c += 1) BLOCK_OR_WS[c] = 1; // 0-9
+BLOCK_OR_WS[62] = 1; // >
+BLOCK_OR_WS[95] = 1; // _
+BLOCK_OR_WS[96] = 1; // `
+
 export function renderMarkdown(markdown) {
   let source = String(markdown ?? '');
   if (source.length === 0) return '';
@@ -319,7 +385,46 @@ export function renderMarkdown(markdown) {
     const lineEnd = nl === -1 ? len : nl;
     const nextPos = nl === -1 ? len : nl + 1;
 
-    if (pos === lineEnd || isBlankRange(source, pos, lineEnd)) {
+    if (pos === lineEnd) {
+      pos = nextPos;
+      continue;
+    }
+
+    const firstCh = source.charCodeAt(pos);
+    // Fast-path normal paragraph lines (including table rows `|`, letters, links, CJK).
+    if (
+      firstCh < 128
+        ? BLOCK_OR_WS[firstCh] === 0
+        : firstCh > 0x3000
+          ? firstCh !== 0xfeff
+          : firstCh > 160 && firstCh < 0x1680
+    ) {
+      if (out.length > 0) out += '\n';
+      out += '<p>' + renderInline(source, pos, lineEnd);
+      pos = nextPos;
+      while (pos < len) {
+        const pNl = source.indexOf('\n', pos);
+        const pEnd = pNl === -1 ? len : pNl;
+        if (pos === pEnd) break;
+        const pc = source.charCodeAt(pos);
+        if (
+          (pc < 128
+            ? BLOCK_OR_WS[pc] !== 0
+            : pc > 0x3000
+              ? pc === 0xfeff
+              : pc <= 160 || pc >= 0x1680) &&
+          (isBlankRange(source, pos, pEnd) || isBlockStartAt(source, pos, pEnd))
+        ) {
+          break;
+        }
+        out += '<br>' + renderInline(source, pos, pEnd);
+        pos = pNl === -1 ? len : pNl + 1;
+      }
+      out += '</p>';
+      continue;
+    }
+
+    if (isBlankRange(source, pos, lineEnd)) {
       pos = nextPos;
       continue;
     }
@@ -330,36 +435,31 @@ export function renderMarkdown(markdown) {
     if (ch === 96) {
       const lang = parseFenceOpenLang(source, p, lineEnd);
       if (lang !== null) {
-        let scanPos = nextPos;
-        let prevLineEnd = nextPos;
-        let closeNext = -1;
-        while (scanPos < len) {
-          const sNl = source.indexOf('\n', scanPos);
-          const sEnd = sNl === -1 ? len : sNl;
-          const sNext = sNl === -1 ? len : sNl + 1;
-          if (isFenceCloseAt(source, scanPos, sEnd)) {
-            closeNext = sNext;
-            break;
-          }
-          prevLineEnd = sEnd;
-          scanPos = sNext;
-        }
-        let code;
-        if (closeNext !== -1) {
-          code = scanPos === nextPos ? '' : source.slice(nextPos, prevLineEnd);
-          pos = closeNext;
+        const closeLineStart = findFenceCloseLineStart(source, nextPos, len);
+        let codeHtml;
+        if (closeLineStart !== -1) {
+          codeHtml =
+            closeLineStart === nextPos
+              ? ''
+              : escapeHtmlRange(source, nextPos, closeLineStart - 1);
+          const closeNl = source.indexOf('\n', closeLineStart + 3);
+          pos = closeNl === -1 ? len : closeNl + 1;
         } else {
-          code = source.slice(nextPos, len);
+          codeHtml = escapeHtmlRange(source, nextPos, len);
           pos = len;
         }
         if (out.length > 0) out += '\n';
         out +=
           '<div class="code-block">' +
           '<div class="code-block-header">' +
-          `<span class="code-lang">${escapeHtml(lang)}</span>` +
+          '<span class="code-lang">' +
+          (lang.length > 0 ? escapeHtml(lang) : '') +
+          '</span>' +
           '<button type="button" class="code-copy-btn" data-copy-code>复制</button>' +
           '</div>' +
-          `<pre><code>${escapeHtml(code)}</code></pre>` +
+          '<pre><code>' +
+          codeHtml +
+          '</code></pre>' +
           '</div>';
         continue;
       }
@@ -374,7 +474,7 @@ export function renderMarkdown(markdown) {
         const firstContent = ulContentStart(source, p, lineEnd);
         if (firstContent !== -1) {
           if (out.length > 0) out += '\n';
-          out += `<ul><li>${renderInline(source, firstContent, lineEnd)}</li>`;
+          out += '<ul><li>' + renderInline(source, firstContent, lineEnd) + '</li>';
           pos = nextPos;
           while (pos < len) {
             const uNl = source.indexOf('\n', pos);
@@ -385,7 +485,7 @@ export function renderMarkdown(markdown) {
             if (uc !== 45 && uc !== 42 && uc !== 43) break;
             const uContent = ulContentStart(source, up, uEnd);
             if (uContent === -1) break;
-            out += `<li>${renderInline(source, uContent, uEnd)}</li>`;
+            out += '<li>' + renderInline(source, uContent, uEnd) + '</li>';
             pos = uNl === -1 ? len : uNl + 1;
           }
           out += '</ul>';
@@ -398,34 +498,46 @@ export function renderMarkdown(markdown) {
         let level = 1;
         while (p + level < lineEnd && source.charCodeAt(p + level) === 35) level += 1;
         if (out.length > 0) out += '\n';
-        out += `<h${level}>${renderInline(source, hContent, lineEnd)}</h${level}>`;
+        out += '<h' + level + '>' + renderInline(source, hContent, lineEnd) + '</h' + level + '>';
         pos = nextPos;
         continue;
       }
     } else if (ch === 62) {
-      let quoteText = '';
       let qStart = p + 1;
       if (qStart < lineEnd && isWsChar(source.charCodeAt(qStart))) qStart += 1;
-      if (qStart < lineEnd) quoteText = source.slice(qStart, lineEnd);
+      let quoteText = null;
       pos = nextPos;
       while (pos < len) {
         const qNl = source.indexOf('\n', pos);
         const qEnd = qNl === -1 ? len : qNl;
         const qp = firstNonSpaceOffset(source, pos, qEnd);
         if (qp >= qEnd || source.charCodeAt(qp) !== 62) break;
+        if (quoteText === null) {
+          quoteText = qStart < lineEnd ? source.slice(qStart, lineEnd) : '';
+        }
         let qs = qp + 1;
         if (qs < qEnd && isWsChar(source.charCodeAt(qs))) qs += 1;
-        quoteText += qs < qEnd ? `\n${source.slice(qs, qEnd)}` : '\n';
+        quoteText += qs < qEnd ? '\n' + source.slice(qs, qEnd) : '\n';
         pos = qNl === -1 ? len : qNl + 1;
       }
       if (out.length > 0) out += '\n';
-      out += `<blockquote>${renderMarkdown(quoteText)}</blockquote>`;
+      if (quoteText === null) {
+        if (qStart >= lineEnd || isBlankRange(source, qStart, lineEnd)) {
+          out += '<blockquote></blockquote>';
+        } else if (isBlockStartAt(source, qStart, lineEnd)) {
+          out += '<blockquote>' + renderMarkdown(source.slice(qStart, lineEnd)) + '</blockquote>';
+        } else {
+          out += '<blockquote><p>' + renderInline(source, qStart, lineEnd) + '</p></blockquote>';
+        }
+      } else {
+        out += '<blockquote>' + renderMarkdown(quoteText) + '</blockquote>';
+      }
       continue;
     } else if (ch === 43) {
       const firstContent = ulContentStart(source, p, lineEnd);
       if (firstContent !== -1) {
         if (out.length > 0) out += '\n';
-        out += `<ul><li>${renderInline(source, firstContent, lineEnd)}</li>`;
+        out += '<ul><li>' + renderInline(source, firstContent, lineEnd) + '</li>';
         pos = nextPos;
         while (pos < len) {
           const uNl = source.indexOf('\n', pos);
@@ -436,7 +548,7 @@ export function renderMarkdown(markdown) {
           if (uc !== 45 && uc !== 42 && uc !== 43) break;
           const uContent = ulContentStart(source, up, uEnd);
           if (uContent === -1) break;
-          out += `<li>${renderInline(source, uContent, uEnd)}</li>`;
+          out += '<li>' + renderInline(source, uContent, uEnd) + '</li>';
           pos = uNl === -1 ? len : uNl + 1;
         }
         out += '</ul>';
@@ -446,7 +558,7 @@ export function renderMarkdown(markdown) {
       const firstContent = olContentStart(source, p, lineEnd);
       if (firstContent !== -1) {
         if (out.length > 0) out += '\n';
-        out += `<ol><li>${renderInline(source, firstContent, lineEnd)}</li>`;
+        out += '<ol><li>' + renderInline(source, firstContent, lineEnd) + '</li>';
         pos = nextPos;
         while (pos < len) {
           const oNl = source.indexOf('\n', pos);
@@ -457,7 +569,7 @@ export function renderMarkdown(markdown) {
           if (oc < 48 || oc > 57) break;
           const oContent = olContentStart(source, op, oEnd);
           if (oContent === -1) break;
-          out += `<li>${renderInline(source, oContent, oEnd)}</li>`;
+          out += '<li>' + renderInline(source, oContent, oEnd) + '</li>';
           pos = oNl === -1 ? len : oNl + 1;
         }
         out += '</ol>';
@@ -466,15 +578,26 @@ export function renderMarkdown(markdown) {
     }
 
     if (out.length > 0) out += '\n';
-    out += `<p>${renderInline(source, pos, lineEnd)}`;
+    out += '<p>' + renderInline(source, pos, lineEnd);
     pos = nextPos;
     while (pos < len) {
       const pNl = source.indexOf('\n', pos);
       const pEnd = pNl === -1 ? len : pNl;
-      if (pos === pEnd || isBlankRange(source, pos, pEnd) || isBlockStartAt(source, pos, pEnd)) {
+      if (pos === pEnd) break;
+      const pFirst = source.charCodeAt(pos);
+      if (
+        (pFirst < 128
+          ? BLOCK_OR_WS[pFirst] !== 0
+          : pFirst > 0x3000
+            ? pFirst === 0xfeff
+            : pFirst < 0x1680
+              ? pFirst === 160
+              : isWsChar(pFirst)) &&
+        (isBlankRange(source, pos, pEnd) || isBlockStartAt(source, pos, pEnd))
+      ) {
         break;
       }
-      out += `<br>${renderInline(source, pos, pEnd)}`;
+      out += '<br>' + renderInline(source, pos, pEnd);
       pos = pNl === -1 ? len : pNl + 1;
     }
     out += '</p>';
@@ -501,23 +624,24 @@ const LINE_HR_RE = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const LINE_HEADING_RE = /^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+[ \t]*)?$/;
 const LINE_LIST_RE = /^ {0,3}(?:[-*+]\s+|\d+\.\s+)/;
 const COLLAPSE_WS_RE = /\s{2,}|[^\S ]/g;
+const COLLAPSE_WS_TEST_RE = /  |[\t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
 const CRLF_RE = /\r\n?/g;
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 const WORD_TOKEN_RE = /[A-Za-z0-9]+(?:['’_.-][A-Za-z0-9]+)*[#+]*/g;
 
 function isWsChar(code) {
+  if (code === 32) return true;
+  if (code < 160) return code >= 9 && code <= 13;
+  if (code > 0x3000) return code === 0xfeff;
+  if (code < 0x1680) return code === 160;
   return (
-    code === 32 ||
-    (code >= 9 && code <= 13) ||
-    code === 160 ||
+    code === 0x3000 ||
     (code >= 0x2000 && code <= 0x200a) ||
     code === 0x1680 ||
     code === 0x2028 ||
     code === 0x2029 ||
     code === 0x202f ||
-    code === 0x205f ||
-    code === 0x3000 ||
-    code === 0xfeff
+    code === 0x205f
   );
 }
 
@@ -526,32 +650,6 @@ function firstNonSpaceOffset(str, start, end) {
   let i = start;
   while (i < limit && str.charCodeAt(i) === 32) i += 1;
   return i;
-}
-
-function isFenceOpenAt(str, start, end) {
-  const p = firstNonSpaceOffset(str, start, end);
-  return (
-    p + 2 < end &&
-    str.charCodeAt(p) === 96 &&
-    str.charCodeAt(p + 1) === 96 &&
-    str.charCodeAt(p + 2) === 96
-  );
-}
-
-function isFenceCloseAt(str, start, end) {
-  const p = firstNonSpaceOffset(str, start, end);
-  if (
-    p + 2 >= end ||
-    str.charCodeAt(p) !== 96 ||
-    str.charCodeAt(p + 1) !== 96 ||
-    str.charCodeAt(p + 2) !== 96
-  ) {
-    return false;
-  }
-  for (let i = p + 3; i < end; i += 1) {
-    if (!isWsChar(str.charCodeAt(i))) return false;
-  }
-  return true;
 }
 
 function protectInlineCodeOnLine(line, protect) {
@@ -705,100 +803,489 @@ function markdownToPlainTextFallback(text, truncateFences) {
   return text.replace(COLLAPSE_WS_RE, ' ').trim();
 }
 
-function markdownToPlainText(markdown, { truncateFences = false, maxChars = Infinity } = {}) {
+function isAsciiWordChar(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function stripInlineMarkdown(text) {
+  if (text.indexOf('](') !== -1) text = text.replace(LINK_RE, '$1');
+  const firstU = text.indexOf('_');
+  if (firstU !== -1 && text.indexOf('_', firstU + 1) !== -1) {
+    const tLen = text.length;
+    let hasOpenU = false;
+    let hasPairU = false;
+    let u = firstU;
+    while (u !== -1) {
+      if (hasOpenU) {
+        if (u + 1 === tLen || !isAsciiWordChar(text.charCodeAt(u + 1))) {
+          hasPairU = true;
+          break;
+        }
+      } else if (u === 0 || !isAsciiWordChar(text.charCodeAt(u - 1))) {
+        hasOpenU = true;
+      }
+      u = text.indexOf('_', u + 1);
+    }
+    if (hasPairU) {
+      const firstDD = text.indexOf('__', firstU);
+      if (firstDD !== -1 && text.indexOf('__', firstDD + 2) !== -1) {
+        text = text.replace(PLAIN_DUNDER_RE, '$1$2');
+      }
+      text = text.replace(PLAIN_UNDER_RE, '$1$2');
+    }
+  }
+  const firstStar = text.indexOf('*');
+  let strongReplaced = false;
+  let hasSecondStar = false;
+  if (firstStar !== -1) {
+    hasSecondStar = text.indexOf('*', firstStar + 1) !== -1;
+    if (hasSecondStar) {
+      const firstSS = text.indexOf('**', firstStar);
+      if (firstSS !== -1 && text.indexOf('**', firstSS + 2) !== -1) {
+        text = text.replace(PLAIN_STRONG_RE, '$1');
+        strongReplaced = true;
+      }
+    }
+  }
+  const firstTilde = text.indexOf('~~');
+  if (firstTilde !== -1 && text.indexOf('~~', firstTilde + 2) !== -1) {
+    text = text.replace(PLAIN_DEL_RE, '$1');
+  }
+  if (hasSecondStar) {
+    if (!strongReplaced) {
+      text = text.replace(PLAIN_EM_RE, '$1');
+    } else {
+      const s2 = text.indexOf('*');
+      if (s2 !== -1 && text.indexOf('*', s2 + 1) !== -1) {
+        text = text.replace(PLAIN_EM_RE, '$1');
+      }
+    }
+  }
+  return text;
+}
+
+let plainOut = '';
+let plainPendingSpace = false;
+let plainStopAfter = Infinity;
+
+function appendCollapsedRange(str, start, end) {
+  let s = start;
+  let e = end;
+  while (s < e) {
+    const c = str.charCodeAt(s);
+    if ((c > 32 && c < 160) || (c > 0x3000 && c !== 0xfeff) || !isWsChar(c)) break;
+    if (plainOut.length > 0) plainPendingSpace = true;
+    s += 1;
+  }
+  if (s >= e) return false;
+
+  let hadTrailingWs = false;
+  if (plainStopAfter === Infinity || e - s <= plainStopAfter + 1 - plainOut.length) {
+    while (e > s) {
+      const c = str.charCodeAt(e - 1);
+      if ((c > 32 && c < 160) || (c > 0x3000 && c !== 0xfeff) || !isWsChar(c)) break;
+      hadTrailingWs = true;
+      e -= 1;
+    }
+  }
+
+  // Fast path: check only the prefix we actually need (never scanning past stopAfter+1 or e).
+  const need =
+    plainStopAfter === Infinity
+      ? e - s
+      : plainStopAfter + 1 - plainOut.length - (plainPendingSpace ? 1 : 0);
+  const checkEnd = need <= 0 ? s : s + need < e ? s + need : e;
+
+  if (need <= 0) {
+    plainOut += ' ';
+    plainPendingSpace = false;
+    return true;
+  }
+
+  const seg = s === 0 && checkEnd === str.length ? str : str.slice(s, checkEnd);
+  if (!COLLAPSE_WS_TEST_RE.test(seg)) {
+    if (plainPendingSpace) {
+      plainOut += ' ';
+      plainPendingSpace = false;
+      if (plainOut.length > plainStopAfter) return true;
+    }
+    plainOut += seg;
+    if (plainOut.length > plainStopAfter) return true;
+    if (hadTrailingWs && plainOut.length > 0) plainPendingSpace = true;
+    return false;
+  }
+
+  // Slow path: collapse whitespace runs in [s, e).
+  const stopAfter = plainStopAfter;
+  let out = plainOut;
+  let pendingSpace = plainPendingSpace;
+  let i = s;
+  while (i < e) {
+    while (i < e) {
+      const c = str.charCodeAt(i);
+      if (c > 32 && c < 160) break;
+      if (c > 0x3000 && c !== 0xfeff) break;
+      if (!isWsChar(c)) break;
+      if (out.length > 0) pendingSpace = true;
+      i += 1;
+    }
+    if (i >= e) break;
+    const runStart = i;
+    i += 1;
+    while (i < e) {
+      const c = str.charCodeAt(i);
+      if (c > 32 && c < 160) {
+        i += 1;
+        continue;
+      }
+      if (c > 0x3000 && c !== 0xfeff) {
+        i += 1;
+        continue;
+      }
+      if (isWsChar(c)) break;
+      i += 1;
+    }
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+      if (out.length > stopAfter) {
+        plainOut = out;
+        plainPendingSpace = false;
+        return true;
+      }
+    }
+    if (stopAfter !== Infinity) {
+      const rem = stopAfter + 1 - out.length;
+      if (i - runStart >= rem) {
+        plainOut = out + str.slice(runStart, runStart + rem);
+        plainPendingSpace = false;
+        return true;
+      }
+    }
+    out += str.slice(runStart, i);
+  }
+
+  plainOut = out;
+  plainPendingSpace = hadTrailingWs && out.length > 0 ? true : pendingSpace;
+  return false;
+}
+
+function markdownToPlainText(markdown, truncateFences = false, maxChars = Infinity) {
   let source = String(markdown ?? '');
   if (source.length === 0) return '';
   if (source.indexOf('\r') !== -1) source = source.replace(CRLF_RE, '\n');
   const len = source.length;
 
-  const stopAfter = Number.isFinite(maxChars) ? maxChars : Infinity;
-  let out = '';
-  let pendingSpace = false;
+  plainOut = '';
+  plainPendingSpace = false;
+  plainStopAfter = Number.isFinite(maxChars) ? maxChars : Infinity;
   let pos = 0;
-
-  const appendCollapsed = (segment) => {
-    const sLen = segment.length;
-    let i = 0;
-    while (i < sLen) {
-      while (i < sLen && isWsChar(segment.charCodeAt(i))) {
-        if (out.length > 0) pendingSpace = true;
-        i += 1;
-      }
-      if (i >= sLen) break;
-      const runStart = i;
-      i += 1;
-      while (i < sLen && !isWsChar(segment.charCodeAt(i))) i += 1;
-      if (pendingSpace) {
-        out += ' ';
-        pendingSpace = false;
-        if (out.length > stopAfter) return true;
-      }
-      if (stopAfter !== Infinity) {
-        const need = stopAfter + 1 - out.length;
-        if (i - runStart >= need) {
-          out += segment.slice(runStart, runStart + need);
-          return true;
-        }
-      }
-      out += segment.slice(runStart, i);
-    }
-    return false;
-  };
 
   while (pos < len) {
     const nl = source.indexOf('\n', pos);
     const lineEnd = nl === -1 ? len : nl;
     const nextPos = nl === -1 ? len : nl + 1;
 
-    if (isFenceOpenAt(source, pos, lineEnd)) {
-      let scanPos = nextPos;
-      let closeNext = -1;
-      while (scanPos < len) {
-        const sNl = source.indexOf('\n', scanPos);
-        const sEnd = sNl === -1 ? len : sNl;
-        const sNext = sNl === -1 ? len : sNl + 1;
-        if (isFenceCloseAt(source, scanPos, sEnd)) {
-          closeNext = sNext;
-          break;
-        }
-        scanPos = sNext;
-      }
-
-      if (closeNext !== -1) {
-        if (out.length > 0) pendingSpace = true;
-        // Extract code lines from [nextPos, scanPos).
-        let cPos = nextPos;
-        let snippet = '';
-        let count = 0;
-        while (cPos < scanPos) {
-          const cNl = source.indexOf('\n', cPos);
-          const cEnd = cNl === -1 || cNl >= scanPos ? scanPos : cNl;
-          const trimmed = source.slice(cPos, cEnd).trim();
-          if (trimmed) {
-            if (count > 0) snippet += ' ';
-            snippet += trimmed;
-            count += 1;
-            if (truncateFences && (count >= 2 || snippet.length >= 60)) break;
-          }
-          cPos = cEnd >= scanPos ? scanPos : cEnd + 1;
-        }
-        if (truncateFences && snippet.length > 60) {
-          snippet = snippet.slice(0, 60);
-        }
-        if (snippet && appendCollapsed(snippet)) {
-          return out;
-        }
-        if (out.length > 0) pendingSpace = true;
-        pos = closeNext;
-        continue;
-      }
-
-      // Unclosed fence: replace marker line with space and continue parsing normally.
-      if (out.length > 0) pendingSpace = true;
+    if (pos === lineEnd) {
       pos = nextPos;
       continue;
     }
 
+    let cStart = pos;
+    let cEnd = lineEnd;
+    let p = firstNonSpaceOffset(source, cStart, cEnd);
+    let ch = p < cEnd ? source.charCodeAt(p) : 0;
+
+    if (ch === 96 && p + 2 < cEnd && source.charCodeAt(p + 1) === 96 && source.charCodeAt(p + 2) === 96) {
+      const closeLineStart = findFenceCloseLineStart(source, nextPos, len);
+      if (closeLineStart !== -1) {
+        if (plainOut.length > 0) plainPendingSpace = true;
+        // Extract code lines from [nextPos, closeLineStart) without allocating trimmed strings.
+        let cPos = nextPos;
+        let count = 0;
+        let budget = truncateFences ? 60 : Infinity;
+        while (cPos < closeLineStart && budget > 0) {
+          const cNl = source.indexOf('\n', cPos);
+          const lEnd = cNl === -1 || cNl >= closeLineStart ? closeLineStart : cNl;
+          let ts = cPos;
+          while (ts < lEnd && isWsChar(source.charCodeAt(ts))) ts += 1;
+          let te = lEnd;
+          while (te > ts && isWsChar(source.charCodeAt(te - 1))) te -= 1;
+          if (ts < te) {
+            if (count > 0) {
+              if (plainOut.length > 0) plainPendingSpace = true;
+              budget -= 1;
+              if (budget <= 0) break;
+            }
+            const segEnd = te - ts > budget ? ts + budget : te;
+            if (appendCollapsedRange(source, ts, segEnd)) {
+              const res = plainOut;
+              plainOut = '';
+              return res;
+            }
+            budget -= segEnd - ts;
+            count += 1;
+            if (truncateFences && count >= 2) break;
+          }
+          cPos = lEnd >= closeLineStart ? closeLineStart : lEnd + 1;
+        }
+        if (plainOut.length > 0) plainPendingSpace = true;
+        const closeNl = source.indexOf('\n', closeLineStart + 3);
+        pos = closeNl === -1 ? len : closeNl + 1;
+        continue;
+      }
+
+      // Unclosed fence: replace marker line with space and continue parsing normally.
+      if (plainOut.length > 0) plainPendingSpace = true;
+      pos = nextPos;
+      continue;
+    }
+
+    // Only fall back to link-first stripPlainLine when the line starts with `[`
+    // (a link later on the line cannot reveal a leading block prefix).
+    let linkNeedsFallback = false;
+    if (ch === 91) {
+      const li = source.indexOf('](', p);
+      if (li !== -1 && li < cEnd) linkNeedsFallback = true;
+    }
+
+    if (!linkNeedsFallback) {
+      if (ch === 62) {
+        cStart = p + 1;
+        if (cStart < cEnd && isWsChar(source.charCodeAt(cStart))) cStart += 1;
+        p = firstNonSpaceOffset(source, cStart, cEnd);
+        ch = p < cEnd ? source.charCodeAt(p) : 0;
+        if (ch === 91) {
+          const li = source.indexOf('](', p);
+          if (li !== -1 && li < cEnd) linkNeedsFallback = true;
+        }
+      }
+    }
+
+    if (!linkNeedsFallback) {
+      if ((ch === 45 || ch === 42 || ch === 95) && isHrAt(source, p, cEnd)) {
+        if (plainOut.length > 0) plainPendingSpace = true;
+        pos = nextPos;
+        continue;
+      }
+
+      if (ch === 35) {
+        let k = p + 1;
+        while (k < cEnd && source.charCodeAt(k) === 35) k += 1;
+        const level = k - p;
+        if (level <= 6 && k < cEnd) {
+          const sp = source.charCodeAt(k);
+          if (sp === 32 || sp === 9) {
+            k += 1;
+            while (k < cEnd) {
+              const sc = source.charCodeAt(k);
+              if (sc !== 32 && sc !== 9) break;
+              k += 1;
+            }
+            cStart = k;
+            // Strip optional trailing [ \t]+#+[ \t]* (preserving C#, F#, foo#).
+            let te = cEnd;
+            while (te > cStart) {
+              const tc = source.charCodeAt(te - 1);
+              if (tc !== 32 && tc !== 9) break;
+              te -= 1;
+            }
+            let hStart = te;
+            while (hStart > cStart && source.charCodeAt(hStart - 1) === 35) hStart -= 1;
+            if (hStart < te && hStart > cStart) {
+              const prev = source.charCodeAt(hStart - 1);
+              if (prev === 32 || prev === 9) {
+                let wsStart = hStart - 1;
+                while (wsStart > cStart) {
+                  const wc = source.charCodeAt(wsStart - 1);
+                  if (wc !== 32 && wc !== 9) break;
+                  wsStart -= 1;
+                }
+                cEnd = wsStart;
+              }
+            }
+            p = firstNonSpaceOffset(source, cStart, cEnd);
+            ch = p < cEnd ? source.charCodeAt(p) : 0;
+            if (ch === 91) {
+              const li = source.indexOf('](', p);
+              if (li !== -1 && li < cEnd) linkNeedsFallback = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (!linkNeedsFallback) {
+      if (ch === 45 || ch === 42 || ch === 43) {
+        const lc = ulContentStart(source, p, cEnd);
+        if (lc !== -1) cStart = lc;
+      } else if (ch >= 48 && ch <= 57) {
+        const lc = olContentStart(source, p, cEnd);
+        if (lc !== -1) cStart = lc;
+      }
+
+      if (cStart >= cEnd) {
+        if (plainOut.length > 0) plainPendingSpace = true;
+        pos = nextPos;
+        continue;
+      }
+
+      // Single inline marker scan on the stripped [cStart, cEnd) range.
+      PLAIN_INLINE_G_RE.lastIndex = cStart;
+      const m = PLAIN_INLINE_G_RE.exec(source);
+      if (m === null || m.index >= cEnd) {
+        if (appendCollapsedRange(source, cStart, cEnd)) {
+          const res = plainOut;
+          plainOut = '';
+          return res;
+        }
+        if (plainOut.length > 0) plainPendingSpace = true;
+        pos = nextPos;
+        continue;
+      }
+
+      const bt = source.indexOf('`', m.index);
+      if (bt === -1 || bt >= cEnd) {
+        const stripped = stripInlineMarkdown(source.slice(cStart, cEnd));
+        if (appendCollapsedRange(stripped, 0, stripped.length)) {
+          const res = plainOut;
+          plainOut = '';
+          return res;
+        }
+        if (plainOut.length > 0) plainPendingSpace = true;
+        pos = nextPos;
+        continue;
+      }
+
+      // Has backticks on [cStart, cEnd): single scan collects backtick pairs and checks other inline markers.
+      const btSpans = [];
+      let btPos = bt;
+      let otherInline = m.index < bt;
+      let scan = cStart;
+      let unclosed = false;
+      while (btPos !== -1 && btPos < cEnd) {
+        if (!otherInline && btPos > scan && scan > cStart) {
+          PLAIN_INLINE_G_RE.lastIndex = scan;
+          const om = PLAIN_INLINE_G_RE.exec(source);
+          if (om !== null && om.index < btPos) otherInline = true;
+        }
+        let runEnd = btPos + 1;
+        while (runEnd < cEnd && source.charCodeAt(runEnd) === 96) runEnd += 1;
+        const runLen = runEnd - btPos;
+        const closePos =
+          runLen === 1
+            ? source.indexOf('`', runEnd)
+            : indexOfRunBounded(source, 96, runLen, runEnd, cEnd);
+        if (closePos === -1 || closePos >= cEnd) {
+          unclosed = true;
+          break;
+        }
+        scan = closePos + runLen;
+        btSpans.push(btPos, runEnd, closePos, scan);
+        btPos = source.indexOf('`', scan);
+      }
+      if (unclosed) {
+        plainOut = '';
+        return markdownToPlainTextFallback(source, truncateFences);
+      }
+      if (!otherInline && scan < cEnd) {
+        PLAIN_INLINE_G_RE.lastIndex = scan;
+        const om = PLAIN_INLINE_G_RE.exec(source);
+        if (om !== null && om.index < cEnd) otherInline = true;
+      }
+
+      if (!otherInline) {
+        // Pure backtick line: emit plain and code-span contents directly without sentinels!
+        let emit = cStart;
+        for (let i = 0; i < btSpans.length; i += 4) {
+          const spanStart = btSpans[i];
+          const codeStart = btSpans[i + 1];
+          const codeEnd = btSpans[i + 2];
+          if (emit < spanStart && appendCollapsedRange(source, emit, spanStart)) {
+            const res = plainOut;
+            plainOut = '';
+            return res;
+          }
+          if (codeStart < codeEnd && appendCollapsedRange(source, codeStart, codeEnd)) {
+            const res = plainOut;
+            plainOut = '';
+            return res;
+          }
+          emit = btSpans[i + 3];
+        }
+        if (emit < cEnd && appendCollapsedRange(source, emit, cEnd)) {
+          const res = plainOut;
+          plainOut = '';
+          return res;
+        }
+        if (plainOut.length > 0) plainPendingSpace = true;
+        pos = nextPos;
+        continue;
+      }
+
+      // Line has BOTH backticks AND other inline markers: protect code spans with sentinel.
+      let sentinel = '\u0000';
+      while (true) {
+        const sIdx = source.indexOf(sentinel, cStart);
+        if (sIdx === -1 || sIdx >= cEnd) break;
+        sentinel += '\u0000';
+      }
+      const spanCount = btSpans.length >> 2;
+      const protectedSegments = new Array(spanCount);
+      let working = '';
+      let last = cStart;
+      for (let i = 0, si = 0; i < btSpans.length; i += 4, si += 1) {
+        const spanStart = btSpans[i];
+        const codeStart = btSpans[i + 1];
+        const codeEnd = btSpans[i + 2];
+        working += source.slice(last, spanStart) + sentinel + si + sentinel;
+        protectedSegments[si] = source.slice(codeStart, codeEnd);
+        last = btSpans[i + 3];
+      }
+      working += source.slice(last, cEnd);
+      working = stripInlineMarkdown(working);
+      // Restore protected segments directly into appendCollapsedRange without building full string.
+      const sLen = sentinel.length;
+      if (sLen === 1) {
+        let rPos = 0;
+        while (true) {
+          const sStart = working.indexOf('\u0000', rPos);
+          if (sStart === -1) break;
+          const sEnd = working.indexOf('\u0000', sStart + 1);
+          if (sEnd === -1) break;
+          if (rPos < sStart && appendCollapsedRange(working, rPos, sStart)) {
+            const res = plainOut;
+            plainOut = '';
+            return res;
+          }
+          const seg = protectedSegments[Number(working.slice(sStart + 1, sEnd))];
+          if (seg.length > 0 && appendCollapsedRange(seg, 0, seg.length)) {
+            const res = plainOut;
+            plainOut = '';
+            return res;
+          }
+          rPos = sEnd + 1;
+        }
+        if (rPos < working.length && appendCollapsedRange(working, rPos, working.length)) {
+          const res = plainOut;
+          plainOut = '';
+          return res;
+        }
+      } else {
+        const tokenRe = new RegExp(`${sentinel}(\\d+)${sentinel}`, 'g');
+        const restored = working.replace(tokenRe, (_full, idx) => protectedSegments[Number(idx)]);
+        if (appendCollapsedRange(restored, 0, restored.length)) {
+          const res = plainOut;
+          plainOut = '';
+          return res;
+        }
+      }
+      if (plainOut.length > 0) plainPendingSpace = true;
+      pos = nextPos;
+      continue;
+    }
+
+    // Line starts with `[` (possibly after `>`/`#`) and contains `](`: exact link-first path.
     const line = source.slice(pos, lineEnd);
     let sentinel = '\u0000';
     let protectedSegments = null;
@@ -816,32 +1303,37 @@ function markdownToPlainText(markdown, { truncateFences = false, maxChars = Infi
       };
       working = protectInlineCodeOnLine(line, protect);
       if (working === null) {
+        plainOut = '';
         return markdownToPlainTextFallback(source, truncateFences);
       }
     }
 
     const stripped = stripPlainLine(working, protectedSegments, sentinel);
-    if (appendCollapsed(stripped)) {
-      return out;
+    if (appendCollapsedRange(stripped, 0, stripped.length)) {
+      const res = plainOut;
+      plainOut = '';
+      return res;
     }
-    if (out.length > 0) pendingSpace = true;
+    if (plainOut.length > 0) plainPendingSpace = true;
     pos = nextPos;
   }
 
-  return out;
+  const res = plainOut;
+  plainOut = '';
+  return res;
 }
 
 export function extractPlainSummary(markdown, maxLen = 140) {
   const limit = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : 140;
   if (limit === 0) return '';
-  const text = markdownToPlainText(markdown, { truncateFences: true, maxChars: limit });
+  const text = markdownToPlainText(markdown, true, limit);
 
   if (text.length <= limit) return text;
   return `${text.slice(0, limit - 1)}…`;
 }
 
 export function estimateReadingTime(markdown) {
-  const plain = markdownToPlainText(markdown, { truncateFences: false });
+  const plain = markdownToPlainText(markdown, false);
   if (!plain) return 1;
 
   const cjkMatches = plain.match(CJK_CHAR_RE);

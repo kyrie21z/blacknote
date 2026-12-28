@@ -673,7 +673,7 @@ function renderComposeTags() {
     `<span class="selected-tag" data-tag="${escapeAttr(tag)}">${safeText(tag)}` +
     `<button class="selected-tag-remove" type="button" data-tag-index="${index}" aria-label="移除标签 ${escapeAttr(tag)}">×</button></span>`
   ).join('');
-  $('compose-tags-counter').textContent = `${state.composeTags.length} / 5`;
+  $('compose-tags-counter').textContent = `${state.composeTags.length} / 8`;
 }
 
 function toggleRecommendedTag(tag) {
@@ -682,8 +682,8 @@ function toggleRecommendedTag(tag) {
     state.composeTags = state.composeTags.filter((t) => t !== existing);
     setFieldError('compose-tags-error', '');
   } else {
-    if (state.composeTags.length >= 5) {
-      setFieldError('compose-tags-error', '最多选择 5 个标签');
+    if (state.composeTags.length >= 8) {
+      setFieldError('compose-tags-error', '最多选择 8 个标签');
       return;
     }
     state.composeTags.push(tag);
@@ -708,8 +708,8 @@ function addCustomTag() {
     setFieldError('compose-tags-error', '该标签已添加');
     return;
   }
-  if (state.composeTags.length >= 5) {
-    setFieldError('compose-tags-error', '最多选择 5 个标签');
+  if (state.composeTags.length >= 8) {
+    setFieldError('compose-tags-error', '最多选择 8 个标签');
     return;
   }
   state.composeTags.push(tag);
@@ -748,7 +748,7 @@ function clearComposeDraft() {
   $('compose-title').value = '';
   $('compose-content').value = '';
   $('compose-custom-tag-input').value = '';
-  $('compose-title-counter').textContent = '0 / 80';
+  $('compose-title-counter').textContent = '0 / 120';
   $('compose-content-counter').textContent = '0 / 20000';
   state.composeTags = [];
   setComposeErrors({});
@@ -780,11 +780,11 @@ async function submitCompose(event) {
   const tags = state.composeTags.slice();
   const errors = {};
   if (!title) errors.title = '请输入标题';
-  else if (title.length > 80) errors.title = '标题最多 80 个字符';
+  else if (title.length > 120) errors.title = '标题最多 120 个字符';
   if (!content) errors.content = '请输入正文内容';
   else if (content.length > 20000) errors.content = '正文最多 20000 个字符';
   if (tags.length < 1) errors.tags = '请至少添加 1 个标签';
-  else if (tags.length > 5) errors.tags = '最多添加 5 个标签';
+  else if (tags.length > 8) errors.tags = '最多添加 8 个标签';
   else if (tags.some((t) => t.length > 24)) errors.tags = '单个标签最多 24 个字符';
   setComposeErrors(errors);
   setComposeFormError('');
@@ -969,7 +969,7 @@ function bindStaticListeners() {
   $('compose-mode-write').addEventListener('click', () => setComposeMode('write'));
   $('compose-mode-preview').addEventListener('click', () => setComposeMode('preview'));
   $('compose-title').addEventListener('input', () => {
-    $('compose-title-counter').textContent = `${$('compose-title').value.length} / 80`;
+    $('compose-title-counter').textContent = `${$('compose-title').value.length} / 120`;
     if ($('compose-title').value.trim()) setFieldError('compose-title-error', '', 'compose-title');
   });
   $('compose-content').addEventListener('input', () => {
