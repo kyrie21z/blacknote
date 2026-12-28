@@ -123,3 +123,50 @@ export function validateNoteInput(input) {
     error: firstError(errors),
   };
 }
+
+export function validateCommentInput(input) {
+  const errors = {};
+  const body = input && typeof input === 'object' ? input : {};
+  const rawContent = body.content;
+  const rawParentId = body.parentId;
+
+  let content = '';
+  if (typeof rawContent !== 'string') {
+    errors.content = '请输入评论内容';
+  } else {
+    content = rawContent.trim();
+    if (!content) {
+      errors.content = '请输入评论内容';
+    } else if (rawContent.length > 1000 || content.length > 1000) {
+      errors.content = '评论内容最多 1000 个字符';
+    }
+  }
+
+  let parentId = null;
+  if (rawParentId !== undefined && rawParentId !== null && rawParentId !== '') {
+    if (typeof rawParentId === 'number') {
+      if (Number.isSafeInteger(rawParentId) && rawParentId > 0) {
+        parentId = rawParentId;
+      } else {
+        errors.parentId = '回复目标无效';
+      }
+    } else if (typeof rawParentId === 'string' && /^\d+$/.test(rawParentId)) {
+      const parsed = Number(rawParentId);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        parentId = parsed;
+      } else {
+        errors.parentId = '回复目标无效';
+      }
+    } else {
+      errors.parentId = '回复目标无效';
+    }
+  }
+
+  const ok = Object.keys(errors).length === 0;
+  return {
+    ok,
+    data: ok ? { content, parentId } : null,
+    errors,
+    error: firstError(errors),
+  };
+}

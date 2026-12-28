@@ -17,7 +17,7 @@ import {
   expiredSessionCookie,
   ensureVisitorId,
 } from './auth.js';
-import { validateAuthInput, validateNoteInput } from './validation.js';
+import { validateAuthInput, validateNoteInput, validateCommentInput } from './validation.js';
 import { extractPlainSummary } from './markdown.js';
 import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.js';
 
@@ -97,7 +97,7 @@ function readJsonBody(req) {
   });
 }
 
-function formatNote(row, tagsForNote, liked) {
+function formatNote(row, tagsForNote, liked, commentCount = 0) {
   return {
     id: row.id,
     title: row.title,
@@ -107,8 +107,35 @@ function formatNote(row, tagsForNote, liked) {
     tags: tagsForNote,
     likeCount: row.like_count,
     liked,
+    commentCount,
     createdAt: row.created_at,
   };
+}
+
+function formatComment(row, liked, canDelete, includeReplies = false) {
+  const formatted = {
+    id: row.id,
+    noteId: row.note_id,
+    parentId: row.parent_id,
+    rootId: row.root_id,
+    authorId: row.author_id,
+    authorUsername: row.author_username,
+    replyToUserId: row.reply_to_user_id,
+    replyToUsername: row.reply_to_username,
+    content: row.content,
+    likeCount: row.like_count,
+    liked: Boolean(liked),
+    canDelete: Boolean(canDelete),
+    createdAt: row.created_at,
+  };
+  if (includeReplies) formatted.replies = [];
+  return formatted;
+}
+
+function parsePositiveId(raw) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 function serveStaticFile(res, filePath) {
@@ -151,12 +178,68 @@ export function createApp({ dbPath, publicDir } = {}) {
   const insertTag = db.prepare(
     'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
   );
+  const selectCommentCountsByNote = db.prepare(
+    'SELECT note_id, COUNT(*) AS count FROM comments GROUP BY note_id'
+  );
+  const selectCommentCountForNote = db.prepare(
+    'SELECT COUNT(*) AS count FROM comments WHERE note_id = ?'
+  );
+  const selectCommentById = db.prepare('SELECT * FROM comments WHERE id = ?');
+  const selectTopCommentsByNote = db.prepare(
+    `SELECT * FROM comments
+     WHERE note_id = ? AND root_id IS NULL
+     ORDER BY created_at DESC, id DESC`
+  );
+  const selectRepliesByNote = db.prepare(
+    `SELECT * FROM comments
+     WHERE note_id = ? AND root_id IS NOT NULL
+     ORDER BY created_at ASC, id ASC`
+  );
+  const selectCommentLikesForNoteUser = db.prepare(
+    `SELECT cl.comment_id
+     FROM comment_likes cl
+     JOIN comments c ON c.id = cl.comment_id
+     WHERE c.note_id = ? AND cl.user_id = ?`
+  );
+  const selectCommentLike = db.prepare(
+    'SELECT 1 FROM comment_likes WHERE comment_id = ? AND user_id = ?'
+  );
+  const insertComment = db.prepare(
+    `INSERT INTO comments (
+       note_id, parent_id, root_id, reply_to_user_id, reply_to_username,
+       author_id, author_username, content, like_count, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  );
+  const insertCommentLike = db.prepare(
+    'INSERT INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)'
+  );
+  const deleteCommentLike = db.prepare(
+    'DELETE FROM comment_likes WHERE comment_id = ? AND user_id = ?'
+  );
+  const incrementCommentLike = db.prepare(
+    'UPDATE comments SET like_count = like_count + 1 WHERE id = ?'
+  );
+  const decrementCommentLike = db.prepare(
+    'UPDATE comments SET like_count = MAX(0, like_count - 1) WHERE id = ?'
+  );
+  const selectReplyCountByRoot = db.prepare(
+    'SELECT COUNT(*) AS count FROM comments WHERE root_id = ?'
+  );
+  const deleteCommentById = db.prepare('DELETE FROM comments WHERE id = ?');
 
   function getAllTagsByNote() {
     const map = new Map();
     for (const row of selectNoteTags.all()) {
       if (!map.has(row.note_id)) map.set(row.note_id, []);
       map.get(row.note_id).push(row.tag);
+    }
+    return map;
+  }
+
+  function getAllCommentCountsByNote() {
+    const map = new Map();
+    for (const row of selectCommentCountsByNote.all()) {
+      map.set(row.note_id, row.count);
     }
     return map;
   }
@@ -324,6 +407,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         }
 
         const tagsByNote = getAllTagsByNote();
+        const commentCountsByNote = getAllCommentCountsByNote();
         const likedSet = new Set(selectLikesByActor.all(actorKey).map((r) => r.note_id));
 
         if (sort === 'relevant' && q) {
@@ -332,7 +416,12 @@ export function createApp({ dbPath, publicDir } = {}) {
             const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY n.created_at DESC, n.id DESC`;
             const rows = db.prepare(sql).all(...params);
             const notes = rows.map((row) =>
-              formatNote(row, tagsByNote.get(row.id) || [], likedSet.has(row.id))
+              formatNote(
+                row,
+                tagsByNote.get(row.id) || [],
+                likedSet.has(row.id),
+                commentCountsByNote.get(row.id) || 0
+              )
             );
             sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
             return;
@@ -352,7 +441,12 @@ export function createApp({ dbPath, publicDir } = {}) {
           }));
           const ranked = rankNotes(candidates, q);
           const notes = ranked.map(({ note }) =>
-            formatNote(note, note.tags, likedSet.has(note.id))
+            formatNote(
+              note,
+              note.tags,
+              likedSet.has(note.id),
+              commentCountsByNote.get(note.id) || 0
+            )
           );
           sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
           return;
@@ -373,9 +467,137 @@ export function createApp({ dbPath, publicDir } = {}) {
         const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY ${orderBy}`;
         const rows = db.prepare(sql).all(...params);
         const notes = rows.map((row) =>
-          formatNote(row, tagsByNote.get(row.id) || [], likedSet.has(row.id))
+          formatNote(
+            row,
+            tagsByNote.get(row.id) || [],
+            likedSet.has(row.id),
+            commentCountsByNote.get(row.id) || 0
+          )
         );
         sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+        return;
+      }
+
+      const noteCommentsMatch = /^\/api\/notes\/([^/]+)\/comments$/.exec(pathname);
+      if (method === 'GET' && noteCommentsMatch) {
+        const noteId = parsePositiveId(noteCommentsMatch[1]);
+        if (!noteId) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const note = selectNoteById.get(noteId);
+        if (!note) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const likedSet = sessionUser
+          ? new Set(
+              selectCommentLikesForNoteUser
+                .all(noteId, sessionUser.id)
+                .map((r) => r.comment_id)
+            )
+          : new Set();
+        const canDeleteRow = (row) =>
+          Boolean(
+            sessionUser &&
+              (sessionUser.id === row.author_id || sessionUser.id === note.author_id)
+          );
+
+        const topRows = selectTopCommentsByNote.all(noteId);
+        const replyRows = selectRepliesByNote.all(noteId);
+        const topById = new Map();
+        const comments = topRows.map((row) => {
+          const formatted = formatComment(
+            row,
+            likedSet.has(row.id),
+            canDeleteRow(row),
+            true
+          );
+          topById.set(row.id, formatted);
+          return formatted;
+        });
+        for (const row of replyRows) {
+          const top = topById.get(row.root_id);
+          if (!top) continue;
+          top.replies.push(
+            formatComment(row, likedSet.has(row.id), canDeleteRow(row), false)
+          );
+        }
+        const commentCount = topRows.length + replyRows.length;
+        sendJson(res, 200, { noteId, commentCount, comments }, newCookies);
+        return;
+      }
+
+      if (method === 'POST' && noteCommentsMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再发表评论' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteCommentsMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const existingNote = selectNoteById.get(noteId);
+        if (!existingNote) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const validation = validateCommentInput(body.data);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
+          return;
+        }
+        const { content, parentId } = validation.data;
+        const createdAt = new Date().toISOString();
+
+        const result = runInTransaction(db, () => {
+          const note = selectNoteById.get(noteId);
+          if (!note) return { status: 404, payload: { error: '笔记不存在' } };
+
+          let rootId = null;
+          let replyToUserId = null;
+          let replyToUsername = null;
+          if (parentId !== null) {
+            const parent = selectCommentById.get(parentId);
+            if (!parent) {
+              return { status: 404, payload: { error: '要回复的评论不存在' } };
+            }
+            if (parent.note_id !== noteId) {
+              return { status: 400, payload: { error: '回复目标不属于当前笔记' } };
+            }
+            rootId = parent.root_id ?? parent.id;
+            replyToUserId = parent.author_id;
+            replyToUsername = parent.author_username;
+          }
+
+          const info = insertComment.run(
+            noteId,
+            parentId,
+            rootId,
+            replyToUserId,
+            replyToUsername,
+            sessionUser.id,
+            sessionUser.username,
+            content,
+            createdAt
+          );
+          const commentId = Number(info.lastInsertRowid);
+          const row = selectCommentById.get(commentId);
+          const commentCount = selectCommentCountForNote.get(noteId).count;
+          const comment = formatComment(row, false, true, rootId === null);
+          return { status: 201, payload: { comment, commentCount } };
+        });
+
+        sendJson(res, result.status, result.payload, newCookies);
         return;
       }
 
@@ -396,10 +618,11 @@ export function createApp({ dbPath, publicDir } = {}) {
           : `visitor:${ensureVisitor()}`;
         const liked = Boolean(selectNoteLike.get(id, actorKey));
         const tagsByNote = getAllTagsByNote();
+        const commentCount = selectCommentCountForNote.get(id).count;
         sendJson(
           res,
           200,
-          { note: formatNote(row, tagsByNote.get(id) || [], liked) },
+          { note: formatNote(row, tagsByNote.get(id) || [], liked, commentCount) },
           newCookies
         );
         return;
@@ -495,6 +718,96 @@ export function createApp({ dbPath, publicDir } = {}) {
           return;
         }
         sendJson(res, 200, result, newCookies);
+        return;
+      }
+
+      const commentLikeMatch = /^\/api\/comments\/([^/]+)\/like$/.exec(pathname);
+      if (method === 'POST' && commentLikeMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再点赞评论' }, newCookies);
+          return;
+        }
+        const commentId = parsePositiveId(commentLikeMatch[1]);
+        if (!commentId) {
+          req.resume();
+          sendJson(res, 404, { error: '评论不存在' }, newCookies);
+          return;
+        }
+        const createdAt = new Date().toISOString();
+        const result = runInTransaction(db, () => {
+          const comment = selectCommentById.get(commentId);
+          if (!comment) return null;
+          const existing = selectCommentLike.get(commentId, sessionUser.id);
+          let liked;
+          if (existing) {
+            deleteCommentLike.run(commentId, sessionUser.id);
+            decrementCommentLike.run(commentId);
+            liked = false;
+          } else {
+            insertCommentLike.run(commentId, sessionUser.id, createdAt);
+            incrementCommentLike.run(commentId);
+            liked = true;
+          }
+          const updated = selectCommentById.get(commentId);
+          return {
+            commentId,
+            noteId: comment.note_id,
+            liked,
+            likeCount: updated.like_count,
+          };
+        });
+        if (!result) {
+          req.resume();
+          sendJson(res, 404, { error: '评论不存在' }, newCookies);
+          return;
+        }
+        sendJson(res, 200, result, newCookies);
+        return;
+      }
+
+      const commentIdMatch = /^\/api\/comments\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && commentIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再删除评论' }, newCookies);
+          return;
+        }
+        const commentId = parsePositiveId(commentIdMatch[1]);
+        if (!commentId) {
+          req.resume();
+          sendJson(res, 404, { error: '评论不存在' }, newCookies);
+          return;
+        }
+        const result = runInTransaction(db, () => {
+          const comment = selectCommentById.get(commentId);
+          if (!comment) return { status: 404, payload: { error: '评论不存在' } };
+          const note = selectNoteById.get(comment.note_id);
+          if (
+            !note ||
+            (sessionUser.id !== comment.author_id && sessionUser.id !== note.author_id)
+          ) {
+            return { status: 403, payload: { error: '无权删除该评论' } };
+          }
+          const deletedCount =
+            comment.root_id === null
+              ? 1 + selectReplyCountByRoot.get(comment.id).count
+              : 1;
+          deleteCommentById.run(comment.id);
+          const commentCount = selectCommentCountForNote.get(comment.note_id).count;
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              commentId: comment.id,
+              noteId: comment.note_id,
+              deletedCount,
+              commentCount,
+            },
+          };
+        });
+        req.resume();
+        sendJson(res, result.status, result.payload, newCookies);
         return;
       }
 

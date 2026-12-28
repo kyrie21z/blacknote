@@ -21,6 +21,16 @@ const state = {
   detailNote: null,
   detailSeq: 0,
   loadSeq: 0,
+  comments: [],
+  commentsNoteId: null,
+  commentsLoading: false,
+  commentsError: '',
+  commentsSeq: 0,
+  replyTarget: null,
+  commentSubmitting: false,
+  commentLikeInFlight: new Set(),
+  commentDeleteInFlight: new Set(),
+  pendingDetailNoteId: null,
   authMode: 'login',
   composeMode: 'write',
   composeTags: [],
@@ -52,6 +62,21 @@ function safeText(value) {
   return escapeHtml(String(value == null ? '' : value));
 }
 
+function formatCommentContent(text) {
+  return safeText(text).replace(/\r?\n/g, '<br>');
+}
+
+function normalizeCommentCount(value) {
+  return Math.max(0, Number(value) || 0);
+}
+
+function getAvatarInitial(username) {
+  const trimmed = String(username == null ? '' : username).trim();
+  if (!trimmed) return '?';
+  const chars = Array.from(trimmed);
+  return safeText(chars[0].toUpperCase());
+}
+
 function formatTime(iso) {
   if (!iso) return '';
   const date = new Date(iso);
@@ -69,6 +94,10 @@ function getNoteReadingTimeText(note) {
 
 function heartSvg() {
   return '<svg class="heart-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"></path></svg>';
+}
+
+function commentSvg() {
+  return '<svg class="comment-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>';
 }
 
 async function api(url, options = {}) {
@@ -112,6 +141,7 @@ function renderHeaderAuth() {
       '<button class="btn btn-ghost" type="button" data-testid="open-auth-btn" id="open-auth-btn">登录 / 注册</button>';
     $('open-auth-btn').addEventListener('click', () => {
       state.pendingCompose = false;
+      state.pendingDetailNoteId = null;
       openAuthModal();
     });
   }
@@ -140,9 +170,20 @@ async function handleLogout() {
   state.authenticated = false;
   state.user = null;
   state.pendingCompose = false;
+  state.pendingDetailNoteId = null;
   renderHeaderAuth();
-  if (state.activeModal === 'compose') closeModal();
-  await loadNotes();
+  if (state.activeModal === 'compose') {
+    closeModal();
+    await loadNotes();
+    return;
+  }
+  const activeDetailId = (state.activeModal === 'detail' && state.detailNote) ? String(state.detailNote.id) : null;
+  if (activeDetailId) {
+    clearReplyTarget();
+    await Promise.all([loadNotes(), fetchDetail(activeDetailId), loadComments(activeDetailId)]);
+  } else {
+    await loadNotes();
+  }
 }
 
 /* ---------- Search, Sort & Tags ---------- */
@@ -302,6 +343,7 @@ function renderCard(note) {
   const summary = safeText(extractPlainSummary(note.summary || note.content || ''));
   const readingTime = safeText(getNoteReadingTimeText(note));
   const count = Math.max(0, Number(note.likeCount) || 0);
+  const commentCount = normalizeCommentCount(note.commentCount);
 
   return (
     `<article class="note-card" data-testid="note-card" data-note-id="${escapeAttr(note.id)}" tabindex="0" aria-label="查看笔记：${escapeAttr(note.title)}">` +
@@ -316,9 +358,12 @@ function renderCard(note) {
     '<span class="meta-dot" aria-hidden="true">·</span>' +
     `<span class="card-reading-time" data-testid="card-reading-time">${readingTime}</span>` +
     '</div>' +
+    '<div class="card-footer-actions">' +
+    `<span class="card-comment-meta" aria-label="评论数 ${commentCount}">${commentSvg()}<span class="comment-count" data-testid="card-comment-count">${commentCount}</span></span>` +
     `<button class="like-btn" type="button" data-testid="card-like-btn" aria-pressed="${liked}" aria-label="${liked ? '取消点赞' : '点赞'}">` +
     `${heartSvg()}<span class="like-count">${count}</span>` +
     '</button>' +
+    '</div>' +
     '</div>' +
     '</article>'
   );
@@ -358,7 +403,23 @@ function closeModal() {
   });
   state.activeModal = null;
   state.detailNote = null;
+  state.comments = [];
+  state.commentsNoteId = null;
+  state.commentsLoading = false;
+  state.commentsError = '';
+  state.commentsSeq += 1;
+  state.commentSubmitting = false;
   state.pendingCompose = false;
+  state.pendingDetailNoteId = null;
+  clearReplyTarget();
+  setCommentError('');
+  const commentInput = $('comment-input');
+  if (commentInput) commentInput.value = '';
+  const submitBtn = $('comment-submit');
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = '发送';
+  }
   document.body.classList.remove('modal-open');
 }
 
@@ -431,6 +492,40 @@ function syncLikeButton(button, liked, count) {
   if (countEl) countEl.textContent = String(Math.max(0, Number(count) || 0));
 }
 
+function syncDetailCommentCount(count) {
+  const value = String(normalizeCommentCount(count));
+  const countEl = $('detail-comment-count');
+  if (countEl) countEl.textContent = value;
+  const statEl = $('detail-comment-stat');
+  if (statEl) statEl.textContent = value;
+  const statWrapEl = $('detail-comment-stat-wrap');
+  if (statWrapEl) statWrapEl.setAttribute('aria-label', `评论数 ${value}`);
+}
+
+function applyCommentCountToViews(noteId, count) {
+  const key = String(noteId);
+  const nextCount = normalizeCommentCount(count);
+  state.notes.forEach((note) => {
+    if (String(note.id) === key) {
+      note.commentCount = nextCount;
+    }
+  });
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    state.detailNote.commentCount = nextCount;
+    syncDetailCommentCount(nextCount);
+  } else if (state.commentsNoteId !== null && String(state.commentsNoteId) === key) {
+    syncDetailCommentCount(nextCount);
+  }
+  const card = Array.from(els.notesGrid.querySelectorAll('[data-note-id]'))
+    .find((el) => el.dataset.noteId === key);
+  if (card) {
+    const countSpan = card.querySelector('[data-testid="card-comment-count"]');
+    if (countSpan) countSpan.textContent = String(nextCount);
+    const metaSpan = card.querySelector('.card-comment-meta');
+    if (metaSpan) metaSpan.setAttribute('aria-label', `评论数 ${nextCount}`);
+  }
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
@@ -448,6 +543,7 @@ function renderDetail(note, loading = false) {
     tagsEl.innerHTML = '';
     bodyEl.innerHTML = loading ? '<p class="detail-loading">加载笔记中...</p>' : '<p class="detail-loading">无法加载该笔记</p>';
     syncLikeButton(likeBtn, false, 0);
+    syncDetailCommentCount(0);
     return;
   }
 
@@ -464,16 +560,32 @@ function renderDetail(note, loading = false) {
   bodyEl.innerHTML = renderMarkdown(note.content || '');
   enhanceCodeBlocks(bodyEl);
   syncLikeButton(likeBtn, note.liked, note.likeCount);
+  syncDetailCommentCount(note.commentCount);
 }
 
 function openDetail(id) {
   const key = String(id);
   const cached = state.notes.find((n) => String(n.id) === key);
   state.detailNote = cached ? { ...cached } : null;
+  state.comments = [];
+  state.commentsNoteId = key;
+  state.commentsError = '';
+  state.commentSubmitting = false;
+  clearReplyTarget();
+  setCommentError('');
+  const commentInput = $('comment-input');
+  if (commentInput) commentInput.value = '';
+  const submitBtn = $('comment-submit');
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = '发送';
+  }
   openModal('detail');
-  $('detail-scroll').scrollTop = 0;
+  const scrollEl = $('detail-scroll');
+  if (scrollEl) scrollEl.scrollTop = 0;
   renderDetail(state.detailNote, !cached);
   fetchDetail(key);
+  loadComments(key);
 }
 
 async function fetchDetail(id) {
@@ -497,6 +609,384 @@ async function fetchDetail(id) {
   const index = state.notes.findIndex((n) => String(n.id) === String(id));
   if (index !== -1) state.notes[index] = { ...state.notes[index], ...fresh };
   renderDetail(fresh, false);
+}
+
+/* ---------- Comments ---------- */
+function setCommentError(message) {
+  const el = $('comment-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function renderReplyBar() {
+  const bar = $('comment-reply-bar');
+  const target = $('comment-reply-target');
+  if (!bar || !target) return;
+  if (state.replyTarget && state.replyTarget.authorUsername) {
+    target.textContent = `回复 @${state.replyTarget.authorUsername}`;
+    bar.hidden = false;
+  } else {
+    target.textContent = '';
+    bar.hidden = true;
+  }
+}
+
+function clearReplyTarget() {
+  state.replyTarget = null;
+  renderReplyBar();
+}
+
+function requireAuthForComment(notice = '请先登录后再发表评论', noteId = null) {
+  const targetId = noteId != null
+    ? String(noteId)
+    : (state.detailNote ? String(state.detailNote.id) : state.commentsNoteId);
+  state.pendingDetailNoteId = targetId || null;
+  state.pendingCompose = false;
+  openAuthModal(notice);
+}
+
+function findCommentById(commentId) {
+  const key = String(commentId);
+  for (let i = 0; i < state.comments.length; i += 1) {
+    const comment = state.comments[i];
+    if (String(comment.id) === key) {
+      return { comment, parent: null, index: i, isReply: false };
+    }
+    const replies = Array.isArray(comment.replies) ? comment.replies : [];
+    for (let j = 0; j < replies.length; j += 1) {
+      if (String(replies[j].id) === key) {
+        return { comment: replies[j], parent: comment, index: j, isReply: true };
+      }
+    }
+  }
+  return null;
+}
+
+function renderCommentItem(comment, isReply = false) {
+  const key = String(comment.id);
+  const author = String(comment.authorUsername || '');
+  const replyTo = String(comment.replyToUsername || '');
+  const liked = Boolean(comment.liked);
+  const likeCount = normalizeCommentCount(comment.likeCount);
+  const deleting = state.commentDeleteInFlight.has(key);
+  const canDelete = Boolean(comment.canDelete);
+  const replyBadge = (isReply && replyTo)
+    ? `<span class="comment-reply-badge">回复 @${safeText(replyTo)}</span>`
+    : '';
+  const deleteBtn = canDelete
+    ? `<button class="comment-action-btn comment-delete-btn" type="button" data-testid="comment-delete-btn" aria-label="删除评论"${deleting ? ' disabled' : ''}>${deleting ? '删除中...' : '删除'}</button>`
+    : '';
+
+  return (
+    `<div class="comment-item${isReply ? ' is-reply' : ''}" data-testid="comment-item" data-comment-id="${escapeAttr(comment.id)}">` +
+    `<div class="comment-avatar" aria-hidden="true">${getAvatarInitial(author)}</div>` +
+    '<div class="comment-main">' +
+    '<div class="comment-header">' +
+    `<span class="comment-author">@${safeText(author)}</span>` +
+    `<time class="comment-time">${safeText(formatTime(comment.createdAt))}</time>` +
+    '</div>' +
+    `<p class="comment-content">${replyBadge}${formatCommentContent(comment.content)}</p>` +
+    '<div class="comment-actions">' +
+    `<button class="comment-action-btn comment-like-btn" type="button" data-testid="comment-like-btn" aria-pressed="${liked}" aria-label="${liked ? '取消点赞评论' : '点赞评论'}">${heartSvg()}<span class="comment-like-count">${likeCount}</span></button>` +
+    '<button class="comment-action-btn comment-reply-btn" type="button" data-testid="comment-reply-btn" aria-label="回复评论">回复</button>' +
+    deleteBtn +
+    '</div>' +
+    '</div>' +
+    '</div>'
+  );
+}
+
+function renderComments() {
+  const listEl = $('comments-list');
+  if (!listEl) return;
+
+  if (state.commentsLoading) {
+    listEl.innerHTML = '<div class="comments-state" data-testid="comments-loading">加载评论中...</div>';
+    return;
+  }
+  if (state.commentsError) {
+    listEl.innerHTML =
+      '<div class="comments-state" data-testid="comments-error">' +
+      `<div>${safeText(state.commentsError)}</div>` +
+      '<div class="comments-state-actions">' +
+      '<button class="btn btn-outline" type="button" id="comments-retry-btn" data-testid="comments-retry-btn">重试</button>' +
+      '</div>' +
+      '</div>';
+    return;
+  }
+  if (!Array.isArray(state.comments) || state.comments.length === 0) {
+    listEl.innerHTML = '<div class="comments-state" data-testid="comments-empty">暂无评论，来写下第一条吧</div>';
+    return;
+  }
+
+  listEl.innerHTML = state.comments.map((comment) => {
+    const replies = Array.isArray(comment.replies) ? comment.replies : [];
+    const repliesHtml = replies.length
+      ? `<div class="comment-replies" data-testid="comment-replies">${replies.map((reply) => renderCommentItem(reply, true)).join('')}</div>`
+      : '';
+    return (
+      `<div class="comment-thread" data-testid="comment-thread" data-thread-id="${escapeAttr(comment.id)}">` +
+      renderCommentItem(comment, false) +
+      repliesHtml +
+      '</div>'
+    );
+  }).join('');
+}
+
+async function loadComments(noteId) {
+  const key = String(noteId);
+  const seq = ++state.commentsSeq;
+  state.commentsNoteId = key;
+  state.commentsLoading = true;
+  state.commentsError = '';
+  renderComments();
+
+  let result;
+  try {
+    result = await api(`/api/notes/${encodeURIComponent(key)}/comments`);
+  } catch (_) {
+    if (seq !== state.commentsSeq || state.activeModal !== 'detail' || state.commentsNoteId !== key) return;
+    state.commentsLoading = false;
+    state.commentsError = '加载评论失败，请稍后重试';
+    renderComments();
+    return;
+  }
+  if (seq !== state.commentsSeq || state.activeModal !== 'detail' || state.commentsNoteId !== key) return;
+  if (!result.ok) {
+    state.commentsLoading = false;
+    state.commentsError = formatServerError(result.data, '加载评论失败');
+    renderComments();
+    return;
+  }
+  state.commentsLoading = false;
+  state.commentsError = '';
+  state.comments = Array.isArray(result.data.comments) ? result.data.comments : [];
+  if (result.data.commentCount !== undefined) {
+    applyCommentCountToViews(key, result.data.commentCount);
+  }
+  renderComments();
+}
+
+function startReply(commentId) {
+  if (!state.authenticated) {
+    requireAuthForComment('请先登录后再发表评论');
+    return;
+  }
+  const found = findCommentById(commentId);
+  if (!found) return;
+  state.replyTarget = {
+    id: found.comment.id,
+    rootId: found.comment.rootId || found.comment.id,
+    authorUsername: found.comment.authorUsername || '',
+  };
+  setCommentError('');
+  renderReplyBar();
+  const input = $('comment-input');
+  if (input && typeof input.focus === 'function') input.focus();
+}
+
+async function submitComment(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (state.commentSubmitting) return;
+  const noteId = state.detailNote ? String(state.detailNote.id) : state.commentsNoteId;
+  if (!noteId) return;
+
+  if (!state.authenticated) {
+    requireAuthForComment('请先登录后再发表评论', noteId);
+    return;
+  }
+
+  const input = $('comment-input');
+  const content = input ? input.value.trim() : '';
+  if (!content) {
+    setCommentError('请输入评论内容');
+    if (input && typeof input.focus === 'function') input.focus();
+    return;
+  }
+  if (content.length > 1000) {
+    setCommentError('评论最多 1000 个字符');
+    if (input && typeof input.focus === 'function') input.focus();
+    return;
+  }
+
+  const parentId = state.replyTarget ? state.replyTarget.id : null;
+  const submitBtn = $('comment-submit');
+  state.commentSubmitting = true;
+  setCommentError('');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '发送中...';
+  }
+
+  try {
+    const result = await api(`/api/notes/${encodeURIComponent(noteId)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ content, parentId }),
+    });
+    if (!result.ok) {
+      if (result.status === 401 || /登录|认证|auth/i.test((result.data && result.data.error) || '')) {
+        requireAuthForComment('请先登录后再发表评论', noteId);
+        return;
+      }
+      setCommentError(formatServerError(result.data, '发表评论失败，请稍后重试'));
+      return;
+    }
+
+    const activeKey = state.detailNote ? String(state.detailNote.id) : state.commentsNoteId;
+    if (activeKey !== noteId) return;
+
+    const created = result.data && result.data.comment;
+    if (created) {
+      if (created.parentId === null || created.parentId === undefined) {
+        state.comments = [
+          { ...created, replies: Array.isArray(created.replies) ? created.replies : [] },
+          ...state.comments,
+        ];
+      } else {
+        const rootKey = String(created.rootId || (state.replyTarget && state.replyTarget.rootId) || created.parentId);
+        const root = state.comments.find((c) => String(c.id) === rootKey);
+        if (root) {
+          if (!Array.isArray(root.replies)) root.replies = [];
+          root.replies.push(created);
+        } else {
+          await loadComments(noteId);
+        }
+      }
+    }
+
+    if (input) input.value = '';
+    clearReplyTarget();
+    state.commentsLoading = false;
+    state.commentsError = '';
+    renderComments();
+    if (result.data && result.data.commentCount !== undefined) {
+      applyCommentCountToViews(noteId, result.data.commentCount);
+    }
+  } catch (_) {
+    setCommentError('网络请求失败，请稍后重试');
+  } finally {
+    state.commentSubmitting = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '发送';
+    }
+  }
+}
+
+async function toggleCommentLike(commentId) {
+  if (!state.authenticated) {
+    requireAuthForComment('请先登录后再点赞评论');
+    return;
+  }
+  const key = String(commentId);
+  if (state.commentLikeInFlight.has(key)) return;
+  const found = findCommentById(key);
+  if (!found) return;
+
+  const target = found.comment;
+  const prevLiked = Boolean(target.liked);
+  const prevCount = normalizeCommentCount(target.likeCount);
+  const nextLiked = !prevLiked;
+  const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+
+  target.liked = nextLiked;
+  target.likeCount = nextCount;
+  renderComments();
+
+  state.commentLikeInFlight.add(key);
+  try {
+    const result = await api(`/api/comments/${encodeURIComponent(key)}/like`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!result.ok) {
+      target.liked = prevLiked;
+      target.likeCount = prevCount;
+      renderComments();
+      const msg = (result.data && result.data.error) || '';
+      if (result.status === 401 || /登录|认证|auth/i.test(msg)) {
+        requireAuthForComment('请先登录后再点赞评论');
+      } else {
+        setCommentError(formatServerError(result.data, '点赞失败，请稍后重试'));
+      }
+      return;
+    }
+    target.liked = Boolean(result.data.liked);
+    target.likeCount = normalizeCommentCount(result.data.likeCount);
+    renderComments();
+  } catch (_) {
+    target.liked = prevLiked;
+    target.likeCount = prevCount;
+    renderComments();
+    setCommentError('网络请求失败，请稍后重试');
+  } finally {
+    state.commentLikeInFlight.delete(key);
+  }
+}
+
+async function deleteComment(commentId) {
+  if (!state.authenticated) {
+    requireAuthForComment('请先登录后再操作');
+    return;
+  }
+  const key = String(commentId);
+  if (state.commentDeleteInFlight.has(key)) return;
+  const found = findCommentById(key);
+  if (!found) return;
+  if (!found.comment.canDelete) {
+    setCommentError('无权删除该评论');
+    return;
+  }
+
+  state.commentDeleteInFlight.add(key);
+  setCommentError('');
+  renderComments();
+
+  try {
+    const result = await api(`/api/comments/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    });
+    if (!result.ok) {
+      if (result.status === 401 || /登录|认证|auth/i.test((result.data && result.data.error) || '')) {
+        requireAuthForComment('请先登录后再操作');
+        return;
+      }
+      setCommentError(formatServerError(
+        result.data,
+        result.status === 403 ? '无权删除该评论' : '删除评论失败，请稍后重试'
+      ));
+      return;
+    }
+
+    if (!found.isReply) {
+      const removedRootId = String(found.comment.id);
+      state.comments = state.comments.filter((c) => String(c.id) !== removedRootId);
+      if (
+        state.replyTarget &&
+        (String(state.replyTarget.id) === removedRootId || String(state.replyTarget.rootId) === removedRootId)
+      ) {
+        clearReplyTarget();
+      }
+    } else if (found.parent && Array.isArray(found.parent.replies)) {
+      found.parent.replies = found.parent.replies.filter((r) => String(r.id) !== key);
+      if (state.replyTarget && String(state.replyTarget.id) === key) {
+        clearReplyTarget();
+      }
+    }
+
+    const noteId = state.detailNote
+      ? String(state.detailNote.id)
+      : (result.data && result.data.noteId != null ? String(result.data.noteId) : state.commentsNoteId);
+    if (noteId != null && result.data && result.data.commentCount !== undefined) {
+      applyCommentCountToViews(noteId, result.data.commentCount);
+    }
+  } catch (_) {
+    setCommentError('网络请求失败，请稍后重试');
+  } finally {
+    state.commentDeleteInFlight.delete(key);
+    if (state.activeModal === 'detail') renderComments();
+  }
 }
 
 /* ---------- Likes ---------- */
@@ -624,10 +1114,13 @@ async function submitAuth(event) {
     setAuthError('');
     renderHeaderAuth();
     const shouldCompose = state.pendingCompose;
+    const returnDetailId = state.pendingDetailNoteId;
     state.pendingCompose = false;
+    state.pendingDetailNoteId = null;
     closeModal();
     await loadNotes();
     if (shouldCompose) openComposeModal();
+    else if (returnDetailId) openDetail(returnDetailId);
   } catch (_) {
     setAuthError('网络请求失败，请稍后重试');
   } finally {
@@ -888,6 +1381,7 @@ function bindStaticListeners() {
   });
 
   $('open-compose-btn').addEventListener('click', () => {
+    state.pendingDetailNoteId = null;
     if (!state.authenticated) {
       state.pendingCompose = true;
       openAuthModal('请先登录后再发布笔记');
@@ -958,6 +1452,57 @@ function bindStaticListeners() {
   $('detail-like-btn').addEventListener('click', () => {
     if (state.detailNote) toggleLike(state.detailNote.id);
   });
+
+  const commentsList = $('comments-list');
+  if (commentsList) {
+    commentsList.addEventListener('click', (e) => {
+      if (e.target.closest('#comments-retry-btn')) {
+        if (state.commentsNoteId) loadComments(state.commentsNoteId);
+        return;
+      }
+      const likeBtn = e.target.closest('.comment-like-btn');
+      if (likeBtn) {
+        const item = likeBtn.closest('[data-comment-id]');
+        if (item) toggleCommentLike(item.dataset.commentId);
+        return;
+      }
+      const replyBtn = e.target.closest('.comment-reply-btn');
+      if (replyBtn) {
+        const item = replyBtn.closest('[data-comment-id]');
+        if (item) startReply(item.dataset.commentId);
+        return;
+      }
+      const deleteBtn = e.target.closest('.comment-delete-btn');
+      if (deleteBtn) {
+        const item = deleteBtn.closest('[data-comment-id]');
+        if (item) deleteComment(item.dataset.commentId);
+      }
+    });
+  }
+  const commentReplyCancel = $('comment-reply-cancel');
+  if (commentReplyCancel) {
+    commentReplyCancel.addEventListener('click', clearReplyTarget);
+  }
+  const commentInput = $('comment-input');
+  if (commentInput) {
+    commentInput.addEventListener('focus', () => {
+      if (!state.authenticated && state.activeModal === 'detail') {
+        requireAuthForComment('请先登录后再发表评论');
+      }
+    });
+    commentInput.addEventListener('click', () => {
+      if (!state.authenticated && state.activeModal === 'detail') {
+        requireAuthForComment('请先登录后再发表评论');
+      }
+    });
+    commentInput.addEventListener('input', () => {
+      if (commentInput.value.trim()) setCommentError('');
+    });
+  }
+  const commentForm = $('comment-form');
+  if (commentForm) {
+    commentForm.addEventListener('submit', submitComment);
+  }
 
   $('auth-close-btn').addEventListener('click', closeModal);
   $('auth-tab-login').addEventListener('click', () => setAuthMode('login'));
