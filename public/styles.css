@@ -323,7 +323,7 @@ a { color: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding-top: 14px;
   border-top: 1px solid var(--line);
 }
@@ -331,11 +331,11 @@ a { color: inherit; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 6px;
+  column-gap: 5px;
   row-gap: 4px;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--muted);
 }
 .card-author {
@@ -360,7 +360,7 @@ a { color: inherit; }
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 .card-comment-meta {
   display: inline-flex;
@@ -1223,25 +1223,35 @@ a { color: inherit; }
     max-height: calc(100vh - 24px);
   }
   .detail-layout {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .detail-content-col {
-    overflow-y: visible;
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
     padding: 22px 20px 24px;
   }
   .detail-comments-col {
+    flex: 0 0 auto;
+    min-height: auto;
     overflow: visible;
     border-left: 0;
     border-top: 1px solid var(--line);
   }
   .comments-list {
+    flex: 0 0 auto;
+    min-height: auto;
     overflow-y: visible;
     max-height: none;
   }
   .comments-footer {
     position: sticky;
     bottom: 0;
+    z-index: 2;
+    background: var(--white);
   }
 }
 @media (max-width: 699px) {

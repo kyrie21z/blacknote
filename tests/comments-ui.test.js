@@ -344,8 +344,17 @@ test('two-column detail modal markup, required IDs, and responsive CSS are prese
   assert.match(htmlSource, /class="detail-comments-col"/);
   assert.match(cssSource, /\.detail-panel\s*\{[^}]*width:\s*min\(1120px,\s*100%\)/s);
   assert.match(cssSource, /\.detail-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1\.35fr\)\s*minmax\(340px,\s*0\.9fr\)/s);
-  assert.match(cssSource, /@media\s*\(max-width:\s*899px\)\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
-  assert.match(cssSource, /border-top:\s*1px solid var\(--line\)/);
+  assert.match(cssSource, /\.comments-footer\s*\{[^}]*background:\s*var\(--white\)/s);
+
+  const mobileMatch = cssSource.match(/@media\s*\(max-width:\s*899px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMatch, 'missing @media (max-width: 899px) block in public/styles.css');
+  const mobileCss = mobileMatch[1];
+  assert.match(mobileCss, /\.detail-layout\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/s);
+  assert.match(mobileCss, /\.detail-content-col\s*\{[^}]*flex:\s*0 0 auto[^}]*min-height:\s*auto/s);
+  assert.match(mobileCss, /\.detail-comments-col\s*\{[^}]*flex:\s*0 0 auto[^}]*min-height:\s*auto/s);
+  assert.match(mobileCss, /\.detail-comments-col\s*\{[^}]*border-top:\s*1px solid var\(--line\)/s);
+  assert.match(mobileCss, /\.comments-footer\s*\{[^}]*z-index:\s*\d+/s);
+  assert.match(mobileCss, /\.comments-footer\s*\{[^}]*background:\s*var\(--white\)/s);
 
   // Verify strict monochrome palette (no colored hex literals).
   const hexColors = cssSource.match(/#[0-9a-fA-F]{3,8}\b/g) || [];
@@ -874,6 +883,150 @@ test('unauthenticated comment submit/like opens auth modal with notice and retur
     const listHtml = h.document.getElementById('comments-list').innerHTML;
     assert.match(listHtml, /data-testid="comment-delete-btn"/);
     assert.match(listHtml, /data-testid="comment-like-btn" aria-pressed="true"/);
+    assert.equal(h.unhandledErrors.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('deleteComment does not mutate newly opened note state when switching notes mid-flight', async () => {
+  const noteA = {
+    id: 11,
+    title: 'Note A',
+    content: 'Body A',
+    summary: 'Body A',
+    tags: ['LLM'],
+    authorUsername: 'alice',
+    createdAt: '2025-02-01T00:00:00.000Z',
+    likeCount: 0,
+    liked: false,
+    commentCount: 1,
+  };
+  const noteB = {
+    id: 12,
+    title: 'Note B',
+    content: 'Body B',
+    summary: 'Body B',
+    tags: ['Systems'],
+    authorUsername: 'bob',
+    createdAt: '2025-02-01T01:00:00.000Z',
+    likeCount: 0,
+    liked: false,
+    commentCount: 2,
+  };
+
+  let resolveDeleteA;
+  const deleteAPromise = new Promise((resolve) => { resolveDeleteA = resolve; });
+
+  const h = createAppHarness(async (url, options) => {
+    if (url === '/api/auth/me') return jsonResponse({ authenticated: true, user: { id: 1, username: 'alice' } });
+    if (url === '/api/tags') return jsonResponse({ presetTags: ['LLM', 'Systems'], recommendedTags: [], tags: [] });
+    if (url.startsWith('/api/notes?')) return jsonResponse({ notes: [noteA, noteB], total: 2 });
+    if (url === '/api/notes/11') return jsonResponse({ note: noteA });
+    if (url === '/api/notes/12') return jsonResponse({ note: noteB });
+    if (url === '/api/notes/11/comments') {
+      return jsonResponse({
+        noteId: 11,
+        commentCount: 1,
+        comments: [
+          {
+            id: 101,
+            noteId: 11,
+            parentId: null,
+            rootId: 101,
+            authorId: 1,
+            authorUsername: 'alice',
+            replyToUserId: null,
+            replyToUsername: null,
+            content: 'Comment on A',
+            likeCount: 0,
+            liked: false,
+            canDelete: true,
+            createdAt: '2025-02-01T10:00:00.000Z',
+            replies: [],
+          },
+        ],
+      });
+    }
+    if (url === '/api/notes/12/comments') {
+      return jsonResponse({
+        noteId: 12,
+        commentCount: 2,
+        comments: [
+          {
+            id: 101,
+            noteId: 12,
+            parentId: null,
+            rootId: 101,
+            authorId: 2,
+            authorUsername: 'bob',
+            replyToUserId: null,
+            replyToUsername: null,
+            content: 'Comment on B with colliding id',
+            likeCount: 0,
+            liked: false,
+            canDelete: false,
+            createdAt: '2025-02-01T11:00:00.000Z',
+            replies: [],
+          },
+          {
+            id: 202,
+            noteId: 12,
+            parentId: null,
+            rootId: 202,
+            authorId: 2,
+            authorUsername: 'bob',
+            replyToUserId: null,
+            replyToUsername: null,
+            content: 'Second comment on B',
+            likeCount: 0,
+            liked: false,
+            canDelete: false,
+            createdAt: '2025-02-01T11:05:00.000Z',
+            replies: [],
+          },
+        ],
+      });
+    }
+    if (url === '/api/comments/101' && options.method === 'DELETE') {
+      return deleteAPromise;
+    }
+    return jsonResponse({}, 404);
+  });
+
+  try {
+    await h.flush();
+    h.context.openDetail(11);
+    await h.flush();
+
+    // Start deleting comment 101 on Note A without awaiting completion yet.
+    const deleteTask = h.context.deleteComment(101);
+    await h.flush();
+
+    // Switch to Note B while DELETE for Note A is still in flight.
+    h.context.openDetail(12);
+    await h.flush();
+    h.context.startReply(101);
+    assert.equal(h.document.getElementById('comment-reply-bar').hidden, false);
+    assert.equal(h.document.getElementById('detail-comment-count').textContent, '2');
+
+    // Now resolve DELETE /api/comments/101 for Note A.
+    resolveDeleteA(jsonResponse({ ok: true, commentId: 101, noteId: 11, deletedCount: 1, commentCount: 0 }));
+    await deleteTask;
+    await h.flush();
+
+    // Note B's comments, replyTarget, detail count, and card count must remain untouched.
+    const listHtml = h.document.getElementById('comments-list').innerHTML;
+    assert.match(listHtml, /Comment on B with colliding id/);
+    assert.match(listHtml, /Second comment on B/);
+    assert.equal(h.document.getElementById('comment-reply-bar').hidden, false);
+    assert.equal(h.document.getElementById('detail-comment-count').textContent, '2');
+    assert.equal(h.document.getElementById('detail-comment-stat').textContent, '2');
+    assert.equal(getCardCommentCount(h.document, 12), '2');
+
+    // Original Note A's card count must still be updated, and in-flight key cleared.
+    assert.equal(getCardCommentCount(h.document, 11), '0');
+    assert.equal(vm.runInContext('state.commentDeleteInFlight.has("101")', h.context), false);
     assert.equal(h.unhandledErrors.length, 0);
   } finally {
     h.cleanup();

@@ -939,6 +939,9 @@ async function deleteComment(commentId) {
     return;
   }
 
+  const targetNoteId = state.commentsNoteId || (state.detailNote ? String(state.detailNote.id) : null);
+  let resultNoteId = targetNoteId;
+
   state.commentDeleteInFlight.add(key);
   setCommentError('');
   renderComments();
@@ -947,9 +950,15 @@ async function deleteComment(commentId) {
     const result = await api(`/api/comments/${encodeURIComponent(key)}`, {
       method: 'DELETE',
     });
+    resultNoteId = (result.data && result.data.noteId != null)
+      ? String(result.data.noteId)
+      : targetNoteId;
+    const isStillViewing = state.activeModal === 'detail' && resultNoteId != null && state.commentsNoteId === resultNoteId;
+
     if (!result.ok) {
+      if (!isStillViewing) return;
       if (result.status === 401 || /登录|认证|auth/i.test((result.data && result.data.error) || '')) {
-        requireAuthForComment('请先登录后再操作');
+        requireAuthForComment('请先登录后再操作', resultNoteId);
         return;
       }
       setCommentError(formatServerError(
@@ -959,33 +968,36 @@ async function deleteComment(commentId) {
       return;
     }
 
-    if (!found.isReply) {
-      const removedRootId = String(found.comment.id);
-      state.comments = state.comments.filter((c) => String(c.id) !== removedRootId);
-      if (
-        state.replyTarget &&
-        (String(state.replyTarget.id) === removedRootId || String(state.replyTarget.rootId) === removedRootId)
-      ) {
-        clearReplyTarget();
-      }
-    } else if (found.parent && Array.isArray(found.parent.replies)) {
-      found.parent.replies = found.parent.replies.filter((r) => String(r.id) !== key);
-      if (state.replyTarget && String(state.replyTarget.id) === key) {
-        clearReplyTarget();
+    if (isStillViewing) {
+      if (!found.isReply) {
+        const removedRootId = String(found.comment.id);
+        state.comments = state.comments.filter((c) => String(c.id) !== removedRootId);
+        if (
+          state.replyTarget &&
+          (String(state.replyTarget.id) === removedRootId || String(state.replyTarget.rootId) === removedRootId)
+        ) {
+          clearReplyTarget();
+        }
+      } else if (found.parent && Array.isArray(found.parent.replies)) {
+        found.parent.replies = found.parent.replies.filter((r) => String(r.id) !== key);
+        if (state.replyTarget && String(state.replyTarget.id) === key) {
+          clearReplyTarget();
+        }
       }
     }
 
-    const noteId = state.detailNote
-      ? String(state.detailNote.id)
-      : (result.data && result.data.noteId != null ? String(result.data.noteId) : state.commentsNoteId);
-    if (noteId != null && result.data && result.data.commentCount !== undefined) {
-      applyCommentCountToViews(noteId, result.data.commentCount);
+    if (resultNoteId != null && result.data && result.data.commentCount !== undefined) {
+      applyCommentCountToViews(resultNoteId, result.data.commentCount);
     }
   } catch (_) {
-    setCommentError('网络请求失败，请稍后重试');
+    if (state.activeModal === 'detail' && resultNoteId != null && state.commentsNoteId === resultNoteId) {
+      setCommentError('网络请求失败，请稍后重试');
+    }
   } finally {
     state.commentDeleteInFlight.delete(key);
-    if (state.activeModal === 'detail') renderComments();
+    if (state.activeModal === 'detail' && resultNoteId != null && state.commentsNoteId === resultNoteId) {
+      renderComments();
+    }
   }
 }
 
