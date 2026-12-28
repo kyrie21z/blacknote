@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "dataset": {
+    "seed": 1112420917,
+    "baseTimestamp": "2025-01-01T00:00:00.000Z",
+    "users": 25,
+    "notes": 1200,
+    "noteTags": 3600,
+    "noteLikes": 18297,
+    "benchUserId": 1,
+    "benchUserLikes": 300
+  },
+  "warmupRequests": 5,
+  "iterations": {
+    "latest": 30,
+    "popular": 30,
+    "tag_llm": 45,
+    "q_zh": 45,
+    "q_en": 45,
+    "q_short_ai": 45,
+    "q_short_csharp": 45,
+    "q_relevant": 35,
+    "detail": 60
+  },
+  "scenarios": {
+    "latest": {
+      "path": "/api/notes?sort=latest",
+      "total": 1200,
+      "fingerprint": "d732c44b23b6f48a4f9a08d8fd877e1a8df34245e45d834d5d5200f7a32f7e2a",
+      "p50": 23.851,
+      "p95": 26.872,
+      "p99": 29.034,
+      "mean": 24.28,
+      "totalMs": 728.915,
+      "rps": 41.2
+    },
+    "popular": {
+      "path": "/api/notes?sort=popular",
+      "total": 1200,
+      "fingerprint": "1c203ccb2e8996e2de626e8ab55e615c836458b0290db88a89c930568ac5f480",
+      "p50": 23.812,
+      "p95": 26.282,
+      "p99": 27.817,
+      "mean": 24.037,
+      "totalMs": 721.477,
+      "rps": 41.6
+    },
+    "tag_llm": {
+      "path": "/api/notes?tag=LLM",
+      "total": 240,
+      "fingerprint": "e6df8d8343235672ccb0bcd9344e43f417d292f104681cac2b79110ed7adfc48",
+      "p50": 9.923,
+      "p95": 10.709,
+      "p99": 11.327,
+      "mean": 9.875,
+      "totalMs": 444.664,
+      "rps": 101.2
+    },
+    "q_zh": {
+      "path": "/api/notes?q=%E9%AB%98%E5%B9%B6%E5%8F%91",
+      "total": 74,
+      "fingerprint": "c850c0d414678742d4e182d5f4c0aad42a3ebd49bf34685aee40692bd0835f35",
+      "p50": 9.122,
+      "p95": 10.309,
+      "p99": 11.194,
+      "mean": 9.221,
+      "totalMs": 415.15,
+      "rps": 108.4
+    },
+    "q_en": {
+      "path": "/api/notes?q=Transformer",
+      "total": 135,
+      "fingerprint": "9b56a13d5436566e067bdffe8b8f7c85484a1b6e78125c213effdc60bd229247",
+      "p50": 9.931,
+      "p95": 11.051,
+      "p99": 12.677,
+      "mean": 10.078,
+      "totalMs": 453.832,
+      "rps": 99.2
+    },
+    "q_short_ai": {
+      "path": "/api/notes?q=AI",
+      "total": 120,
+      "fingerprint": "084a15674192b489f354c24411c00614cfc6d6f59322449ff93afb3dba218c89",
+      "p50": 9.594,
+      "p95": 10.434,
+      "p99": 10.924,
+      "mean": 9.612,
+      "totalMs": 432.8,
+      "rps": 104
+    },
+    "q_short_csharp": {
+      "path": "/api/notes?q=C%23",
+      "total": 71,
+      "fingerprint": "5e1c7ef4673bada310f1952ada8e6604d47e14532ff161dcc5297ea2857393e1",
+      "p50": 8.458,
+      "p95": 9.284,
+      "p99": 13.745,
+      "mean": 8.716,
+      "totalMs": 392.424,
+      "rps": 114.7
+    },
+    "q_relevant": {
+      "path": "/api/notes?q=Transformer%20%E6%B3%A8%E6%84%8F%E5%8A%9B&sort=relevant",
+      "total": 232,
+      "fingerprint": "cd6a615799e90bfff721e143750ed6ef109ad941f888a4618920cec3e33ce307",
+      "p50": 14.935,
+      "p95": 16.713,
+      "p99": 17.097,
+      "mean": 15.188,
+      "totalMs": 531.814,
+      "rps": 65.8
+    },
+    "detail": {
+      "path": "/api/notes/600",
+      "total": 1,
+      "fingerprint": "35f5e08b73fafed22bafc0489d826e9efa3d1f332f0adafa364c490d86786b65",
+      "p50": 4.647,
+      "p95": 5.198,
+      "p99": 6.198,
+      "mean": 4.651,
+      "totalMs": 279.327,
+      "rps": 214.8
+    }
+  }
+}
