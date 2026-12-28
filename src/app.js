@@ -17,7 +17,13 @@ import {
   expiredSessionCookie,
   ensureVisitorId,
 } from './auth.js';
-import { validateAuthInput, validateNoteInput, validateCommentInput } from './validation.js';
+import {
+  validateAuthInput,
+  validateNoteInput,
+  validateCommentInput,
+  validateBookmarkFolderInput,
+  validateBookmarkUpdateInput,
+} from './validation.js';
 import { extractPlainSummary } from './markdown.js';
 import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.js';
 
@@ -97,18 +103,50 @@ function readJsonBody(req) {
   });
 }
 
-function formatNote(row, tagsForNote, liked, commentCount = 0) {
+const DEFAULT_BOOKMARK_FOLDER_NAME = '默认收藏';
+const DEFAULT_BOOKMARK_FOLDER_NAME_NORM = DEFAULT_BOOKMARK_FOLDER_NAME.toLowerCase();
+
+function isUniqueConstraintError(err) {
+  return (
+    err &&
+    typeof err.message === 'string' &&
+    err.message.includes('UNIQUE constraint failed')
+  );
+}
+
+function formatBookmarkFolder(row, noteCount = row.note_count ?? 0) {
+  return {
+    id: row.id,
+    name: row.name,
+    isDefault: row.is_default === 1,
+    noteCount,
+    createdAt: row.created_at,
+  };
+}
+
+function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = null, sessionUser = null) {
+  const bookmarkCount = bookmarkInfo ? bookmarkInfo.count : 0;
+  const bookmarkedFolderIds = bookmarkInfo ? bookmarkInfo.folderIds : [];
+  const bookmarked = bookmarkInfo ? Boolean(bookmarkInfo.bookmarked) : false;
+  const canManage = Boolean(sessionUser && sessionUser.id === row.author_id);
   return {
     id: row.id,
     title: row.title,
     summary: row.summary,
     content: row.content,
+    authorId: row.author_id,
     authorUsername: row.author_username,
     tags: tagsForNote,
     likeCount: row.like_count,
     liked,
     commentCount,
+    bookmarkCount,
+    bookmarked,
+    bookmarkedFolderIds,
     createdAt: row.created_at,
+    updatedAt: row.updated_at || null,
+    canEdit: canManage,
+    canDelete: canManage,
   };
 }
 
@@ -175,6 +213,11 @@ export function createApp({ dbPath, publicDir } = {}) {
     `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
      VALUES (?, ?, ?, ?, ?, 0, ?)`
   );
+  const updateNote = db.prepare(
+    'UPDATE notes SET title = ?, content = ?, summary = ?, updated_at = ? WHERE id = ?'
+  );
+  const deleteNoteById = db.prepare('DELETE FROM notes WHERE id = ?');
+  const deleteTagsByNote = db.prepare('DELETE FROM note_tags WHERE note_id = ?');
   const insertTag = db.prepare(
     'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
   );
@@ -226,6 +269,137 @@ export function createApp({ dbPath, publicDir } = {}) {
     'SELECT COUNT(*) AS count FROM comments WHERE root_id = ?'
   );
   const deleteCommentById = db.prepare('DELETE FROM comments WHERE id = ?');
+
+  const selectDefaultBookmarkFolder = db.prepare(
+    'SELECT * FROM bookmark_folders WHERE user_id = ? AND is_default = 1'
+  );
+  const insertDefaultBookmarkFolder = db.prepare(
+    `INSERT OR IGNORE INTO bookmark_folders (user_id, name, name_norm, is_default, created_at)
+     VALUES (?, ?, ?, 1, ?)`
+  );
+  const promoteDefaultBookmarkFolder = db.prepare(
+    `UPDATE bookmark_folders
+     SET is_default = 1
+     WHERE user_id = ?
+       AND name_norm = ?
+       AND is_default = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM bookmark_folders WHERE user_id = ? AND is_default = 1
+       )`
+  );
+  const selectBookmarkFoldersByUser = db.prepare(
+    `SELECT bf.id, bf.name, bf.is_default, bf.created_at, COUNT(nb.note_id) AS note_count
+     FROM bookmark_folders bf
+     LEFT JOIN note_bookmarks nb ON nb.folder_id = bf.id AND nb.user_id = bf.user_id
+     WHERE bf.user_id = ?
+     GROUP BY bf.id
+     ORDER BY bf.is_default DESC, bf.created_at ASC, bf.id ASC`
+  );
+  const selectTotalBookmarkedByUser = db.prepare(
+    'SELECT COUNT(DISTINCT note_id) AS count FROM note_bookmarks WHERE user_id = ?'
+  );
+  const selectBookmarkFolderById = db.prepare(
+    'SELECT * FROM bookmark_folders WHERE id = ?'
+  );
+  const selectBookmarkFolderByUserAndNorm = db.prepare(
+    'SELECT id FROM bookmark_folders WHERE user_id = ? AND name_norm = ?'
+  );
+  const selectBookmarkFolderByUserAndNormExcluding = db.prepare(
+    'SELECT id FROM bookmark_folders WHERE user_id = ? AND name_norm = ? AND id != ?'
+  );
+  const insertBookmarkFolder = db.prepare(
+    `INSERT INTO bookmark_folders (user_id, name, name_norm, is_default, created_at)
+     VALUES (?, ?, ?, 0, ?)`
+  );
+  const updateBookmarkFolderName = db.prepare(
+    'UPDATE bookmark_folders SET name = ?, name_norm = ? WHERE id = ? AND user_id = ?'
+  );
+  const selectBookmarkCountByFolder = db.prepare(
+    'SELECT COUNT(*) AS count FROM note_bookmarks WHERE folder_id = ?'
+  );
+  const deleteBookmarkFolderById = db.prepare(
+    'DELETE FROM bookmark_folders WHERE id = ? AND user_id = ?'
+  );
+  const selectBookmarkCountsByNote = db.prepare(
+    'SELECT note_id, COUNT(DISTINCT user_id) AS count FROM note_bookmarks GROUP BY note_id'
+  );
+  const selectBookmarkCountForNote = db.prepare(
+    'SELECT COUNT(DISTINCT user_id) AS count FROM note_bookmarks WHERE note_id = ?'
+  );
+  const selectUserBookmarksAll = db.prepare(
+    'SELECT note_id, folder_id FROM note_bookmarks WHERE user_id = ? ORDER BY note_id, folder_id ASC'
+  );
+  const selectUserBookmarkFoldersForNote = db.prepare(
+    'SELECT folder_id FROM note_bookmarks WHERE note_id = ? AND user_id = ? ORDER BY folder_id ASC'
+  );
+  const insertNoteBookmark = db.prepare(
+    'INSERT OR IGNORE INTO note_bookmarks (note_id, user_id, folder_id, created_at) VALUES (?, ?, ?, ?)'
+  );
+  const deleteUserBookmarksForNote = db.prepare(
+    'DELETE FROM note_bookmarks WHERE note_id = ? AND user_id = ?'
+  );
+  const deleteUserBookmarkForNoteFolder = db.prepare(
+    'DELETE FROM note_bookmarks WHERE note_id = ? AND user_id = ? AND folder_id = ?'
+  );
+
+  function ensureDefaultBookmarkFolder(userId) {
+    let folder = selectDefaultBookmarkFolder.get(userId);
+    if (folder) return folder;
+    insertDefaultBookmarkFolder.run(
+      userId,
+      DEFAULT_BOOKMARK_FOLDER_NAME,
+      DEFAULT_BOOKMARK_FOLDER_NAME_NORM,
+      new Date().toISOString()
+    );
+    folder = selectDefaultBookmarkFolder.get(userId);
+    if (folder) return folder;
+    promoteDefaultBookmarkFolder.run(userId, DEFAULT_BOOKMARK_FOLDER_NAME_NORM, userId);
+    folder = selectDefaultBookmarkFolder.get(userId);
+    if (!folder) {
+      throw new Error(`Failed to ensure default bookmark folder for user ${userId}`);
+    }
+    return folder;
+  }
+
+  function getAllBookmarkCountsByNote() {
+    const map = new Map();
+    for (const row of selectBookmarkCountsByNote.all()) {
+      map.set(row.note_id, row.count);
+    }
+    return map;
+  }
+
+  function getUserBookmarkFoldersByNote(userId) {
+    const map = new Map();
+    if (!userId) return map;
+    for (const row of selectUserBookmarksAll.all(userId)) {
+      if (!map.has(row.note_id)) map.set(row.note_id, []);
+      map.get(row.note_id).push(row.folder_id);
+    }
+    return map;
+  }
+
+  function getBookmarkStateForNoteUser(noteId, userId) {
+    const bookmarkCount = selectBookmarkCountForNote.get(noteId).count;
+    const folderIds = userId
+      ? selectUserBookmarkFoldersForNote.all(noteId, userId).map((r) => r.folder_id)
+      : [];
+    return {
+      noteId,
+      bookmarked: folderIds.length > 0,
+      bookmarkCount,
+      folderIds,
+    };
+  }
+
+  function buildBookmarkInfo(noteId, bookmarkCountsByNote, userFoldersByNote) {
+    const folderIds = userFoldersByNote.get(noteId) || [];
+    return {
+      count: bookmarkCountsByNote.get(noteId) || 0,
+      bookmarked: folderIds.length > 0,
+      folderIds,
+    };
+  }
 
   function getAllTagsByNote() {
     const map = new Map();
@@ -408,6 +582,8 @@ export function createApp({ dbPath, publicDir } = {}) {
 
         const tagsByNote = getAllTagsByNote();
         const commentCountsByNote = getAllCommentCountsByNote();
+        const bookmarkCountsByNote = getAllBookmarkCountsByNote();
+        const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser?.id);
         const likedSet = new Set(selectLikesByActor.all(actorKey).map((r) => r.note_id));
 
         if (sort === 'relevant' && q) {
@@ -420,7 +596,9 @@ export function createApp({ dbPath, publicDir } = {}) {
                 row,
                 tagsByNote.get(row.id) || [],
                 likedSet.has(row.id),
-                commentCountsByNote.get(row.id) || 0
+                commentCountsByNote.get(row.id) || 0,
+                buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
+                sessionUser
               )
             );
             sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -445,7 +623,9 @@ export function createApp({ dbPath, publicDir } = {}) {
               note,
               note.tags,
               likedSet.has(note.id),
-              commentCountsByNote.get(note.id) || 0
+              commentCountsByNote.get(note.id) || 0,
+              buildBookmarkInfo(note.id, bookmarkCountsByNote, userFoldersByNote),
+              sessionUser
             )
           );
           sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -471,7 +651,9 @@ export function createApp({ dbPath, publicDir } = {}) {
             row,
             tagsByNote.get(row.id) || [],
             likedSet.has(row.id),
-            commentCountsByNote.get(row.id) || 0
+            commentCountsByNote.get(row.id) || 0,
+            buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
+            sessionUser
           )
         );
         sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -601,10 +783,395 @@ export function createApp({ dbPath, publicDir } = {}) {
         return;
       }
 
-      const noteIdMatch = /^\/api\/notes\/(\d+)$/.exec(pathname);
+      if (method === 'GET' && pathname === '/api/bookmarks/folders') {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再查看收藏夹' }, newCookies);
+          return;
+        }
+        ensureDefaultBookmarkFolder(sessionUser.id);
+        const folders = selectBookmarkFoldersByUser
+          .all(sessionUser.id)
+          .map((row) => formatBookmarkFolder(row));
+        const totalBookmarked = selectTotalBookmarkedByUser.get(sessionUser.id).count;
+        sendJson(res, 200, { folders, totalBookmarked }, newCookies);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/bookmarks/folders') {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再创建收藏夹' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const validation = validateBookmarkFolderInput(body.data);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
+          return;
+        }
+        const { name } = validation.data;
+        const nameNorm = name.toLowerCase();
+        const createdAt = new Date().toISOString();
+        let result;
+        try {
+          result = runInTransaction(db, () => {
+            ensureDefaultBookmarkFolder(sessionUser.id);
+            if (nameNorm === DEFAULT_BOOKMARK_FOLDER_NAME_NORM) {
+              return {
+                status: 409,
+                payload: { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              };
+            }
+            const existing = selectBookmarkFolderByUserAndNorm.get(sessionUser.id, nameNorm);
+            if (existing) {
+              return {
+                status: 409,
+                payload: { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              };
+            }
+            const info = insertBookmarkFolder.run(sessionUser.id, name, nameNorm, createdAt);
+            const row = selectBookmarkFolderById.get(Number(info.lastInsertRowid));
+            return {
+              status: 201,
+              payload: { folder: formatBookmarkFolder(row, 0) },
+            };
+          });
+        } catch (err) {
+          if (isUniqueConstraintError(err)) {
+            sendJson(
+              res,
+              409,
+              { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              newCookies
+            );
+            return;
+          }
+          throw err;
+        }
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      const bookmarkFolderIdMatch = /^\/api\/bookmarks\/folders\/([^/]+)$/.exec(pathname);
+      if (method === 'PATCH' && bookmarkFolderIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再修改收藏夹' }, newCookies);
+          return;
+        }
+        const folderId = parsePositiveId(bookmarkFolderIdMatch[1]);
+        if (!folderId) {
+          req.resume();
+          sendJson(res, 404, { error: '收藏夹不存在' }, newCookies);
+          return;
+        }
+        const existingFolder = selectBookmarkFolderById.get(folderId);
+        if (!existingFolder || existingFolder.user_id !== sessionUser.id) {
+          req.resume();
+          sendJson(res, 404, { error: '收藏夹不存在' }, newCookies);
+          return;
+        }
+        if (existingFolder.is_default === 1) {
+          req.resume();
+          sendJson(res, 400, { error: '默认收藏夹不可重命名' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const validation = validateBookmarkFolderInput(body.data);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
+          return;
+        }
+        const { name } = validation.data;
+        const nameNorm = name.toLowerCase();
+        let result;
+        try {
+          result = runInTransaction(db, () => {
+            const currentFolder = selectBookmarkFolderById.get(folderId);
+            if (!currentFolder || currentFolder.user_id !== sessionUser.id) {
+              return { status: 404, payload: { error: '收藏夹不存在' } };
+            }
+            ensureDefaultBookmarkFolder(sessionUser.id);
+            const refreshedFolder = selectBookmarkFolderById.get(folderId);
+            if (refreshedFolder.is_default === 1) {
+              return { status: 400, payload: { error: '默认收藏夹不可重命名' } };
+            }
+            if (nameNorm === DEFAULT_BOOKMARK_FOLDER_NAME_NORM) {
+              return {
+                status: 409,
+                payload: { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              };
+            }
+            const duplicate = selectBookmarkFolderByUserAndNormExcluding.get(
+              sessionUser.id,
+              nameNorm,
+              folderId
+            );
+            if (duplicate) {
+              return {
+                status: 409,
+                payload: { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              };
+            }
+            updateBookmarkFolderName.run(name, nameNorm, folderId, sessionUser.id);
+            const updatedRow = selectBookmarkFolderById.get(folderId);
+            const noteCount = selectBookmarkCountByFolder.get(folderId).count;
+            return {
+              status: 200,
+              payload: { folder: formatBookmarkFolder(updatedRow, noteCount) },
+            };
+          });
+        } catch (err) {
+          if (isUniqueConstraintError(err)) {
+            sendJson(
+              res,
+              409,
+              { error: '收藏夹名称已存在', errors: { name: '收藏夹名称已存在' } },
+              newCookies
+            );
+            return;
+          }
+          throw err;
+        }
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      if (method === 'DELETE' && bookmarkFolderIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再删除收藏夹' }, newCookies);
+          return;
+        }
+        const folderId = parsePositiveId(bookmarkFolderIdMatch[1]);
+        if (!folderId) {
+          req.resume();
+          sendJson(res, 404, { error: '收藏夹不存在' }, newCookies);
+          return;
+        }
+        const result = runInTransaction(db, () => {
+          const folder = selectBookmarkFolderById.get(folderId);
+          if (!folder || folder.user_id !== sessionUser.id) {
+            return { status: 404, payload: { error: '收藏夹不存在' } };
+          }
+          if (folder.is_default === 1) {
+            return { status: 400, payload: { error: '默认收藏夹不可删除' } };
+          }
+          const deletedBookmarkCount = selectBookmarkCountByFolder.get(folderId).count;
+          deleteBookmarkFolderById.run(folderId, sessionUser.id);
+          return {
+            status: 200,
+            payload: { ok: true, folderId, deletedBookmarkCount },
+          };
+        });
+        req.resume();
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/bookmarks') {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再查看收藏' }, newCookies);
+          return;
+        }
+        const rawFolderId = String(url.searchParams.get('folderId') || '').trim();
+        let folderId = null;
+        if (rawFolderId && rawFolderId !== 'all') {
+          const parsed = parsePositiveId(rawFolderId);
+          if (!parsed) {
+            sendJson(res, 404, { error: '收藏夹不存在' }, newCookies);
+            return;
+          }
+          const folder = selectBookmarkFolderById.get(parsed);
+          if (!folder || folder.user_id !== sessionUser.id) {
+            sendJson(res, 404, { error: '收藏夹不存在' }, newCookies);
+            return;
+          }
+          folderId = parsed;
+        }
+        const q = String(url.searchParams.get('q') || '').trim();
+        const tag = String(url.searchParams.get('tag') || '').trim().replace(/\s+/g, ' ');
+        const tagNorm = tag.toLowerCase();
+
+        const where = ['nb.user_id = ?'];
+        const params = [sessionUser.id];
+        if (folderId !== null) {
+          where.push('nb.folder_id = ?');
+          params.push(folderId);
+        }
+        if (tagNorm) {
+          where.push(
+            'EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND nt.tag_norm = ?)'
+          );
+          params.push(tagNorm);
+        }
+        if (q) {
+          const needle = `%${escapeLike(q.toLowerCase())}%`;
+          where.push(
+            `(LOWER(n.title) LIKE ? ESCAPE '\\' OR LOWER(n.content) LIKE ? ESCAPE '\\' OR
+              EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND LOWER(nt.tag) LIKE ? ESCAPE '\\'))`
+          );
+          params.push(needle, needle, needle);
+        }
+
+        const sql = `
+          SELECT n.*, MAX(nb.created_at) AS bookmarked_at
+          FROM note_bookmarks nb
+          JOIN notes n ON n.id = nb.note_id
+          WHERE ${where.join(' AND ')}
+          GROUP BY n.id
+          ORDER BY MAX(nb.created_at) DESC, n.id DESC
+        `;
+        const rows = db.prepare(sql).all(...params);
+        const tagsByNote = getAllTagsByNote();
+        const commentCountsByNote = getAllCommentCountsByNote();
+        const bookmarkCountsByNote = getAllBookmarkCountsByNote();
+        const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser.id);
+        const likedSet = new Set(
+          selectLikesByActor.all(`user:${sessionUser.id}`).map((r) => r.note_id)
+        );
+
+        const notes = rows.map((row) => ({
+          ...formatNote(
+            row,
+            tagsByNote.get(row.id) || [],
+            likedSet.has(row.id),
+            commentCountsByNote.get(row.id) || 0,
+            buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
+            sessionUser
+          ),
+          bookmarkedAt: row.bookmarked_at,
+        }));
+
+        sendJson(
+          res,
+          200,
+          { notes, total: notes.length, folderId: folderId || null, q, tag },
+          newCookies
+        );
+        return;
+      }
+
+      const noteBookmarkMatch = /^\/api\/notes\/([^/]+)\/bookmark$/.exec(pathname);
+      if (method === 'POST' && noteBookmarkMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再收藏笔记' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteBookmarkMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const existingNote = selectNoteById.get(noteId);
+        if (!existingNote) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const validation = validateBookmarkUpdateInput(body.data);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
+          return;
+        }
+        const { mode, folderIds } = validation.data;
+        const createdAt = new Date().toISOString();
+
+        const result = runInTransaction(db, () => {
+          const note = selectNoteById.get(noteId);
+          if (!note) return { status: 404, payload: { error: '笔记不存在' } };
+
+          if (mode === 'toggle') {
+            const currentFolders = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id);
+            if (currentFolders.length > 0) {
+              deleteUserBookmarksForNote.run(noteId, sessionUser.id);
+            } else {
+              const defaultFolder = ensureDefaultBookmarkFolder(sessionUser.id);
+              insertNoteBookmark.run(noteId, sessionUser.id, defaultFolder.id, createdAt);
+            }
+          } else {
+            for (const fid of folderIds) {
+              const folder = selectBookmarkFolderById.get(fid);
+              if (!folder || folder.user_id !== sessionUser.id) {
+                return { status: 404, payload: { error: '收藏夹不存在' } };
+              }
+            }
+            deleteUserBookmarksForNote.run(noteId, sessionUser.id);
+            for (const fid of folderIds) {
+              insertNoteBookmark.run(noteId, sessionUser.id, fid, createdAt);
+            }
+          }
+
+          return {
+            status: 200,
+            payload: getBookmarkStateForNoteUser(noteId, sessionUser.id),
+          };
+        });
+
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      if (method === 'DELETE' && noteBookmarkMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再取消收藏' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteBookmarkMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const rawFolderId = String(url.searchParams.get('folderId') || '').trim();
+        const result = runInTransaction(db, () => {
+          const note = selectNoteById.get(noteId);
+          if (!note) return { status: 404, payload: { error: '笔记不存在' } };
+
+          if (rawFolderId) {
+            const folderId = parsePositiveId(rawFolderId);
+            if (!folderId) return { status: 404, payload: { error: '收藏夹不存在' } };
+            const folder = selectBookmarkFolderById.get(folderId);
+            if (!folder || folder.user_id !== sessionUser.id) {
+              return { status: 404, payload: { error: '收藏夹不存在' } };
+            }
+            deleteUserBookmarkForNoteFolder.run(noteId, sessionUser.id, folderId);
+          } else {
+            deleteUserBookmarksForNote.run(noteId, sessionUser.id);
+          }
+
+          return {
+            status: 200,
+            payload: getBookmarkStateForNoteUser(noteId, sessionUser.id),
+          };
+        });
+        req.resume();
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      const noteIdMatch = /^\/api\/notes\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && noteIdMatch) {
-        const id = Number(noteIdMatch[1]);
-        if (!Number.isSafeInteger(id) || id <= 0) {
+        const id = parsePositiveId(noteIdMatch[1]);
+        if (!id) {
           sendJson(res, 404, { error: '笔记不存在' }, newCookies);
           return;
         }
@@ -619,12 +1186,141 @@ export function createApp({ dbPath, publicDir } = {}) {
         const liked = Boolean(selectNoteLike.get(id, actorKey));
         const tagsByNote = getAllTagsByNote();
         const commentCount = selectCommentCountForNote.get(id).count;
+        const bookmarkState = getBookmarkStateForNoteUser(id, sessionUser?.id);
         sendJson(
           res,
           200,
-          { note: formatNote(row, tagsByNote.get(id) || [], liked, commentCount) },
+          {
+            note: formatNote(
+              row,
+              tagsByNote.get(id) || [],
+              liked,
+              commentCount,
+              {
+                count: bookmarkState.bookmarkCount,
+                bookmarked: bookmarkState.bookmarked,
+                folderIds: bookmarkState.folderIds,
+              },
+              sessionUser
+            ),
+          },
           newCookies
         );
+        return;
+      }
+
+      if (method === 'PUT' && noteIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再编辑笔记' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteIdMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const existing = selectNoteById.get(noteId);
+        if (!existing) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        if (sessionUser.id !== existing.author_id) {
+          req.resume();
+          sendJson(res, 403, { error: '无权编辑该笔记' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const validation = validateNoteInput(body.data);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
+          return;
+        }
+        const { title, content, tags } = validation.data;
+        const summary = extractPlainSummary(content);
+        const updatedAt = new Date().toISOString();
+
+        const result = runInTransaction(db, () => {
+          const current = selectNoteById.get(noteId);
+          if (!current) return { status: 404, payload: { error: '笔记不存在' } };
+          if (sessionUser.id !== current.author_id) {
+            return { status: 403, payload: { error: '无权编辑该笔记' } };
+          }
+          updateNote.run(title, content, summary, updatedAt, noteId);
+          deleteTagsByNote.run(noteId);
+          tags.forEach((tag, position) => {
+            insertTag.run(noteId, tag, tag.toLowerCase(), position);
+          });
+          const updatedRow = selectNoteById.get(noteId);
+          const actorKey = `user:${sessionUser.id}`;
+          const liked = Boolean(selectNoteLike.get(noteId, actorKey));
+          const commentCount = selectCommentCountForNote.get(noteId).count;
+          const bookmarkState = getBookmarkStateForNoteUser(noteId, sessionUser.id);
+          return {
+            status: 200,
+            payload: {
+              note: formatNote(
+                updatedRow,
+                tags,
+                liked,
+                commentCount,
+                {
+                  count: bookmarkState.bookmarkCount,
+                  bookmarked: bookmarkState.bookmarked,
+                  folderIds: bookmarkState.folderIds,
+                },
+                sessionUser
+              ),
+            },
+          };
+        });
+
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      if (method === 'DELETE' && noteIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再删除笔记' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteIdMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const existing = selectNoteById.get(noteId);
+        if (!existing) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        if (sessionUser.id !== existing.author_id) {
+          req.resume();
+          sendJson(res, 403, { error: '无权删除该笔记' }, newCookies);
+          return;
+        }
+
+        const result = runInTransaction(db, () => {
+          const current = selectNoteById.get(noteId);
+          if (!current) return { status: 404, payload: { error: '笔记不存在' } };
+          if (sessionUser.id !== current.author_id) {
+            return { status: 403, payload: { error: '无权删除该笔记' } };
+          }
+          deleteNoteById.run(noteId);
+          return { status: 200, payload: { ok: true, noteId } };
+        });
+
+        req.resume();
+        sendJson(res, result.status, result.payload, newCookies);
         return;
       }
 
@@ -668,7 +1364,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         sendJson(
           res,
           201,
-          { note: formatNote(row, tags, false) },
+          { note: formatNote(row, tags, false, 0, null, sessionUser) },
           newCookies
         );
         return;

@@ -41,7 +41,7 @@
       </div>
 
       <div class="header-actions">
-        <button class="btn btn-primary" type="button" data-testid="open-compose-btn" id="open-compose-btn">发布笔记</button>
+        <button class="btn btn-primary" type="button" data-testid="open-compose-btn" id="open-compose-btn">发布笔记<span class="draft-indicator" id="compose-draft-badge" data-testid="compose-draft-badge" hidden>草稿</span></button>
         <div class="auth-area" id="auth-area">
           <button class="btn btn-ghost" type="button" data-testid="open-auth-btn" id="open-auth-btn">登录 / 注册</button>
         </div>
@@ -55,8 +55,26 @@
         <div class="sort-tabs" role="group" aria-label="排序方式">
           <button class="sort-tab is-active" type="button" id="sort-latest" data-testid="sort-latest" aria-pressed="true">最新</button>
           <button class="sort-tab" type="button" id="sort-popular" data-testid="sort-popular" aria-pressed="false">热门</button>
+          <button class="sort-tab" type="button" id="view-bookmarks-btn" data-testid="view-bookmarks-btn" aria-pressed="false">我的收藏</button>
         </div>
         <div class="feed-meta" id="feed-meta" aria-live="polite"></div>
+      </div>
+      <div class="bookmark-folder-bar" id="bookmark-folder-bar" data-testid="bookmark-folder-bar" role="group" aria-label="收藏夹筛选" hidden>
+        <div class="bookmark-folder-chips" id="bookmark-folder-chips"></div>
+        <form class="folder-inline-form" id="folder-inline-form" data-testid="folder-inline-form" novalidate hidden>
+          <input
+            class="field-input folder-inline-input"
+            id="folder-inline-input"
+            data-testid="folder-inline-input"
+            type="text"
+            placeholder="输入收藏夹名称"
+            maxlength="30"
+            aria-label="新建收藏夹名称"
+          >
+          <button class="btn btn-primary folder-inline-submit" type="submit" id="folder-inline-submit" data-testid="folder-inline-submit">创建</button>
+          <button class="btn btn-outline folder-inline-cancel" type="button" id="folder-inline-cancel" data-testid="folder-inline-cancel">取消</button>
+          <span class="folder-inline-error" id="folder-inline-error" data-testid="folder-inline-error" role="alert" hidden></span>
+        </form>
       </div>
       <div class="tag-bar" data-testid="tag-bar" id="tag-bar" role="group" aria-label="标签筛选">
         <button class="tag-chip is-active" type="button" data-testid="tag-chip-all" data-tag="" aria-pressed="true">全部</button>
@@ -82,12 +100,27 @@
         <div class="detail-content-col" id="detail-scroll">
           <article class="detail-article" id="detail-article">
             <h1 class="detail-title" id="detail-title"></h1>
-            <div class="detail-meta">
-              <span class="detail-author" id="detail-author"></span>
-              <span class="meta-dot" aria-hidden="true">·</span>
-              <time class="detail-time" id="detail-time"></time>
-              <span class="meta-dot" aria-hidden="true">·</span>
-              <span class="detail-reading-time" id="detail-reading-time" data-testid="detail-reading-time"></span>
+            <div class="detail-meta-row">
+              <div class="detail-meta">
+                <span class="detail-author" id="detail-author"></span>
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <time class="detail-time" id="detail-time"></time>
+                <span class="detail-edited-badge" id="detail-edited-badge" data-testid="detail-edited-badge" hidden>已编辑</span>
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="detail-reading-time" id="detail-reading-time" data-testid="detail-reading-time"></span>
+              </div>
+              <div class="detail-author-actions" id="detail-author-actions">
+                <button class="detail-action-btn" type="button" id="detail-edit-btn" data-testid="detail-edit-btn" hidden>编辑</button>
+                <button class="detail-action-btn detail-action-danger" type="button" id="detail-delete-btn" data-testid="detail-delete-btn" hidden>删除</button>
+              </div>
+            </div>
+            <div class="detail-delete-confirm" id="detail-delete-confirm" data-testid="detail-delete-confirm" role="alertdialog" aria-label="确认删除笔记" hidden>
+              <p class="detail-delete-confirm-text">确定删除这篇笔记吗？删除后无法恢复（包含相关评论、点赞与收藏）。</p>
+              <div class="detail-delete-error" id="detail-delete-error" data-testid="detail-delete-error" role="alert" hidden></div>
+              <div class="detail-delete-confirm-actions">
+                <button class="btn btn-outline" type="button" id="detail-delete-cancel-btn" data-testid="detail-delete-cancel-btn">取消</button>
+                <button class="btn btn-primary" type="button" id="detail-delete-confirm-btn" data-testid="detail-delete-confirm-btn">确认删除</button>
+              </div>
             </div>
             <div class="detail-tags" data-testid="detail-tags" id="detail-tags"></div>
             <div class="detail-body markdown-body" data-testid="detail-body" id="detail-body"></div>
@@ -127,6 +160,13 @@
                 </svg>
                 <span class="like-count">0</span>
               </button>
+              <button class="bookmark-btn detail-bookmark-btn" type="button" data-testid="detail-bookmark-btn" id="detail-bookmark-btn" aria-pressed="false" aria-label="收藏笔记">
+                <svg class="bookmark-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+                </svg>
+                <span class="bookmark-count">0</span>
+              </button>
+              <button class="bookmark-folder-btn" type="button" data-testid="detail-bookmark-folder-btn" id="detail-bookmark-folder-btn" aria-label="选择收藏夹">收藏夹</button>
               <span class="detail-comment-stat-wrap" id="detail-comment-stat-wrap" aria-label="评论数 0">
                 <svg class="comment-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                   <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
@@ -149,7 +189,7 @@
       </div>
       <div class="auth-inner">
         <h2 class="modal-title">BLACKNOTE</h2>
-        <p class="modal-subtitle">登录以发布笔记、同步点赞状态</p>
+        <p class="modal-subtitle">登录以发布笔记、收藏与同步点赞状态</p>
         <p class="auth-notice" id="auth-notice" hidden></p>
         <div class="auth-tabs" role="group" aria-label="认证方式">
           <button class="auth-tab is-active" type="button" id="auth-tab-login" data-testid="auth-tab-login" aria-pressed="true">登录</button>
@@ -175,12 +215,16 @@
   <div class="modal-overlay" data-testid="compose-modal" id="compose-modal" role="dialog" aria-modal="true" aria-label="发布笔记" hidden>
     <div class="modal-panel compose-panel">
       <div class="modal-header">
-        <span class="modal-kicker">NOTE / COMPOSE</span>
+        <span class="modal-kicker" id="compose-kicker">NOTE / COMPOSE</span>
         <button class="modal-close" type="button" data-testid="compose-close-btn" id="compose-close-btn" aria-label="关闭发布">×</button>
       </div>
       <div class="compose-inner">
-        <h2 class="modal-title">发布笔记</h2>
+        <h2 class="modal-title" id="compose-heading">发布笔记</h2>
         <div class="compose-author" data-testid="compose-author" id="compose-author"></div>
+        <div class="compose-draft-bar" id="compose-draft-bar" data-testid="compose-draft-bar" hidden>
+          <span class="compose-draft-status" id="compose-draft-status" data-testid="compose-draft-status"></span>
+          <button class="compose-draft-clear" type="button" id="compose-clear-draft-btn" data-testid="compose-clear-draft-btn">清空草稿</button>
+        </div>
         <form id="compose-form" class="compose-form" novalidate>
           <div class="field">
             <div class="field-head">
@@ -233,6 +277,44 @@
         </form>
       </div>
     </div>
+  </div>
+
+  <!-- Bookmark Folder Modal -->
+  <div class="modal-overlay" data-testid="bookmark-modal" id="bookmark-modal" role="dialog" aria-modal="true" aria-label="收藏到收藏夹" hidden>
+    <div class="modal-panel bookmark-panel">
+      <div class="modal-header">
+        <span class="modal-kicker">BOOKMARK / FOLDERS</span>
+        <button class="modal-close" type="button" data-testid="bookmark-close-btn" id="bookmark-close-btn" aria-label="关闭收藏夹">×</button>
+      </div>
+      <div class="bookmark-inner">
+        <h2 class="modal-title">收藏到收藏夹</h2>
+        <p class="modal-subtitle bookmark-modal-subtitle" id="bookmark-modal-subtitle">选择一个或多个收藏夹</p>
+        <div class="bookmark-folder-list" id="bookmark-folder-list" data-testid="bookmark-folder-list"></div>
+        <form class="bookmark-new-folder-form" id="bookmark-new-folder-form" data-testid="bookmark-new-folder-form" novalidate>
+          <input
+            class="field-input"
+            id="bookmark-new-folder-input"
+            data-testid="bookmark-new-folder-input"
+            type="text"
+            placeholder="新建收藏夹名称"
+            maxlength="30"
+            aria-label="新建收藏夹名称"
+          >
+          <button class="btn btn-outline" type="submit" id="bookmark-new-folder-submit" data-testid="bookmark-new-folder-submit">新建</button>
+        </form>
+        <div class="form-error bookmark-modal-error" id="bookmark-modal-error" data-testid="bookmark-modal-error" role="alert" hidden></div>
+        <div class="bookmark-modal-actions">
+          <button class="btn btn-ghost bookmark-modal-unbookmark" type="button" id="bookmark-modal-unbookmark" data-testid="bookmark-modal-unbookmark" hidden>取消收藏</button>
+          <button class="btn btn-primary" type="button" id="bookmark-modal-save" data-testid="bookmark-modal-save">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bookmark Status Toast -->
+  <div class="bookmark-toast" id="bookmark-toast" data-testid="bookmark-toast" role="status" aria-live="polite" hidden>
+    <span class="bookmark-toast-text" id="bookmark-toast-text"></span>
+    <button class="bookmark-toast-action" type="button" id="bookmark-toast-action" data-testid="bookmark-toast-action" hidden>更改收藏夹</button>
   </div>
 
   <script type="module" src="/app.js"></script>

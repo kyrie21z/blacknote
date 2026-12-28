@@ -38,7 +38,8 @@ export function openDatabase(dbPath) {
       author_id INTEGER NOT NULL REFERENCES users(id),
       author_username TEXT NOT NULL,
       like_count INTEGER NOT NULL DEFAULT 0 CHECK (like_count >= 0),
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS note_tags (
@@ -67,7 +68,8 @@ export function openDatabase(dbPath) {
       author_username TEXT NOT NULL,
       content TEXT NOT NULL,
       like_count INTEGER NOT NULL DEFAULT 0 CHECK (like_count >= 0),
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS comment_likes (
@@ -77,6 +79,24 @@ export function openDatabase(dbPath) {
       PRIMARY KEY (comment_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS bookmark_folders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      name_norm TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+      created_at TEXT NOT NULL,
+      UNIQUE (user_id, name_norm)
+    );
+
+    CREATE TABLE IF NOT EXISTS note_bookmarks (
+      note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      folder_id INTEGER NOT NULL REFERENCES bookmark_folders(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (note_id, user_id, folder_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_popular ON notes(like_count DESC, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_norm, note_id);
@@ -84,7 +104,17 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_comments_note_created ON comments(note_id, created_at ASC, id ASC);
     CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id);
     CREATE INDEX IF NOT EXISTS idx_comments_root ON comments(root_id);
+    CREATE INDEX IF NOT EXISTS idx_bookmark_folders_user ON bookmark_folders(user_id, is_default DESC, created_at ASC, id ASC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmark_folders_default_per_user ON bookmark_folders(user_id) WHERE is_default = 1;
+    CREATE INDEX IF NOT EXISTS idx_note_bookmarks_note ON note_bookmarks(note_id, user_id);
+    CREATE INDEX IF NOT EXISTS idx_note_bookmarks_user_folder ON note_bookmarks(user_id, folder_id, created_at DESC, note_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_note_bookmarks_user_created ON note_bookmarks(user_id, created_at DESC, note_id DESC);
   `);
+
+  const noteColumns = db.prepare('PRAGMA table_info(notes)').all();
+  if (!noteColumns.some((col) => col.name === 'updated_at')) {
+    db.exec('ALTER TABLE notes ADD COLUMN updated_at TEXT');
+  }
 
   return db;
 }

@@ -170,3 +170,78 @@ export function validateCommentInput(input) {
     error: firstError(errors),
   };
 }
+
+export function validateBookmarkFolderInput(input) {
+  const errors = {};
+  const body = input && typeof input === 'object' ? input : {};
+  const rawName = body.name;
+
+  let name = '';
+  if (typeof rawName !== 'string') {
+    errors.name = '请输入收藏夹名称';
+  } else {
+    name = rawName.trim().replace(/\s+/g, ' ');
+    if (!name) {
+      errors.name = '请输入收藏夹名称';
+    } else if (name.length > 30) {
+      errors.name = '收藏夹名称最多 30 个字符';
+    }
+  }
+
+  const ok = Object.keys(errors).length === 0;
+  return {
+    ok,
+    data: ok ? { name } : null,
+    errors,
+    error: firstError(errors),
+  };
+}
+
+export function validateBookmarkUpdateInput(input) {
+  const body = input && typeof input === 'object' ? input : {};
+  const hasFolderIds =
+    Object.prototype.hasOwnProperty.call(body, 'folderIds') &&
+    body.folderIds !== undefined;
+
+  if (!hasFolderIds) {
+    return {
+      ok: true,
+      data: { mode: 'toggle', folderIds: null },
+      errors: {},
+      error: null,
+    };
+  }
+
+  if (!Array.isArray(body.folderIds)) {
+    return {
+      ok: false,
+      data: null,
+      errors: { folderIds: '收藏夹列表无效' },
+      error: '收藏夹列表无效',
+    };
+  }
+
+  const seen = new Set();
+  const folderIds = [];
+  for (const item of body.folderIds) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+      return {
+        ok: false,
+        data: null,
+        errors: { folderIds: '收藏夹列表无效' },
+        error: '收藏夹列表无效',
+      };
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      folderIds.push(item);
+    }
+  }
+
+  return {
+    ok: true,
+    data: { mode: 'set', folderIds },
+    errors: {},
+    error: null,
+  };
+}

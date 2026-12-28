@@ -2,6 +2,7 @@ import { renderMarkdown, extractPlainSummary, escapeHtml, estimateReadingTime, f
 
 const PRESET_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers'];
 const RECOMMENDED_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers', 'PyTorch', 'Distributed', 'Compiler', 'CUDA'];
+const DRAFT_KEY_PREFIX = 'blacknote_draft_v1:';
 
 const $ = (id) => document.getElementById(id);
 
@@ -13,6 +14,16 @@ const state = {
   sort: 'latest',
   activeTag: '',
   searchQuery: '',
+  viewMode: 'feed',
+  bookmarkFolders: [],
+  totalBookmarked: 0,
+  activeFolderId: null,
+  bookmarkInFlight: new Set(),
+  pendingBookmarksView: false,
+  pendingBookmarkNoteId: null,
+  bookmarkModalNoteId: null,
+  bookmarkModalSelectedIds: new Set(),
+  bookmarkModalSaving: false,
   presetTags: [...PRESET_FALLBACK],
   recommendedTags: [...RECOMMENDED_FALLBACK],
   tags: [],
@@ -34,6 +45,9 @@ const state = {
   authMode: 'login',
   composeMode: 'write',
   composeTags: [],
+  editingNoteId: null,
+  deleteConfirmOpen: false,
+  deleteNoteInFlight: false,
   likeInFlight: new Set(),
 };
 
@@ -42,11 +56,15 @@ const els = {
   searchInput: $('search-input'),
   searchClear: $('search-clear'),
   tagBar: $('tag-bar'),
+  bookmarkFolderBar: $('bookmark-folder-bar'),
+  bookmarkFolderChips: $('bookmark-folder-chips'),
   notesGrid: $('notes-grid'),
   feedMeta: $('feed-meta'),
   detailModal: $('detail-modal'),
   authModal: $('auth-modal'),
   composeModal: $('compose-modal'),
+  bookmarkModal: $('bookmark-modal'),
+  bookmarkToast: $('bookmark-toast'),
 };
 
 function escapeAttr(value) {
@@ -85,6 +103,138 @@ function formatTime(iso) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+function formatDraftClock(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function isNoteEdited(note) {
+  if (!note || !note.updatedAt || !note.createdAt) return false;
+  const createdMs = Date.parse(note.createdAt);
+  const updatedMs = Date.parse(note.updatedAt);
+  if (!Number.isNaN(createdMs) && !Number.isNaN(updatedMs)) {
+    return updatedMs !== createdMs;
+  }
+  return String(note.updatedAt) !== String(note.createdAt);
+}
+
+function canMutateNote(note, field) {
+  if (!state.authenticated || !note || !state.user) return false;
+  if (typeof note[field] === 'boolean') return note[field];
+  if (note.authorId != null && state.user.id != null) {
+    return Number(note.authorId) === Number(state.user.id);
+  }
+  return false;
+}
+
+/* ---------- Draft Storage ---------- */
+function getDraftStorage() {
+  try {
+    return globalThis.localStorage || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getDraftStorageKey() {
+  if (!state.authenticated || !state.user || state.user.id == null) return null;
+  return `${DRAFT_KEY_PREFIX}${state.user.id}`;
+}
+
+function isDraftMeaningful(draft) {
+  if (!draft || typeof draft !== 'object') return false;
+  const title = typeof draft.title === 'string' ? draft.title.trim() : '';
+  const content = typeof draft.content === 'string' ? draft.content.trim() : '';
+  const tags = Array.isArray(draft.tags) ? draft.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
+  return Boolean(title || content || tags.length);
+}
+
+function readSavedDraft() {
+  const storage = getDraftStorage();
+  const key = getDraftStorageKey();
+  if (!storage || !key) return null;
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!isDraftMeaningful(parsed)) return null;
+    return {
+      title: typeof parsed.title === 'string' ? parsed.title : '',
+      content: typeof parsed.content === 'string' ? parsed.content : '',
+      tags: Array.isArray(parsed.tags)
+        ? parsed.tags.filter((t) => typeof t === 'string' && t.trim())
+        : [],
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function removeSavedDraft() {
+  const storage = getDraftStorage();
+  const key = getDraftStorageKey();
+  if (storage && key) {
+    try {
+      storage.removeItem(key);
+    } catch (_) {
+      // Ignore storage errors.
+    }
+  }
+  updateDraftBadge();
+}
+
+function setComposeDraftBar(statusText) {
+  const bar = $('compose-draft-bar');
+  const status = $('compose-draft-status');
+  if (!bar || !status) return;
+  if (statusText && !state.editingNoteId) {
+    status.textContent = statusText;
+    bar.hidden = false;
+  } else {
+    status.textContent = '';
+    bar.hidden = true;
+  }
+}
+
+function updateDraftBadge() {
+  const badge = $('compose-draft-badge');
+  if (!badge) return;
+  badge.hidden = !readSavedDraft();
+}
+
+function saveComposeDraft() {
+  if (state.editingNoteId || !state.authenticated || !state.user || state.user.id == null) return;
+  const titleEl = $('compose-title');
+  const contentEl = $('compose-content');
+  const title = titleEl ? titleEl.value : '';
+  const content = contentEl ? contentEl.value : '';
+  const tags = state.composeTags.slice();
+
+  if (!title.trim() && !content.trim() && tags.length === 0) {
+    removeSavedDraft();
+    setComposeDraftBar('');
+    return;
+  }
+
+  const updatedAt = new Date().toISOString();
+  const storage = getDraftStorage();
+  const key = getDraftStorageKey();
+  if (storage && key) {
+    try {
+      storage.setItem(key, JSON.stringify({ title, content, tags, updatedAt }));
+    } catch (_) {
+      // Ignore storage errors.
+    }
+  }
+  const clock = formatDraftClock(updatedAt);
+  setComposeDraftBar(clock ? `已自动保存草稿 ${clock}` : '已自动保存草稿');
+  updateDraftBadge();
+}
+
 function getNoteReadingTimeText(note) {
   const content = note && typeof note.content === 'string' && note.content.trim()
     ? note.content
@@ -98,6 +248,32 @@ function heartSvg() {
 
 function commentSvg() {
   return '<svg class="comment-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>';
+}
+
+function bookmarkSvg() {
+  return '<svg class="bookmark-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>';
+}
+
+function folderTriggerSvg() {
+  return '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+}
+
+function normalizeBookmarkCount(value) {
+  return Math.max(0, Number(value) || 0);
+}
+
+function normalizeFolderIds(ids) {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set();
+  const out = [];
+  ids.forEach((id) => {
+    const num = Number(id);
+    if (Number.isInteger(num) && num > 0 && !seen.has(num)) {
+      seen.add(num);
+      out.push(num);
+    }
+  });
+  return out;
 }
 
 async function api(url, options = {}) {
@@ -142,6 +318,8 @@ function renderHeaderAuth() {
     $('open-auth-btn').addEventListener('click', () => {
       state.pendingCompose = false;
       state.pendingDetailNoteId = null;
+      state.pendingBookmarksView = false;
+      state.pendingBookmarkNoteId = null;
       openAuthModal();
     });
   }
@@ -159,6 +337,7 @@ async function loadAuth() {
     state.user = null;
   }
   renderHeaderAuth();
+  updateDraftBadge();
 }
 
 async function handleLogout() {
@@ -171,7 +350,23 @@ async function handleLogout() {
   state.user = null;
   state.pendingCompose = false;
   state.pendingDetailNoteId = null;
+  state.pendingBookmarksView = false;
+  state.pendingBookmarkNoteId = null;
+  state.editingNoteId = null;
+  state.viewMode = 'feed';
+  state.bookmarkFolders = [];
+  state.totalBookmarked = 0;
+  state.activeFolderId = null;
+  clearComposeFormFields();
+  setComposeHeading(false);
+  setComposeDraftBar('');
+  hideDeleteConfirm();
+  hideFolderInlineForm();
+  hideBookmarkToast();
+  closeBookmarkModal();
+  updateViewModeUI();
   renderHeaderAuth();
+  updateDraftBadge();
   if (state.activeModal === 'compose') {
     closeModal();
     await loadNotes();
@@ -211,18 +406,232 @@ function clearSearch() {
 function renderSortTabs() {
   const latest = $('sort-latest');
   const popular = $('sort-popular');
-  const isLatest = state.sort === 'latest';
-  latest.classList.toggle('is-active', isLatest);
-  latest.setAttribute('aria-pressed', String(isLatest));
-  popular.classList.toggle('is-active', !isLatest);
-  popular.setAttribute('aria-pressed', String(!isLatest));
+  const bookmarksBtn = $('view-bookmarks-btn');
+  const inBookmarks = state.viewMode === 'bookmarks';
+  const isLatest = !inBookmarks && state.sort === 'latest';
+  const isPopular = !inBookmarks && state.sort === 'popular';
+  if (latest) {
+    latest.classList.toggle('is-active', isLatest);
+    latest.setAttribute('aria-pressed', String(isLatest));
+  }
+  if (popular) {
+    popular.classList.toggle('is-active', isPopular);
+    popular.setAttribute('aria-pressed', String(isPopular));
+  }
+  if (bookmarksBtn) {
+    bookmarksBtn.classList.toggle('is-active', inBookmarks);
+    bookmarksBtn.setAttribute('aria-pressed', String(inBookmarks));
+  }
+}
+
+function updateViewModeUI() {
+  const inBookmarks = state.viewMode === 'bookmarks';
+  if (els.bookmarkFolderBar) els.bookmarkFolderBar.hidden = !inBookmarks;
+  if (els.tagBar) els.tagBar.hidden = inBookmarks;
+  renderSortTabs();
 }
 
 function setSort(sort) {
+  if (state.viewMode === 'bookmarks') {
+    state.viewMode = 'feed';
+    state.sort = sort;
+    hideFolderInlineForm();
+    updateViewModeUI();
+    loadNotes();
+    return;
+  }
   if (state.sort === sort) return;
   state.sort = sort;
   renderSortTabs();
   loadNotes();
+}
+
+function switchToFeedView() {
+  state.viewMode = 'feed';
+  hideFolderInlineForm();
+  updateViewModeUI();
+  loadNotes();
+}
+
+async function switchToBookmarksView() {
+  if (!state.authenticated) {
+    state.pendingCompose = false;
+    state.pendingDetailNoteId = null;
+    state.pendingBookmarkNoteId = null;
+    state.pendingBookmarksView = true;
+    openAuthModal('请先登录后再查看我的收藏');
+    return;
+  }
+  state.viewMode = 'bookmarks';
+  hideFolderInlineForm();
+  updateViewModeUI();
+  renderBookmarkFolderBar();
+  await Promise.all([loadBookmarkFolders(), loadNotes()]);
+}
+
+/* ---------- Bookmark Folders Bar ---------- */
+function setFolderInlineError(message) {
+  const el = $('folder-inline-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function showFolderInlineForm() {
+  const form = $('folder-inline-form');
+  const input = $('folder-inline-input');
+  if (!form) return;
+  form.hidden = false;
+  setFolderInlineError('');
+  if (input) {
+    input.value = '';
+    if (typeof input.focus === 'function') input.focus();
+  }
+}
+
+function hideFolderInlineForm() {
+  const form = $('folder-inline-form');
+  const input = $('folder-inline-input');
+  if (form) form.hidden = true;
+  if (input) input.value = '';
+  setFolderInlineError('');
+}
+
+function renderBookmarkFolderBar() {
+  const container = els.bookmarkFolderChips;
+  if (!container) return;
+  const allActive = state.activeFolderId === null;
+  let html =
+    `<button class="folder-chip${allActive ? ' is-active' : ''}" type="button" data-testid="bookmark-folder-chip-all" data-folder-id="" aria-pressed="${allActive}">` +
+    `全部收藏 <span class="folder-chip-count">${normalizeBookmarkCount(state.totalBookmarked)}</span></button>`;
+
+  (state.bookmarkFolders || []).forEach((folder) => {
+    const id = Number(folder.id);
+    const active = state.activeFolderId !== null && Number(state.activeFolderId) === id;
+    const count = normalizeBookmarkCount(folder.noteCount);
+    const deleteBtn = folder.isDefault
+      ? ''
+      : `<button class="folder-chip-delete" type="button" data-testid="delete-folder-btn" data-folder-id="${escapeAttr(id)}" aria-label="删除收藏夹">×</button>`;
+    html +=
+      `<span class="folder-chip-wrap${active ? ' is-active' : ''}">` +
+      `<button class="folder-chip${active ? ' is-active' : ''}" type="button" data-testid="bookmark-folder-chip" data-folder-id="${escapeAttr(id)}" aria-pressed="${active}">` +
+      `${safeText(folder.name)} <span class="folder-chip-count">${count}</span></button>` +
+      deleteBtn +
+      '</span>';
+  });
+
+  html += '<button class="folder-new-btn" type="button" id="new-folder-btn" data-testid="new-folder-btn">+ 新建收藏夹</button>';
+  container.innerHTML = html;
+}
+
+async function loadBookmarkFolders() {
+  if (!state.authenticated) return { ok: false, status: 401 };
+  let result;
+  try {
+    result = await api('/api/bookmarks/folders');
+  } catch (_) {
+    return { ok: false, status: 0 };
+  }
+  if (!result.ok) {
+    if (result.status === 401) {
+      state.authenticated = false;
+      state.user = null;
+      renderHeaderAuth();
+      state.pendingBookmarksView = true;
+      state.viewMode = 'feed';
+      updateViewModeUI();
+      closeBookmarkModal();
+      openAuthModal('请先登录后再查看我的收藏');
+    }
+    return result;
+  }
+  state.bookmarkFolders = Array.isArray(result.data.folders) ? result.data.folders : [];
+  state.totalBookmarked = normalizeBookmarkCount(result.data.totalBookmarked);
+  if (
+    state.activeFolderId !== null &&
+    !state.bookmarkFolders.some((f) => Number(f.id) === Number(state.activeFolderId))
+  ) {
+    state.activeFolderId = null;
+  }
+  renderBookmarkFolderBar();
+  if (state.bookmarkModalNoteId !== null) {
+    renderBookmarkModalFolders(false);
+  }
+  return result;
+}
+
+async function submitInlineFolder(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  const input = $('folder-inline-input');
+  const submitBtn = $('folder-inline-submit');
+  const name = input ? input.value.trim() : '';
+  if (!name) {
+    setFolderInlineError('请输入收藏夹名称');
+    if (input && typeof input.focus === 'function') input.focus();
+    return;
+  }
+  if (name.length > 30) {
+    setFolderInlineError('收藏夹名称最多 30 个字符');
+    return;
+  }
+  setFolderInlineError('');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const result = await api('/api/bookmarks/folders', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        openAuthModal('请先登录后再查看我的收藏');
+        return;
+      }
+      setFolderInlineError(formatServerError(result.data, '创建收藏夹失败'));
+      return;
+    }
+    if (result.data && result.data.folder) {
+      state.bookmarkFolders = [...state.bookmarkFolders, result.data.folder];
+    }
+    hideFolderInlineForm();
+    renderBookmarkFolderBar();
+  } catch (_) {
+    setFolderInlineError('网络请求失败，请稍后重试');
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function deleteBookmarkFolder(folderId) {
+  const targetId = Number(folderId);
+  if (!Number.isInteger(targetId) || targetId <= 0) return;
+  try {
+    const result = await api(`/api/bookmarks/folders/${encodeURIComponent(targetId)}`, {
+      method: 'DELETE',
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        openAuthModal('请先登录后再查看我的收藏');
+        return;
+      }
+      showBookmarkToast(formatServerError(result.data, '删除收藏夹失败'));
+      return;
+    }
+    state.bookmarkFolders = state.bookmarkFolders.filter((f) => Number(f.id) !== targetId);
+    if (state.activeFolderId !== null && Number(state.activeFolderId) === targetId) {
+      state.activeFolderId = null;
+    }
+    renderBookmarkFolderBar();
+    await Promise.all([loadBookmarkFolders(), loadNotes()]);
+    showBookmarkToast('已删除收藏夹');
+  } catch (_) {
+    showBookmarkToast('网络请求失败，请稍后重试');
+  }
 }
 
 function renderTagBar() {
@@ -262,21 +671,41 @@ async function loadTags() {
 /* ---------- Notes Feed ---------- */
 async function loadNotes() {
   const seq = ++state.loadSeq;
+  const inBookmarks = state.viewMode === 'bookmarks';
   const params = new URLSearchParams();
-  params.set('sort', state.sort);
-  if (state.activeTag) params.set('tag', state.activeTag);
-  if (state.searchQuery) params.set('q', state.searchQuery);
+  let endpoint;
+  if (inBookmarks) {
+    if (state.activeFolderId !== null) params.set('folderId', String(state.activeFolderId));
+    if (state.searchQuery) params.set('q', state.searchQuery);
+    const qs = params.toString();
+    endpoint = qs ? `/api/bookmarks?${qs}` : '/api/bookmarks';
+  } else {
+    params.set('sort', state.sort);
+    if (state.activeTag) params.set('tag', state.activeTag);
+    if (state.searchQuery) params.set('q', state.searchQuery);
+    endpoint = `/api/notes?${params.toString()}`;
+  }
 
   let result;
   try {
-    result = await api(`/api/notes?${params.toString()}`);
+    result = await api(endpoint);
   } catch (_) {
-    if (seq === state.loadSeq) renderErrorState('加载笔记失败，请刷新页面重试');
+    if (seq === state.loadSeq) renderErrorState(inBookmarks ? '加载收藏失败，请刷新页面重试' : '加载笔记失败，请刷新页面重试');
     return;
   }
   if (seq !== state.loadSeq) return;
   if (!result.ok) {
-    renderErrorState(result.data && result.data.error ? result.data.error : '加载笔记失败');
+    if (inBookmarks && result.status === 401) {
+      state.authenticated = false;
+      state.user = null;
+      state.viewMode = 'feed';
+      state.pendingBookmarksView = true;
+      renderHeaderAuth();
+      updateViewModeUI();
+      openAuthModal('请先登录后再查看我的收藏');
+      return;
+    }
+    renderErrorState(result.data && result.data.error ? result.data.error : (inBookmarks ? '加载收藏失败' : '加载笔记失败'));
     return;
   }
   state.notes = Array.isArray(result.data.notes) ? result.data.notes : [];
@@ -297,6 +726,25 @@ function renderErrorState(message) {
 }
 
 function renderEmptyState() {
+  if (state.viewMode === 'bookmarks') {
+    let title = '还没有收藏的笔记';
+    let desc = '发现值得保存的技术笔记时，点击书签图标即可收藏。';
+    if (state.searchQuery) {
+      title = `没有找到与「${state.searchQuery}」相关的收藏`;
+      desc = '试试其他关键词，或返回浏览全部笔记。';
+    } else if (state.activeFolderId !== null) {
+      title = '该收藏夹暂无笔记';
+      desc = '在笔记卡片或详情页点击收藏图标，将其归入此收藏夹。';
+    }
+    return (
+      '<div class="empty-state" data-testid="empty-state">' +
+      '<div class="empty-mark">BOOKMARKS</div>' +
+      `<h2 class="empty-title">${safeText(title)}</h2>` +
+      `<p class="empty-desc">${safeText(desc)}</p>` +
+      '<button class="btn btn-outline" type="button" id="browse-all-notes-btn" data-testid="browse-all-notes-btn">浏览全部笔记</button>' +
+      '</div>'
+    );
+  }
   const query = state.searchQuery;
   const tag = state.activeTag;
   let title = '暂无笔记';
@@ -340,9 +788,11 @@ function renderCard(note) {
   }).join('') + (extraCount > 0 ? `<span class="note-tag-more">+${extraCount}</span>` : '');
 
   const liked = Boolean(note.liked);
+  const bookmarked = Boolean(note.bookmarked);
   const summary = safeText(extractPlainSummary(note.summary || note.content || ''));
   const readingTime = safeText(getNoteReadingTimeText(note));
   const count = Math.max(0, Number(note.likeCount) || 0);
+  const bookmarkCount = normalizeBookmarkCount(note.bookmarkCount);
   const commentCount = normalizeCommentCount(note.commentCount);
 
   return (
@@ -363,6 +813,10 @@ function renderCard(note) {
     `<button class="like-btn" type="button" data-testid="card-like-btn" aria-pressed="${liked}" aria-label="${liked ? '取消点赞' : '点赞'}">` +
     `${heartSvg()}<span class="like-count">${count}</span>` +
     '</button>' +
+    `<button class="bookmark-btn${bookmarked ? ' is-bookmarked' : ''}" type="button" data-testid="bookmark-btn" data-note-id="${escapeAttr(note.id)}" aria-pressed="${bookmarked}" aria-label="${bookmarked ? '取消收藏' : '收藏笔记'}">` +
+    `${bookmarkSvg()}<span class="bookmark-count">${bookmarkCount}</span>` +
+    '</button>' +
+    `<button class="bookmark-folder-trigger" type="button" data-testid="bookmark-folder-trigger" data-note-id="${escapeAttr(note.id)}" aria-label="选择收藏夹" title="选择收藏夹">${folderTriggerSvg()}</button>` +
     '</div>' +
     '</div>' +
     '</article>'
@@ -370,20 +824,35 @@ function renderCard(note) {
 }
 
 function renderNotes() {
-  els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+  if (state.viewMode === 'bookmarks') {
+    const activeFolder = state.activeFolderId !== null
+      ? state.bookmarkFolders.find((f) => Number(f.id) === Number(state.activeFolderId))
+      : null;
+    const scopeLabel = activeFolder ? activeFolder.name : '全部收藏';
+    els.feedMeta.textContent = `${state.total} 篇收藏 · ${scopeLabel}`;
+  } else {
+    els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+  }
   if (state.notes.length === 0) {
     els.notesGrid.innerHTML = renderEmptyState();
-    $('reset-filters-btn').addEventListener('click', resetFilters);
+    const browseBtn = $('browse-all-notes-btn');
+    if (browseBtn) browseBtn.addEventListener('click', switchToFeedView);
+    const resetBtn = $('reset-filters-btn');
+    if (resetBtn) resetBtn.addEventListener('click', resetFilters);
     return;
   }
   els.notesGrid.innerHTML = state.notes.map(renderCard).join('');
 }
 
 function resetFilters() {
+  state.viewMode = 'feed';
+  state.activeFolderId = null;
   state.activeTag = '';
   state.searchQuery = '';
   els.searchInput.value = '';
+  hideFolderInlineForm();
   updateSearchClear();
+  updateViewModeUI();
   renderTagBar();
   loadNotes();
 }
@@ -411,6 +880,14 @@ function closeModal() {
   state.commentSubmitting = false;
   state.pendingCompose = false;
   state.pendingDetailNoteId = null;
+  const wasEditing = state.editingNoteId != null;
+  state.editingNoteId = null;
+  if (wasEditing) {
+    clearComposeFormFields();
+    setComposeHeading(false);
+    setComposeDraftBar('');
+  }
+  hideDeleteConfirm();
   clearReplyTarget();
   setCommentError('');
   const commentInput = $('comment-input');
@@ -492,6 +969,16 @@ function syncLikeButton(button, liked, count) {
   if (countEl) countEl.textContent = String(Math.max(0, Number(count) || 0));
 }
 
+function syncBookmarkButton(button, bookmarked, count) {
+  if (!button) return;
+  const active = Boolean(bookmarked);
+  button.classList.toggle('is-bookmarked', active);
+  button.setAttribute('aria-pressed', String(active));
+  button.setAttribute('aria-label', active ? '取消收藏' : '收藏笔记');
+  const countEl = button.querySelector('.bookmark-count');
+  if (countEl) countEl.textContent = String(normalizeBookmarkCount(count));
+}
+
 function syncDetailCommentCount(count) {
   const value = String(normalizeCommentCount(count));
   const countEl = $('detail-comment-count');
@@ -526,14 +1013,121 @@ function applyCommentCountToViews(noteId, count) {
   }
 }
 
+function setDeleteError(message) {
+  const el = $('detail-delete-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function hideDeleteConfirm() {
+  state.deleteConfirmOpen = false;
+  const confirmEl = $('detail-delete-confirm');
+  if (confirmEl) confirmEl.hidden = true;
+  setDeleteError('');
+  const confirmBtn = $('detail-delete-confirm-btn');
+  if (confirmBtn && !state.deleteNoteInFlight) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = '确认删除';
+  }
+  const cancelBtn = $('detail-delete-cancel-btn');
+  if (cancelBtn && !state.deleteNoteInFlight) {
+    cancelBtn.disabled = false;
+  }
+}
+
+function openDeleteConfirm() {
+  const note = state.detailNote;
+  if (!note || !canMutateNote(note, 'canDelete')) return;
+  state.deleteConfirmOpen = true;
+  setDeleteError('');
+  const confirmEl = $('detail-delete-confirm');
+  if (confirmEl) confirmEl.hidden = false;
+  const cancelBtn = $('detail-delete-cancel-btn');
+  if (cancelBtn && typeof cancelBtn.focus === 'function') cancelBtn.focus();
+}
+
+async function confirmDeleteNote() {
+  if (state.deleteNoteInFlight) return;
+  const note = state.detailNote;
+  if (!note) return;
+  if (!state.authenticated || !state.user) {
+    hideDeleteConfirm();
+    openAuthModal('请先登录后再删除笔记');
+    return;
+  }
+  if (!canMutateNote(note, 'canDelete')) {
+    setDeleteError('无权删除这篇笔记');
+    return;
+  }
+
+  const noteId = String(note.id);
+  const confirmBtn = $('detail-delete-confirm-btn');
+  const cancelBtn = $('detail-delete-cancel-btn');
+  state.deleteNoteInFlight = true;
+  setDeleteError('');
+  if (confirmBtn) {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = '删除中...';
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+
+  try {
+    const result = await api(`/api/notes/${encodeURIComponent(noteId)}`, {
+      method: 'DELETE',
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        setDeleteError(formatServerError(result.data, '登录状态已失效，请重新登录'));
+        return;
+      }
+      setDeleteError(formatServerError(
+        result.data,
+        result.status === 403
+          ? '无权删除这篇笔记'
+          : (result.status === 404 ? '笔记不存在或已被删除' : '删除失败，请稍后重试')
+      ));
+      return;
+    }
+
+    state.notes = state.notes.filter((n) => String(n.id) !== noteId);
+    if (typeof state.total === 'number' && state.total > 0) {
+      state.total = Math.max(0, state.total - 1);
+    }
+    renderNotes();
+    hideDeleteConfirm();
+    hideBookmarkToast();
+    if (String(state.bookmarkModalNoteId) === noteId) closeBookmarkModal();
+    closeModal();
+    if (state.viewMode === 'bookmarks') {
+      await Promise.all([loadTags(), loadBookmarkFolders(), loadNotes()]);
+    } else {
+      await Promise.all([loadTags(), loadNotes()]);
+    }
+  } catch (_) {
+    setDeleteError('网络请求失败，请稍后重试');
+  } finally {
+    state.deleteNoteInFlight = false;
+    if (confirmBtn) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = '确认删除';
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+  }
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
   const timeEl = $('detail-time');
+  const editedBadgeEl = $('detail-edited-badge');
+  const editBtn = $('detail-edit-btn');
+  const deleteBtn = $('detail-delete-btn');
   const readingTimeEl = $('detail-reading-time');
   const tagsEl = $('detail-tags');
   const bodyEl = $('detail-body');
   const likeBtn = $('detail-like-btn');
+  const bookmarkBtn = $('detail-bookmark-btn');
 
   if (!note) {
     titleEl.textContent = '';
@@ -542,7 +1136,12 @@ function renderDetail(note, loading = false) {
     readingTimeEl.textContent = '';
     tagsEl.innerHTML = '';
     bodyEl.innerHTML = loading ? '<p class="detail-loading">加载笔记中...</p>' : '<p class="detail-loading">无法加载该笔记</p>';
+    if (editedBadgeEl) editedBadgeEl.hidden = true;
+    if (editBtn) editBtn.hidden = true;
+    if (deleteBtn) deleteBtn.hidden = true;
+    hideDeleteConfirm();
     syncLikeButton(likeBtn, false, 0);
+    syncBookmarkButton(bookmarkBtn, false, 0);
     syncDetailCommentCount(0);
     return;
   }
@@ -550,6 +1149,12 @@ function renderDetail(note, loading = false) {
   titleEl.textContent = note.title || '';
   authorEl.textContent = `@${note.authorUsername || ''}`;
   timeEl.textContent = formatTime(note.createdAt);
+  if (editedBadgeEl) editedBadgeEl.hidden = !isNoteEdited(note);
+  const canEdit = canMutateNote(note, 'canEdit');
+  const canDelete = canMutateNote(note, 'canDelete');
+  if (editBtn) editBtn.hidden = !canEdit;
+  if (deleteBtn) deleteBtn.hidden = !canDelete;
+  if (!canDelete) hideDeleteConfirm();
   readingTimeEl.textContent = getNoteReadingTimeText(note);
   const activeLower = state.activeTag.toLowerCase();
   const detailTags = Array.isArray(note.tags) ? note.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
@@ -560,6 +1165,7 @@ function renderDetail(note, loading = false) {
   bodyEl.innerHTML = renderMarkdown(note.content || '');
   enhanceCodeBlocks(bodyEl);
   syncLikeButton(likeBtn, note.liked, note.likeCount);
+  syncBookmarkButton(bookmarkBtn, note.bookmarked, note.bookmarkCount);
   syncDetailCommentCount(note.commentCount);
 }
 
@@ -571,6 +1177,7 @@ function openDetail(id) {
   state.commentsNoteId = key;
   state.commentsError = '';
   state.commentSubmitting = false;
+  hideDeleteConfirm();
   clearReplyTarget();
   setCommentError('');
   const commentInput = $('comment-input');
@@ -1054,6 +1661,335 @@ async function toggleLike(id) {
   }
 }
 
+/* ---------- Bookmarks & Toast ---------- */
+let bookmarkToastTimer = null;
+let bookmarkToastNoteId = null;
+
+function hideBookmarkToast() {
+  clearTimeout(bookmarkToastTimer);
+  bookmarkToastTimer = null;
+  bookmarkToastNoteId = null;
+  const toast = els.bookmarkToast;
+  if (toast) toast.hidden = true;
+}
+
+function showBookmarkToast(message, noteId = null) {
+  const toast = els.bookmarkToast;
+  const textEl = $('bookmark-toast-text');
+  const actionBtn = $('bookmark-toast-action');
+  if (!toast || !textEl) return;
+  clearTimeout(bookmarkToastTimer);
+  textEl.textContent = message || '';
+  bookmarkToastNoteId = noteId != null ? String(noteId) : null;
+  if (actionBtn) {
+    actionBtn.hidden = bookmarkToastNoteId === null;
+  }
+  toast.hidden = false;
+  bookmarkToastTimer = setTimeout(hideBookmarkToast, 3200);
+}
+
+function applyBookmarkToViews(noteId, bookmarked, bookmarkCount, folderIds) {
+  const key = String(noteId);
+  const nextBookmarked = Boolean(bookmarked);
+  const nextCount = normalizeBookmarkCount(bookmarkCount);
+  const nextFolderIds = nextBookmarked ? normalizeFolderIds(folderIds) : [];
+
+  state.notes.forEach((note) => {
+    if (String(note.id) === key) {
+      note.bookmarked = nextBookmarked;
+      note.bookmarkCount = nextCount;
+      note.bookmarkedFolderIds = nextFolderIds.slice();
+    }
+  });
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    state.detailNote.bookmarked = nextBookmarked;
+    state.detailNote.bookmarkCount = nextCount;
+    state.detailNote.bookmarkedFolderIds = nextFolderIds.slice();
+    syncBookmarkButton($('detail-bookmark-btn'), nextBookmarked, nextCount);
+  }
+  const card = Array.from(els.notesGrid.querySelectorAll('[data-note-id]'))
+    .find((el) => el.dataset.noteId === key);
+  if (card) syncBookmarkButton(card.querySelector('.bookmark-btn'), nextBookmarked, nextCount);
+}
+
+function requireAuthForBookmark(noteId) {
+  state.pendingCompose = false;
+  state.pendingBookmarksView = false;
+  state.pendingBookmarkNoteId = noteId != null ? String(noteId) : null;
+  if (state.activeModal === 'detail' && state.detailNote) {
+    state.pendingDetailNoteId = String(state.detailNote.id);
+  } else {
+    state.pendingDetailNoteId = null;
+  }
+  openAuthModal('请先登录后再收藏笔记');
+}
+
+function removeNoteFromBookmarksViewIfNeeded(noteId, bookmarked, folderIds) {
+  if (state.viewMode !== 'bookmarks') return;
+  const key = String(noteId);
+  const ids = normalizeFolderIds(folderIds);
+  const shouldRemove = !bookmarked || (
+    state.activeFolderId !== null && !ids.includes(Number(state.activeFolderId))
+  );
+  if (!shouldRemove) return;
+  const before = state.notes.length;
+  state.notes = state.notes.filter((n) => String(n.id) !== key);
+  if (state.notes.length < before) {
+    state.total = Math.max(0, state.total - 1);
+    renderNotes();
+  }
+}
+
+async function toggleBookmark(id) {
+  const key = String(id);
+  if (!state.authenticated) {
+    requireAuthForBookmark(key);
+    return;
+  }
+  if (state.bookmarkInFlight.has(key)) return;
+  state.bookmarkInFlight.add(key);
+  try {
+    const result = await api(`/api/notes/${encodeURIComponent(key)}/bookmark`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!result.ok) {
+      if (result.status === 401 || /登录|认证|auth/i.test((result.data && result.data.error) || '')) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        requireAuthForBookmark(key);
+        return;
+      }
+      showBookmarkToast(formatServerError(result.data, '收藏操作失败，请稍后重试'));
+      return;
+    }
+    const bookmarked = Boolean(result.data.bookmarked);
+    const bookmarkCount = normalizeBookmarkCount(result.data.bookmarkCount);
+    const folderIds = normalizeFolderIds(result.data.folderIds);
+    applyBookmarkToViews(key, bookmarked, bookmarkCount, folderIds);
+
+    if (state.viewMode === 'bookmarks') {
+      removeNoteFromBookmarksViewIfNeeded(key, bookmarked, folderIds);
+      await loadBookmarkFolders();
+    }
+
+    if (bookmarked) {
+      const targetFolder = folderIds.length
+        ? state.bookmarkFolders.find((f) => Number(f.id) === folderIds[0])
+        : null;
+      const folderName = targetFolder ? targetFolder.name : '默认收藏';
+      showBookmarkToast(`已收藏到「${folderName}」`, key);
+    } else {
+      showBookmarkToast('已取消收藏');
+    }
+  } catch (_) {
+    showBookmarkToast('网络请求失败，请稍后重试');
+  } finally {
+    state.bookmarkInFlight.delete(key);
+  }
+}
+
+/* ---------- Bookmark Folder Picker Modal ---------- */
+function setBookmarkModalError(message) {
+  const el = $('bookmark-modal-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function getNoteById(noteId) {
+  const key = String(noteId);
+  if (state.detailNote && String(state.detailNote.id) === key) return state.detailNote;
+  return state.notes.find((n) => String(n.id) === key) || null;
+}
+
+function renderBookmarkModalFolders(loading = false) {
+  const listEl = $('bookmark-folder-list');
+  if (!listEl) return;
+  if (loading && state.bookmarkFolders.length === 0) {
+    listEl.innerHTML = '<div class="bookmark-folder-empty">加载收藏夹中...</div>';
+    return;
+  }
+  if (!Array.isArray(state.bookmarkFolders) || state.bookmarkFolders.length === 0) {
+    listEl.innerHTML = '<div class="bookmark-folder-empty">暂无收藏夹，请在下方新建</div>';
+    return;
+  }
+  listEl.innerHTML = state.bookmarkFolders.map((folder) => {
+    const id = Number(folder.id);
+    const checked = state.bookmarkModalSelectedIds.has(id);
+    const defaultBadge = folder.isDefault ? ' <span class="folder-default-badge">默认</span>' : '';
+    const count = normalizeBookmarkCount(folder.noteCount);
+    return (
+      `<label class="bookmark-folder-option" data-testid="bookmark-folder-option" data-folder-id="${escapeAttr(id)}">` +
+      `<input class="bookmark-folder-checkbox" type="checkbox" data-folder-id="${escapeAttr(id)}"${checked ? ' checked' : ''}>` +
+      `<span class="bookmark-folder-option-name">${safeText(folder.name)}${defaultBadge}</span>` +
+      `<span class="bookmark-folder-option-count">${count}</span>` +
+      '</label>'
+    );
+  }).join('');
+}
+
+async function openBookmarkModal(noteId) {
+  const key = String(noteId);
+  if (!state.authenticated) {
+    requireAuthForBookmark(key);
+    return;
+  }
+  hideBookmarkToast();
+  const note = getNoteById(key);
+  state.bookmarkModalNoteId = key;
+  state.bookmarkModalSelectedIds = new Set(normalizeFolderIds(note && note.bookmarkedFolderIds));
+  state.bookmarkModalSaving = false;
+
+  const input = $('bookmark-new-folder-input');
+  if (input) input.value = '';
+  setBookmarkModalError('');
+
+  const unbookmarkBtn = $('bookmark-modal-unbookmark');
+  if (unbookmarkBtn) {
+    unbookmarkBtn.hidden = !(note && note.bookmarked);
+    unbookmarkBtn.disabled = false;
+  }
+  const saveBtn = $('bookmark-modal-save');
+  if (saveBtn) {
+    saveBtn.disabled = false;
+    saveBtn.textContent = '保存';
+  }
+
+  if (els.bookmarkModal) els.bookmarkModal.hidden = false;
+  document.body.classList.add('modal-open');
+
+  renderBookmarkModalFolders(true);
+  await loadBookmarkFolders();
+  if (state.bookmarkModalNoteId !== key) return;
+  renderBookmarkModalFolders(false);
+}
+
+function closeBookmarkModal() {
+  if (els.bookmarkModal) els.bookmarkModal.hidden = true;
+  state.bookmarkModalNoteId = null;
+  state.bookmarkModalSelectedIds = new Set();
+  state.bookmarkModalSaving = false;
+  const input = $('bookmark-new-folder-input');
+  if (input) input.value = '';
+  setBookmarkModalError('');
+  if (!state.activeModal) {
+    document.body.classList.remove('modal-open');
+  }
+}
+
+async function submitModalNewFolder(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  const input = $('bookmark-new-folder-input');
+  const submitBtn = $('bookmark-new-folder-submit');
+  const name = input ? input.value.trim() : '';
+  if (!name) {
+    setBookmarkModalError('请输入收藏夹名称');
+    if (input && typeof input.focus === 'function') input.focus();
+    return;
+  }
+  if (name.length > 30) {
+    setBookmarkModalError('收藏夹名称最多 30 个字符');
+    return;
+  }
+  setBookmarkModalError('');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const result = await api('/api/bookmarks/folders', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        closeBookmarkModal();
+        openAuthModal('请先登录后再收藏笔记');
+        return;
+      }
+      setBookmarkModalError(formatServerError(result.data, '创建收藏夹失败'));
+      return;
+    }
+    const created = result.data && result.data.folder;
+    if (created) {
+      state.bookmarkFolders = [...state.bookmarkFolders, created];
+      state.bookmarkModalSelectedIds.add(Number(created.id));
+    }
+    if (input) input.value = '';
+    renderBookmarkModalFolders(false);
+    if (state.viewMode === 'bookmarks') renderBookmarkFolderBar();
+  } catch (_) {
+    setBookmarkModalError('网络请求失败，请稍后重试');
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function saveBookmarkFolders(explicitFolderIds = null) {
+  if (state.bookmarkModalSaving) return;
+  const noteId = state.bookmarkModalNoteId;
+  if (!noteId) return;
+  const folderIds = Array.isArray(explicitFolderIds)
+    ? normalizeFolderIds(explicitFolderIds)
+    : [...state.bookmarkModalSelectedIds];
+
+  const saveBtn = $('bookmark-modal-save');
+  const unbookmarkBtn = $('bookmark-modal-unbookmark');
+  state.bookmarkModalSaving = true;
+  setBookmarkModalError('');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中...';
+  }
+  if (unbookmarkBtn) unbookmarkBtn.disabled = true;
+
+  try {
+    const result = await api(`/api/notes/${encodeURIComponent(noteId)}/bookmark`, {
+      method: 'POST',
+      body: JSON.stringify({ folderIds }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        closeBookmarkModal();
+        requireAuthForBookmark(noteId);
+        return;
+      }
+      setBookmarkModalError(formatServerError(result.data, '保存收藏夹失败'));
+      return;
+    }
+    const bookmarked = Boolean(result.data.bookmarked);
+    const bookmarkCount = normalizeBookmarkCount(result.data.bookmarkCount);
+    const nextFolderIds = normalizeFolderIds(result.data.folderIds);
+    applyBookmarkToViews(noteId, bookmarked, bookmarkCount, nextFolderIds);
+
+    if (state.viewMode === 'bookmarks') {
+      removeNoteFromBookmarksViewIfNeeded(noteId, bookmarked, nextFolderIds);
+      await loadBookmarkFolders();
+    }
+
+    closeBookmarkModal();
+    if (bookmarked) {
+      showBookmarkToast('已更新收藏夹', noteId);
+    } else {
+      showBookmarkToast('已取消收藏');
+    }
+  } catch (_) {
+    setBookmarkModalError('网络请求失败，请稍后重试');
+  } finally {
+    state.bookmarkModalSaving = false;
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存';
+    }
+    if (unbookmarkBtn) unbookmarkBtn.disabled = false;
+  }
+}
+
 /* ---------- Auth Modal ---------- */
 function setAuthError(message) {
   const el = $('auth-error');
@@ -1125,14 +2061,24 @@ async function submitAuth(event) {
     setAuthNotice('');
     setAuthError('');
     renderHeaderAuth();
+    updateDraftBadge();
     const shouldCompose = state.pendingCompose;
     const returnDetailId = state.pendingDetailNoteId;
+    const shouldOpenBookmarks = state.pendingBookmarksView;
+    const pendingBookmarkId = state.pendingBookmarkNoteId;
     state.pendingCompose = false;
     state.pendingDetailNoteId = null;
+    state.pendingBookmarksView = false;
+    state.pendingBookmarkNoteId = null;
     closeModal();
-    await loadNotes();
-    if (shouldCompose) openComposeModal();
-    else if (returnDetailId) openDetail(returnDetailId);
+    if (shouldOpenBookmarks) {
+      await switchToBookmarksView();
+    } else {
+      await loadNotes();
+      if (shouldCompose) openComposeModal();
+      else if (returnDetailId) openDetail(returnDetailId);
+      if (pendingBookmarkId) await openBookmarkModal(pendingBookmarkId);
+    }
   } catch (_) {
     setAuthError('网络请求失败，请稍后重试');
   } finally {
@@ -1196,6 +2142,7 @@ function toggleRecommendedTag(tag) {
   }
   renderRecommendedTags();
   renderComposeTags();
+  saveComposeDraft();
 }
 
 function addCustomTag() {
@@ -1222,11 +2169,14 @@ function addCustomTag() {
   setFieldError('compose-tags-error', '');
   renderRecommendedTags();
   renderComposeTags();
+  saveComposeDraft();
 }
 
 function updateComposePreview() {
   const preview = $('compose-preview');
-  const markdown = $('compose-content').value.trim();
+  const contentEl = $('compose-content');
+  if (!preview || !contentEl) return;
+  const markdown = contentEl.value.trim();
   if (markdown) {
     preview.classList.remove('is-empty');
     preview.innerHTML = renderMarkdown(markdown);
@@ -1249,18 +2199,84 @@ function setComposeMode(mode) {
   if (!isWrite) updateComposePreview();
 }
 
-function clearComposeDraft() {
-  $('compose-title').value = '';
-  $('compose-content').value = '';
-  $('compose-custom-tag-input').value = '';
-  $('compose-title-counter').textContent = '0 / 120';
-  $('compose-content-counter').textContent = '0 / 20000';
+function setComposeHeading(isEdit) {
+  const modal = $('compose-modal');
+  const kicker = $('compose-kicker');
+  const heading = $('compose-heading');
+  const submitBtn = $('compose-submit');
+  if (modal) modal.setAttribute('aria-label', isEdit ? '编辑笔记' : '发布笔记');
+  if (kicker) kicker.textContent = isEdit ? 'NOTE / EDIT' : 'NOTE / COMPOSE';
+  if (heading) heading.textContent = isEdit ? '编辑笔记' : '发布笔记';
+  if (submitBtn && !submitBtn.disabled) {
+    submitBtn.textContent = isEdit ? '保存修改' : '发布';
+  }
+}
+
+function clearComposeFormFields() {
+  const titleEl = $('compose-title');
+  const contentEl = $('compose-content');
+  const customTagEl = $('compose-custom-tag-input');
+  const titleCounter = $('compose-title-counter');
+  const contentCounter = $('compose-content-counter');
+  if (titleEl) titleEl.value = '';
+  if (contentEl) contentEl.value = '';
+  if (customTagEl) customTagEl.value = '';
+  if (titleCounter) titleCounter.textContent = '0 / 120';
+  if (contentCounter) contentCounter.textContent = '0 / 20000';
   state.composeTags = [];
   setComposeErrors({});
   setComposeFormError('');
   setComposeMode('write');
+  updateComposePreview();
   renderRecommendedTags();
   renderComposeTags();
+}
+
+function clearComposeDraft() {
+  clearComposeFormFields();
+  removeSavedDraft();
+  setComposeDraftBar('');
+}
+
+function openEditModal(note) {
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再编辑笔记');
+    return;
+  }
+  if (!note || !canMutateNote(note, 'canEdit')) return;
+  hideDeleteConfirm();
+  hideBookmarkToast();
+  closeBookmarkModal();
+  state.editingNoteId = note.id;
+  setComposeHeading(true);
+  setComposeDraftBar('');
+
+  const authorEl = $('compose-author');
+  if (authorEl) authorEl.textContent = `编辑作者：@${note.authorUsername || state.user.username}`;
+  const titleEl = $('compose-title');
+  const contentEl = $('compose-content');
+  const customTagEl = $('compose-custom-tag-input');
+  const titleValue = String(note.title || '');
+  const contentValue = String(note.content || '');
+  if (titleEl) titleEl.value = titleValue;
+  if (contentEl) contentEl.value = contentValue;
+  if (customTagEl) customTagEl.value = '';
+  const titleCounter = $('compose-title-counter');
+  if (titleCounter) titleCounter.textContent = `${titleValue.length} / 120`;
+  const contentCounter = $('compose-content-counter');
+  if (contentCounter) contentCounter.textContent = `${contentValue.length} / 20000`;
+
+  state.composeTags = Array.isArray(note.tags)
+    ? note.tags.filter((t) => typeof t === 'string' && t.trim())
+    : [];
+  setComposeErrors({});
+  setComposeFormError('');
+  setComposeMode('write');
+  updateComposePreview();
+  renderRecommendedTags();
+  renderComposeTags();
+  openModal('compose');
+  if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
 function openComposeModal() {
@@ -1269,13 +2285,59 @@ function openComposeModal() {
     openAuthModal('请先登录后再发布笔记');
     return;
   }
-  $('compose-author').textContent = `发布作者：@${state.user.username}`;
-  renderRecommendedTags();
-  renderComposeTags();
+  state.editingNoteId = null;
+  setComposeHeading(false);
+  const authorEl = $('compose-author');
+  if (authorEl) authorEl.textContent = `发布作者：@${state.user.username}`;
   setComposeErrors({});
   setComposeFormError('');
+
+  const titleEl = $('compose-title');
+  const contentEl = $('compose-content');
+  const customTagEl = $('compose-custom-tag-input');
+  const titleCounter = $('compose-title-counter');
+  const contentCounter = $('compose-content-counter');
+  const hasCurrentInput = Boolean(
+    (titleEl && titleEl.value.trim()) ||
+    (contentEl && contentEl.value.trim()) ||
+    state.composeTags.length > 0
+  );
+  const savedDraft = readSavedDraft();
+
+  if (!hasCurrentInput && savedDraft) {
+    if (titleEl) titleEl.value = savedDraft.title;
+    if (contentEl) contentEl.value = savedDraft.content;
+    if (customTagEl) customTagEl.value = '';
+    state.composeTags = savedDraft.tags.slice();
+    if (titleCounter) titleCounter.textContent = `${savedDraft.title.length} / 120`;
+    if (contentCounter) contentCounter.textContent = `${savedDraft.content.length} / 20000`;
+    setComposeMode('write');
+    updateComposePreview();
+    const clock = formatDraftClock(savedDraft.updatedAt);
+    setComposeDraftBar(clock ? `已恢复草稿（${clock}）` : '已恢复草稿');
+  } else if (hasCurrentInput) {
+    if (titleCounter && titleEl) titleCounter.textContent = `${titleEl.value.length} / 120`;
+    if (contentCounter && contentEl) contentCounter.textContent = `${contentEl.value.length} / 20000`;
+    if (state.composeMode === 'preview') updateComposePreview();
+    if (savedDraft) {
+      const clock = formatDraftClock(savedDraft.updatedAt);
+      setComposeDraftBar(clock ? `已自动保存草稿 ${clock}` : '已自动保存草稿');
+    } else {
+      setComposeDraftBar('');
+    }
+  } else {
+    if (titleCounter) titleCounter.textContent = '0 / 120';
+    if (contentCounter) contentCounter.textContent = '0 / 20000';
+    setComposeMode('write');
+    updateComposePreview();
+    setComposeDraftBar('');
+  }
+
+  renderRecommendedTags();
+  renderComposeTags();
+  updateDraftBadge();
   openModal('compose');
-  $('compose-title').focus();
+  if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
 async function submitCompose(event) {
@@ -1295,12 +2357,17 @@ async function submitCompose(event) {
   setComposeFormError('');
   if (Object.keys(errors).length) return;
 
+  const isEdit = state.editingNoteId != null;
+  const targetNoteId = isEdit ? String(state.editingNoteId) : null;
   const submitBtn = $('compose-submit');
   submitBtn.disabled = true;
-  submitBtn.textContent = '发布中...';
+  submitBtn.textContent = isEdit ? '保存中...' : '发布中...';
   try {
-    const result = await api('/api/notes', {
-      method: 'POST',
+    const endpoint = isEdit
+      ? `/api/notes/${encodeURIComponent(targetNoteId)}`
+      : '/api/notes';
+    const result = await api(endpoint, {
+      method: isEdit ? 'PUT' : 'POST',
       body: JSON.stringify({ title, content, tags }),
     });
     if (!result.ok) {
@@ -1314,29 +2381,51 @@ async function submitCompose(event) {
       });
       const fieldErrorsShown = Boolean(serverErrors.title || serverErrors.content || serverErrors.tags);
       if (!fieldErrorsShown) {
-        setComposeFormError(
-          (result.data && result.data.error) ||
-          (result.status === 401 ? '登录状态已失效，请重新登录' : '发布失败，请稍后重试')
-        );
+        const fallback = result.status === 401
+          ? '登录状态已失效，请重新登录'
+          : (result.status === 403
+            ? (isEdit ? '无权编辑这篇笔记' : '无权执行此操作')
+            : (result.status === 404
+              ? '笔记不存在或已被删除'
+              : (isEdit ? '保存失败，请稍后重试' : '发布失败，请稍后重试')));
+        setComposeFormError((result.data && result.data.error) || fallback);
       }
       return;
     }
 
-    clearComposeDraft();
-    closeModal();
-    state.activeTag = '';
-    state.searchQuery = '';
-    state.sort = 'latest';
-    els.searchInput.value = '';
-    updateSearchClear();
-    renderSortTabs();
-    await Promise.all([loadTags(), loadNotes()]);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (isEdit) {
+      const updatedNote = result.data && result.data.note;
+      if (updatedNote) {
+        const index = state.notes.findIndex((n) => String(n.id) === String(updatedNote.id));
+        if (index !== -1) state.notes[index] = { ...state.notes[index], ...updatedNote };
+        renderNotes();
+      }
+      state.editingNoteId = null;
+      clearComposeFormFields();
+      setComposeHeading(false);
+      setComposeDraftBar('');
+      closeModal();
+      await Promise.all([loadTags(), loadNotes()]);
+    } else {
+      clearComposeDraft();
+      closeModal();
+      state.viewMode = 'feed';
+      state.activeFolderId = null;
+      state.activeTag = '';
+      state.searchQuery = '';
+      state.sort = 'latest';
+      hideFolderInlineForm();
+      els.searchInput.value = '';
+      updateSearchClear();
+      updateViewModeUI();
+      await Promise.all([loadTags(), loadNotes()]);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   } catch (_) {
     setComposeFormError('网络请求失败，请稍后重试');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = '发布';
+    submitBtn.textContent = state.editingNoteId != null ? '保存修改' : '发布';
   }
 }
 
@@ -1369,16 +2458,17 @@ function isEditableTarget(target) {
   return false;
 }
 
-function resolveGlobalKeyAction(event, activeModal) {
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false) {
   if (!event) return null;
   if (event.key === 'Escape') {
+    if (bookmarkModalOpen) return 'close-bookmark-modal';
     return activeModal ? 'close-modal' : null;
   }
   if (event.key === '/') {
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
       return null;
     }
-    if (activeModal) return null;
+    if (activeModal || bookmarkModalOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
@@ -1423,6 +2513,48 @@ function bindStaticListeners() {
 
   $('sort-latest').addEventListener('click', () => setSort('latest'));
   $('sort-popular').addEventListener('click', () => setSort('popular'));
+  const viewBookmarksBtn = $('view-bookmarks-btn');
+  if (viewBookmarksBtn) {
+    viewBookmarksBtn.addEventListener('click', switchToBookmarksView);
+  }
+
+  if (els.bookmarkFolderChips) {
+    els.bookmarkFolderChips.addEventListener('click', (e) => {
+      const newBtn = e.target.closest('[data-testid="new-folder-btn"]');
+      if (newBtn) {
+        showFolderInlineForm();
+        return;
+      }
+      const deleteBtn = e.target.closest('[data-testid="delete-folder-btn"]');
+      if (deleteBtn) {
+        e.stopPropagation();
+        deleteBookmarkFolder(deleteBtn.dataset.folderId);
+        return;
+      }
+      const chip = e.target.closest('.folder-chip');
+      if (!chip) return;
+      const rawId = chip.dataset.folderId || '';
+      const nextId = rawId ? Number(rawId) : null;
+      if (state.activeFolderId === nextId) return;
+      state.activeFolderId = nextId;
+      renderBookmarkFolderBar();
+      loadNotes();
+    });
+  }
+  const folderInlineForm = $('folder-inline-form');
+  if (folderInlineForm) {
+    folderInlineForm.addEventListener('submit', submitInlineFolder);
+  }
+  const folderInlineCancel = $('folder-inline-cancel');
+  if (folderInlineCancel) {
+    folderInlineCancel.addEventListener('click', hideFolderInlineForm);
+  }
+  const folderInlineInput = $('folder-inline-input');
+  if (folderInlineInput) {
+    folderInlineInput.addEventListener('input', () => {
+      if (folderInlineInput.value.trim()) setFolderInlineError('');
+    });
+  }
 
   els.tagBar.addEventListener('click', (e) => {
     const chip = e.target.closest('.tag-chip');
@@ -1441,12 +2573,26 @@ function bindStaticListeners() {
       if (card) toggleLike(card.dataset.noteId);
       return;
     }
+    const bookmarkBtn = e.target.closest('.bookmark-btn');
+    if (bookmarkBtn) {
+      e.stopPropagation();
+      const noteId = bookmarkBtn.dataset.noteId || (bookmarkBtn.closest('[data-note-id]') || {}).dataset?.noteId;
+      if (noteId) toggleBookmark(noteId);
+      return;
+    }
+    const folderTrigger = e.target.closest('.bookmark-folder-trigger');
+    if (folderTrigger) {
+      e.stopPropagation();
+      const noteId = folderTrigger.dataset.noteId || (folderTrigger.closest('[data-note-id]') || {}).dataset?.noteId;
+      if (noteId) openBookmarkModal(noteId);
+      return;
+    }
     const card = e.target.closest('[data-testid="note-card"]');
     if (card) openDetail(card.dataset.noteId);
   });
   els.notesGrid.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (e.target.closest('.like-btn')) return;
+    if (e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
     const card = e.target.closest('[data-testid="note-card"]');
     if (card && e.target === card) {
       e.preventDefault();
@@ -1461,9 +2607,82 @@ function bindStaticListeners() {
     });
   });
   $('detail-close-btn').addEventListener('click', closeModal);
+  const detailEditBtn = $('detail-edit-btn');
+  if (detailEditBtn) {
+    detailEditBtn.addEventListener('click', () => {
+      if (state.detailNote) openEditModal(state.detailNote);
+    });
+  }
+  const detailDeleteBtn = $('detail-delete-btn');
+  if (detailDeleteBtn) {
+    detailDeleteBtn.addEventListener('click', openDeleteConfirm);
+  }
+  const detailDeleteCancelBtn = $('detail-delete-cancel-btn');
+  if (detailDeleteCancelBtn) {
+    detailDeleteCancelBtn.addEventListener('click', hideDeleteConfirm);
+  }
+  const detailDeleteConfirmBtn = $('detail-delete-confirm-btn');
+  if (detailDeleteConfirmBtn) {
+    detailDeleteConfirmBtn.addEventListener('click', confirmDeleteNote);
+  }
   $('detail-like-btn').addEventListener('click', () => {
     if (state.detailNote) toggleLike(state.detailNote.id);
   });
+  const detailBookmarkBtn = $('detail-bookmark-btn');
+  if (detailBookmarkBtn) {
+    detailBookmarkBtn.addEventListener('click', () => {
+      if (state.detailNote) toggleBookmark(state.detailNote.id);
+    });
+  }
+  const detailBookmarkFolderBtn = $('detail-bookmark-folder-btn');
+  if (detailBookmarkFolderBtn) {
+    detailBookmarkFolderBtn.addEventListener('click', () => {
+      if (state.detailNote) openBookmarkModal(state.detailNote.id);
+    });
+  }
+
+  if (els.bookmarkModal) {
+    els.bookmarkModal.addEventListener('click', (e) => {
+      if (e.target === els.bookmarkModal) closeBookmarkModal();
+    });
+  }
+  const bookmarkCloseBtn = $('bookmark-close-btn');
+  if (bookmarkCloseBtn) bookmarkCloseBtn.addEventListener('click', closeBookmarkModal);
+  const bookmarkFolderList = $('bookmark-folder-list');
+  if (bookmarkFolderList) {
+    bookmarkFolderList.addEventListener('change', (e) => {
+      const target = e.target;
+      if (!target || !target.dataset || !target.dataset.folderId) return;
+      const folderId = Number(target.dataset.folderId);
+      if (!Number.isInteger(folderId) || folderId <= 0) return;
+      if (target.checked) state.bookmarkModalSelectedIds.add(folderId);
+      else state.bookmarkModalSelectedIds.delete(folderId);
+    });
+  }
+  const bookmarkNewFolderForm = $('bookmark-new-folder-form');
+  if (bookmarkNewFolderForm) bookmarkNewFolderForm.addEventListener('submit', submitModalNewFolder);
+  const bookmarkNewFolderInput = $('bookmark-new-folder-input');
+  if (bookmarkNewFolderInput) {
+    bookmarkNewFolderInput.addEventListener('input', () => {
+      if (bookmarkNewFolderInput.value.trim()) setBookmarkModalError('');
+    });
+  }
+  const bookmarkModalSave = $('bookmark-modal-save');
+  if (bookmarkModalSave) {
+    bookmarkModalSave.addEventListener('click', () => saveBookmarkFolders());
+  }
+  const bookmarkModalUnbookmark = $('bookmark-modal-unbookmark');
+  if (bookmarkModalUnbookmark) {
+    bookmarkModalUnbookmark.addEventListener('click', () => saveBookmarkFolders([]));
+  }
+  const bookmarkToastAction = $('bookmark-toast-action');
+  if (bookmarkToastAction) {
+    bookmarkToastAction.addEventListener('click', () => {
+      const targetId = bookmarkToastNoteId;
+      hideBookmarkToast();
+      if (targetId) openBookmarkModal(targetId);
+    });
+  }
 
   const commentsList = $('comments-list');
   if (commentsList) {
@@ -1523,16 +2742,22 @@ function bindStaticListeners() {
 
   $('compose-close-btn').addEventListener('click', closeModal);
   $('compose-cancel-btn').addEventListener('click', closeModal);
+  const clearDraftBtn = $('compose-clear-draft-btn');
+  if (clearDraftBtn) {
+    clearDraftBtn.addEventListener('click', clearComposeDraft);
+  }
   $('compose-mode-write').addEventListener('click', () => setComposeMode('write'));
   $('compose-mode-preview').addEventListener('click', () => setComposeMode('preview'));
   $('compose-title').addEventListener('input', () => {
     $('compose-title-counter').textContent = `${$('compose-title').value.length} / 120`;
     if ($('compose-title').value.trim()) setFieldError('compose-title-error', '', 'compose-title');
+    saveComposeDraft();
   });
   $('compose-content').addEventListener('input', () => {
     $('compose-content-counter').textContent = `${$('compose-content').value.length} / 20000`;
     if ($('compose-content').value.trim()) setFieldError('compose-content-error', '', 'compose-content');
     if (state.composeMode === 'preview') updateComposePreview();
+    saveComposeDraft();
   });
   $('compose-recommended-tags').addEventListener('click', (e) => {
     const chip = e.target.closest('.recommend-chip');
@@ -1554,13 +2779,18 @@ function bindStaticListeners() {
       setFieldError('compose-tags-error', '');
       renderComposeTags();
       renderRecommendedTags();
+      saveComposeDraft();
     }
   });
   $('compose-form').addEventListener('submit', submitCompose);
 
   document.addEventListener('keydown', (e) => {
-    const action = resolveGlobalKeyAction(e, state.activeModal);
-    if (action === 'close-modal') {
+    const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
+    const action = resolveGlobalKeyAction(e, state.activeModal, bookmarkModalOpen);
+    if (action === 'close-bookmark-modal') {
+      e.preventDefault();
+      closeBookmarkModal();
+    } else if (action === 'close-modal') {
       e.preventDefault();
       closeModal();
     } else if (action === 'focus-search') {
@@ -1573,7 +2803,7 @@ function bindStaticListeners() {
 async function init() {
   bindStaticListeners();
   renderHeaderAuth();
-  renderSortTabs();
+  updateViewModeUI();
   renderTagBar();
   updateSearchClear();
   await Promise.all([loadAuth(), loadTags(), loadNotes()]);
