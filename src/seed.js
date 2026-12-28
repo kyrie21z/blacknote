@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { hashPassword } from './auth.js';
 import { extractPlainSummary } from './markdown.js';
 import { runInTransaction } from './db.js';
+import { ensureUploadsDir, generateEditorialPng } from './images.js';
 
 export const PRESET_TAGS = ['LLM', 'Systems', 'Algorithms', 'Papers'];
 export const RECOMMENDED_TAGS = [
@@ -223,57 +226,143 @@ def sync_bucket(grads):
   },
 ];
 
-export function seedIfEmpty(db) {
+const SEED_NOTE_IMAGES = {
+  0: [
+    { filename: 'seed-note-1-a.png', width: 600, height: 800, variant: 0 },
+    { filename: 'seed-note-1-b.png', width: 600, height: 800, variant: 1 },
+    { filename: 'seed-note-1-c.png', width: 600, height: 800, variant: 2 },
+  ],
+  1: [{ filename: 'seed-note-2-a.png', width: 640, height: 640, variant: 3 }],
+  3: [{ filename: 'seed-note-4-a.png', width: 800, height: 480, variant: 4 }],
+  5: [
+    { filename: 'seed-note-6-a.png', width: 600, height: 760, variant: 5 },
+    { filename: 'seed-note-6-b.png', width: 600, height: 760, variant: 6 },
+  ],
+};
+
+function resolveSeedUploadsDir(db, options = {}) {
+  if (options.uploadsDir) return path.resolve(options.uploadsDir);
+  if (process.env.BLACKNOTE_UPLOADS_DIR) {
+    return path.resolve(process.env.BLACKNOTE_UPLOADS_DIR);
+  }
+  const dbList = db.prepare('PRAGMA database_list').all();
+  const mainEntry = dbList.find((item) => item.name === 'main');
+  if (mainEntry && mainEntry.file) {
+    return path.join(path.dirname(mainEntry.file), 'uploads');
+  }
+  return path.join(process.cwd(), 'data', 'uploads');
+}
+
+export function seedIfEmpty(db, options = {}) {
   const row = db.prepare(
     'SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM notes) + (SELECT COUNT(*) FROM note_likes) AS total'
   ).get();
   if (Number(row.total) > 0) return { seeded: false };
 
-  const now = new Date().toISOString();
-  const insertUser = db.prepare(
-    'INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)'
-  );
-  const insertNote = db.prepare(
-    `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  );
-  const insertTag = db.prepare(
-    'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
-  );
-  const insertLike = db.prepare(
-    'INSERT INTO note_likes (note_id, actor_key, created_at) VALUES (?, ?, ?)'
-  );
+  const uploadsDir = ensureUploadsDir(resolveSeedUploadsDir(db, options));
+  const preparedImages = new Map();
+  const writtenFiles = [];
 
-  runInTransaction(db, () => {
-    const authorIds = SEED_AUTHORS.map((author) => {
-      const info = insertUser.run(author.username, hashPassword(author.password), now);
-      return Number(info.lastInsertRowid);
-    });
+  try {
+    for (const [noteIdxStr, specs] of Object.entries(SEED_NOTE_IMAGES)) {
+      const noteIdx = Number(noteIdxStr);
+      const entries = [];
+      for (const spec of specs) {
+        const buffer = generateEditorialPng({
+          width: spec.width,
+          height: spec.height,
+          variant: spec.variant,
+        });
+        const filePath = path.join(uploadsDir, spec.filename);
+        fs.writeFileSync(filePath, buffer);
+        writtenFiles.push(filePath);
+        entries.push({
+          filename: spec.filename,
+          url: `/uploads/${spec.filename}`,
+          width: spec.width,
+          height: spec.height,
+          size: buffer.length,
+        });
+      }
+      preparedImages.set(noteIdx, entries);
+    }
 
-    for (const note of SEED_NOTES) {
-      const authorId = authorIds[note.authorIndex];
-      const authorUsername = SEED_AUTHORS[note.authorIndex].username;
-      const summary = extractPlainSummary(note.content);
-      const info = insertNote.run(
-        note.title,
-        note.content,
-        summary,
-        authorId,
-        authorUsername,
-        note.likeCount,
-        note.createdAt
-      );
-      const noteId = Number(info.lastInsertRowid);
+    const now = new Date().toISOString();
+    const insertUser = db.prepare(
+      'INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)'
+    );
+    const insertNote = db.prepare(
+      `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertTag = db.prepare(
+      'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
+    );
+    const insertLike = db.prepare(
+      'INSERT INTO note_likes (note_id, actor_key, created_at) VALUES (?, ?, ?)'
+    );
+    const insertImage = db.prepare(
+      `INSERT INTO note_images (
+         note_id, uploader_id, filename, url, mime_type, size_bytes,
+         width, height, position, is_seed, created_at
+       ) VALUES (?, ?, ?, ?, 'image/png', ?, ?, ?, ?, 1, ?)`
+    );
 
-      note.tags.forEach((tag, position) => {
-        insertTag.run(noteId, tag, tag.toLowerCase(), position);
+    runInTransaction(db, () => {
+      const authorIds = SEED_AUTHORS.map((author) => {
+        const info = insertUser.run(author.username, hashPassword(author.password), now);
+        return Number(info.lastInsertRowid);
       });
 
-      for (let k = 0; k < note.likeCount; k += 1) {
-        insertLike.run(noteId, `seed:${k + 1}`, note.createdAt);
+      SEED_NOTES.forEach((note, noteIndex) => {
+        const authorId = authorIds[note.authorIndex];
+        const authorUsername = SEED_AUTHORS[note.authorIndex].username;
+        const summary = extractPlainSummary(note.content);
+        const info = insertNote.run(
+          note.title,
+          note.content,
+          summary,
+          authorId,
+          authorUsername,
+          note.likeCount,
+          note.createdAt
+        );
+        const noteId = Number(info.lastInsertRowid);
+
+        note.tags.forEach((tag, position) => {
+          insertTag.run(noteId, tag, tag.toLowerCase(), position);
+        });
+
+        for (let k = 0; k < note.likeCount; k += 1) {
+          insertLike.run(noteId, `seed:${k + 1}`, note.createdAt);
+        }
+
+        const images = preparedImages.get(noteIndex) || [];
+        images.forEach((img, position) => {
+          insertImage.run(
+            noteId,
+            authorId,
+            img.filename,
+            img.url,
+            img.size,
+            img.width,
+            img.height,
+            position,
+            note.createdAt
+          );
+        });
+      });
+    });
+  } catch (err) {
+    for (const filePath of writtenFiles) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // Ignore rollback cleanup errors.
       }
     }
-  });
+    throw err;
+  }
 
   return { seeded: true };
 }

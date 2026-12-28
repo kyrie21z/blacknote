@@ -3,6 +3,10 @@ import { renderMarkdown, extractPlainSummary, escapeHtml, estimateReadingTime, f
 const PRESET_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers'];
 const RECOMMENDED_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers', 'PyTorch', 'Distributed', 'Compiler', 'CUDA'];
 const DRAFT_KEY_PREFIX = 'blacknote_draft_v1:';
+const MAX_NOTE_IMAGES = 9;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
 const $ = (id) => document.getElementById(id);
 
@@ -30,6 +34,9 @@ const state = {
   pendingCompose: false,
   activeModal: null,
   detailNote: null,
+  detailImages: [],
+  detailImageIndex: 0,
+  lightboxOpen: false,
   detailSeq: 0,
   loadSeq: 0,
   comments: [],
@@ -45,10 +52,14 @@ const state = {
   authMode: 'login',
   composeMode: 'write',
   composeTags: [],
+  composeImages: [],
+  composeUploading: false,
+  editUploadedImageIds: new Set(),
   editingNoteId: null,
   deleteConfirmOpen: false,
   deleteNoteInFlight: false,
   likeInFlight: new Set(),
+  lastMasonryCols: 0,
 };
 
 const els = {
@@ -64,6 +75,7 @@ const els = {
   authModal: $('auth-modal'),
   composeModal: $('compose-modal'),
   bookmarkModal: $('bookmark-modal'),
+  lightboxModal: $('lightbox-modal'),
   bookmarkToast: $('bookmark-toast'),
 };
 
@@ -130,6 +142,38 @@ function canMutateNote(note, field) {
   return false;
 }
 
+/* ---------- Images Normalization ---------- */
+function normalizeImageItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = Number(raw.id);
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (!Number.isInteger(id) || id <= 0 || !url) return null;
+  const width = Math.max(1, Number(raw.width) || 4);
+  const height = Math.max(1, Number(raw.height) || 3);
+  return {
+    id,
+    url,
+    filename: typeof raw.filename === 'string' ? raw.filename : '',
+    mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : '',
+    size: Math.max(0, Number(raw.size) || 0),
+    width,
+    height,
+    position: Math.max(0, Number(raw.position) || 0),
+    isSeed: Boolean(raw.isSeed),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+  };
+}
+
+function normalizeNoteImages(note) {
+  if (!note || !Array.isArray(note.images)) return [];
+  const out = [];
+  note.images.forEach((item) => {
+    const normalized = normalizeImageItem(item);
+    if (normalized) out.push(normalized);
+  });
+  return out;
+}
+
 /* ---------- Draft Storage ---------- */
 function getDraftStorage() {
   try {
@@ -149,7 +193,8 @@ function isDraftMeaningful(draft) {
   const title = typeof draft.title === 'string' ? draft.title.trim() : '';
   const content = typeof draft.content === 'string' ? draft.content.trim() : '';
   const tags = Array.isArray(draft.tags) ? draft.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
-  return Boolean(title || content || tags.length);
+  const images = Array.isArray(draft.images) ? draft.images.map(normalizeImageItem).filter(Boolean) : [];
+  return Boolean(title || content || tags.length || images.length);
 }
 
 function readSavedDraft() {
@@ -161,7 +206,10 @@ function readSavedDraft() {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!isDraftMeaningful(parsed)) return null;
-    return {
+    const images = Array.isArray(parsed.images)
+      ? parsed.images.map(normalizeImageItem).filter(Boolean)
+      : [];
+    const draft = {
       title: typeof parsed.title === 'string' ? parsed.title : '',
       content: typeof parsed.content === 'string' ? parsed.content : '',
       tags: Array.isArray(parsed.tags)
@@ -169,6 +217,8 @@ function readSavedDraft() {
         : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
     };
+    if (images.length > 0) draft.images = images;
+    return draft;
   } catch (_) {
     return null;
   }
@@ -213,19 +263,24 @@ function saveComposeDraft() {
   const title = titleEl ? titleEl.value : '';
   const content = contentEl ? contentEl.value : '';
   const tags = state.composeTags.slice();
+  const images = state.composeImages.slice();
 
-  if (!title.trim() && !content.trim() && tags.length === 0) {
+  if (!title.trim() && !content.trim() && tags.length === 0 && images.length === 0) {
     removeSavedDraft();
     setComposeDraftBar('');
     return;
   }
 
   const updatedAt = new Date().toISOString();
+  const payload = { title, content, tags, updatedAt };
+  if (images.length > 0) {
+    payload.images = images;
+  }
   const storage = getDraftStorage();
   const key = getDraftStorageKey();
   if (storage && key) {
     try {
-      storage.setItem(key, JSON.stringify({ title, content, tags, updatedAt }));
+      storage.setItem(key, JSON.stringify(payload));
     } catch (_) {
       // Ignore storage errors.
     }
@@ -353,6 +408,8 @@ async function handleLogout() {
   state.pendingBookmarksView = false;
   state.pendingBookmarkNoteId = null;
   state.editingNoteId = null;
+  state.editUploadedImageIds = new Set();
+  state.composeImages = [];
   state.viewMode = 'feed';
   state.bookmarkFolders = [];
   state.totalBookmarked = 0;
@@ -363,6 +420,7 @@ async function handleLogout() {
   hideDeleteConfirm();
   hideFolderInlineForm();
   hideBookmarkToast();
+  closeLightbox();
   closeBookmarkModal();
   updateViewModeUI();
   renderHeaderAuth();
@@ -713,8 +771,47 @@ async function loadNotes() {
   renderNotes();
 }
 
+/* ---------- Masonry Layout ---------- */
+function getMasonryColumnCount() {
+  const width = Number(typeof window !== 'undefined' && window ? window.innerWidth : 0) || 1280;
+  if (width >= 1024) return 4;
+  if (width >= 640) return 3;
+  return 2;
+}
+
+function estimateCardHeight(note) {
+  const images = normalizeNoteImages(note);
+  if (images.length > 0) {
+    const cover = images[0];
+    const ratio = cover.width > 0 ? cover.height / cover.width : 0.75;
+    const clampedRatio = Math.max(0.5, Math.min(1.65, ratio));
+    return clampedRatio + 0.36;
+  }
+  const titleLen = String((note && note.title) || '').length;
+  const summaryLen = extractPlainSummary((note && (note.summary || note.content)) || '').length;
+  if (summaryLen > 90 || titleLen > 28) return 1.15;
+  if (summaryLen > 40 || titleLen > 16) return 1.05;
+  return 0.95;
+}
+
+function distributeMasonryColumns(notes, colCount) {
+  const count = Math.max(1, Number(colCount) || 1);
+  const columns = Array.from({ length: count }, () => []);
+  const heights = Array.from({ length: count }, () => 0);
+  notes.forEach((note) => {
+    let minIdx = 0;
+    for (let i = 1; i < count; i += 1) {
+      if (heights[i] < heights[minIdx]) minIdx = i;
+    }
+    columns[minIdx].push(note);
+    heights[minIdx] += estimateCardHeight(note);
+  });
+  return columns;
+}
+
 function renderErrorState(message) {
   els.feedMeta.textContent = '';
+  els.notesGrid.classList.add('is-empty');
   els.notesGrid.innerHTML =
     '<div class="empty-state" data-testid="empty-state">' +
     '<div class="empty-mark">ERROR</div>' +
@@ -787,24 +884,60 @@ function renderCard(note) {
     return `<span class="note-tag${active ? ' is-active' : ''}"${active ? ' aria-pressed="true"' : ''}>${safeText(tag)}</span>`;
   }).join('') + (extraCount > 0 ? `<span class="note-tag-more">+${extraCount}</span>` : '');
 
+  const images = normalizeNoteImages(note);
+  const hasImages = images.length > 0;
   const liked = Boolean(note.liked);
   const bookmarked = Boolean(note.bookmarked);
-  const summary = safeText(extractPlainSummary(note.summary || note.content || ''));
+  const summaryRaw = extractPlainSummary(note.summary || note.content || '');
+  const summary = safeText(summaryRaw);
   const readingTime = safeText(getNoteReadingTimeText(note));
   const count = Math.max(0, Number(note.likeCount) || 0);
   const bookmarkCount = normalizeBookmarkCount(note.bookmarkCount);
   const commentCount = normalizeCommentCount(note.commentCount);
 
+  let coverHtml = '';
+  let titleHtml = '';
+  if (hasImages) {
+    const cover = images[0];
+    const w = Math.max(1, Number(cover.width) || 4);
+    const h = Math.max(1, Number(cover.height) || 3);
+    const multiBadge = images.length > 1
+      ? `<span class="note-multi-badge" data-testid="note-multi-image-badge">1/${images.length}</span>`
+      : '';
+    coverHtml =
+      `<div class="note-cover-wrap" style="aspect-ratio: ${w}/${h};">` +
+      `<img class="note-cover-img" src="${escapeAttr(cover.url)}" width="${w}" height="${h}" loading="lazy" alt="${escapeAttr(note.title)}">` +
+      multiBadge +
+      '</div>';
+    titleHtml = `<h2 class="note-card-title">${safeText(note.title)}</h2>`;
+  } else {
+    const primaryTag = orderedTags.length > 0 ? orderedTags[0] : '';
+    const kicker = primaryTag ? `BLACKNOTE / ${primaryTag}` : 'BLACKNOTE / NOTE';
+    const numericId = Math.abs(Number(note.id) || 0);
+    const isDark = numericId % 4 === 2;
+    const isTall = summaryRaw.length > 80;
+    const excerptHtml = summary
+      ? `<p class="note-text-cover-excerpt">${summary}</p>`
+      : '';
+    coverHtml =
+      `<div class="note-text-cover${isDark ? ' is-dark' : ''}${isTall ? ' is-tall' : ''}" data-testid="note-text-cover">` +
+      `<span class="note-text-cover-kicker">${safeText(kicker)}</span>` +
+      `<h2 class="note-text-cover-title">${safeText(note.title)}</h2>` +
+      excerptHtml +
+      '</div>';
+  }
+
   return (
-    `<article class="note-card" data-testid="note-card" data-note-id="${escapeAttr(note.id)}" tabindex="0" aria-label="查看笔记：${escapeAttr(note.title)}">` +
-    `<h2 class="note-card-title">${safeText(note.title)}</h2>` +
-    `<p class="note-card-summary">${summary}</p>` +
+    `<article class="note-card${hasImages ? ' has-image' : ' is-text-only'}" data-testid="note-card" data-note-id="${escapeAttr(note.id)}" tabindex="0" aria-label="查看笔记：${escapeAttr(note.title)}">` +
+    coverHtml +
+    '<div class="note-card-body">' +
+    titleHtml +
     `<div class="note-card-tags">${tagsHtml}</div>` +
     '<div class="note-card-footer">' +
     '<div class="card-byline">' +
     `<span class="card-author">@${safeText(note.authorUsername)}</span>` +
     '<span class="meta-dot" aria-hidden="true">·</span>' +
-    `<time class="card-time">${formatTime(note.createdAt)}</time>` +
+    `<time class="card-time note-date">${formatTime(note.createdAt)}</time>` +
     '<span class="meta-dot" aria-hidden="true">·</span>' +
     `<span class="card-reading-time" data-testid="card-reading-time">${readingTime}</span>` +
     '</div>' +
@@ -817,6 +950,7 @@ function renderCard(note) {
     `${bookmarkSvg()}<span class="bookmark-count">${bookmarkCount}</span>` +
     '</button>' +
     `<button class="bookmark-folder-trigger" type="button" data-testid="bookmark-folder-trigger" data-note-id="${escapeAttr(note.id)}" aria-label="选择收藏夹" title="选择收藏夹">${folderTriggerSvg()}</button>` +
+    '</div>' +
     '</div>' +
     '</div>' +
     '</article>'
@@ -834,6 +968,8 @@ function renderNotes() {
     els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
   }
   if (state.notes.length === 0) {
+    els.notesGrid.classList.add('is-empty');
+    state.lastMasonryCols = 0;
     els.notesGrid.innerHTML = renderEmptyState();
     const browseBtn = $('browse-all-notes-btn');
     if (browseBtn) browseBtn.addEventListener('click', switchToFeedView);
@@ -841,7 +977,13 @@ function renderNotes() {
     if (resetBtn) resetBtn.addEventListener('click', resetFilters);
     return;
   }
-  els.notesGrid.innerHTML = state.notes.map(renderCard).join('');
+  els.notesGrid.classList.remove('is-empty');
+  const colCount = getMasonryColumnCount();
+  state.lastMasonryCols = colCount;
+  const columns = distributeMasonryColumns(state.notes, colCount);
+  els.notesGrid.innerHTML = columns.map((colNotes, idx) =>
+    `<div class="masonry-col" data-testid="masonry-col" data-masonry-col="${idx}">${colNotes.map(renderCard).join('')}</div>`
+  ).join('');
 }
 
 function resetFilters() {
@@ -872,6 +1014,10 @@ function closeModal() {
   });
   state.activeModal = null;
   state.detailNote = null;
+  state.detailImages = [];
+  state.detailImageIndex = 0;
+  closeLightbox();
+  renderDetailCarousel();
   state.comments = [];
   state.commentsNoteId = null;
   state.commentsLoading = false;
@@ -883,6 +1029,7 @@ function closeModal() {
   const wasEditing = state.editingNoteId != null;
   state.editingNoteId = null;
   if (wasEditing) {
+    cleanupEditUploadedImages();
     clearComposeFormFields();
     setComposeHeading(false);
     setComposeDraftBar('');
@@ -1116,6 +1263,120 @@ async function confirmDeleteNote() {
   }
 }
 
+/* ---------- Detail Image Carousel & Lightbox ---------- */
+function renderDetailCarousel() {
+  const carousel = $('detail-carousel');
+  if (!carousel) return;
+  const images = Array.isArray(state.detailImages) ? state.detailImages : [];
+  if (images.length === 0) {
+    carousel.hidden = true;
+    return;
+  }
+  if (state.detailImageIndex < 0 || state.detailImageIndex >= images.length) {
+    state.detailImageIndex = 0;
+  }
+  const current = images[state.detailImageIndex];
+  const total = images.length;
+  const isSingle = total <= 1;
+
+  carousel.hidden = false;
+  const imgEl = $('detail-carousel-img');
+  if (imgEl) {
+    imgEl.src = current.url;
+    imgEl.setAttribute('src', current.url);
+    const altText = state.detailNote && state.detailNote.title
+      ? `${state.detailNote.title} - 图片 ${state.detailImageIndex + 1}`
+      : `笔记配图 ${state.detailImageIndex + 1}`;
+    imgEl.alt = altText;
+    imgEl.setAttribute('alt', altText);
+  }
+  const prevBtn = $('detail-carousel-prev');
+  if (prevBtn) prevBtn.hidden = isSingle;
+  const nextBtn = $('detail-carousel-next');
+  if (nextBtn) nextBtn.hidden = isSingle;
+  const counterEl = $('detail-carousel-counter');
+  if (counterEl) {
+    counterEl.hidden = isSingle;
+    counterEl.textContent = `${state.detailImageIndex + 1} / ${total}`;
+  }
+  const dotsEl = $('detail-carousel-dots');
+  if (dotsEl) {
+    dotsEl.hidden = isSingle;
+    if (!isSingle) {
+      dotsEl.innerHTML = images.map((_, i) => {
+        const active = i === state.detailImageIndex;
+        return `<button class="carousel-dot${active ? ' is-active' : ''}" type="button" data-testid="detail-carousel-dot" data-carousel-index="${i}" role="tab" aria-selected="${active}" aria-label="查看第 ${i + 1} 张图片"></button>`;
+      }).join('');
+    } else {
+      dotsEl.innerHTML = '';
+    }
+  }
+}
+
+function renderLightbox() {
+  const modal = els.lightboxModal || $('lightbox-modal');
+  if (!modal) return;
+  const images = Array.isArray(state.detailImages) ? state.detailImages : [];
+  if (!state.lightboxOpen || images.length === 0) {
+    modal.hidden = true;
+    return;
+  }
+  if (state.detailImageIndex < 0 || state.detailImageIndex >= images.length) {
+    state.detailImageIndex = 0;
+  }
+  const current = images[state.detailImageIndex];
+  const total = images.length;
+  const isSingle = total <= 1;
+
+  modal.hidden = false;
+  const imgEl = $('lightbox-img');
+  if (imgEl) {
+    imgEl.src = current.url;
+    imgEl.setAttribute('src', current.url);
+    const altText = state.detailNote && state.detailNote.title
+      ? `${state.detailNote.title} - 放大预览 ${state.detailImageIndex + 1}`
+      : `放大预览图片 ${state.detailImageIndex + 1}`;
+    imgEl.alt = altText;
+    imgEl.setAttribute('alt', altText);
+  }
+  const prevBtn = $('lightbox-prev-btn');
+  if (prevBtn) prevBtn.hidden = isSingle;
+  const nextBtn = $('lightbox-next-btn');
+  if (nextBtn) nextBtn.hidden = isSingle;
+  const counterEl = $('lightbox-counter');
+  if (counterEl) {
+    counterEl.hidden = isSingle;
+    counterEl.textContent = `${state.detailImageIndex + 1} / ${total}`;
+  }
+}
+
+function setDetailImageIndex(nextIdx) {
+  const total = Array.isArray(state.detailImages) ? state.detailImages.length : 0;
+  if (total === 0) return;
+  const normalized = ((Number(nextIdx) || 0) % total + total) % total;
+  state.detailImageIndex = normalized;
+  renderDetailCarousel();
+  if (state.lightboxOpen) {
+    renderLightbox();
+  }
+}
+
+function openLightbox() {
+  if (!Array.isArray(state.detailImages) || state.detailImages.length === 0) return;
+  state.lightboxOpen = true;
+  renderLightbox();
+  document.body.classList.add('modal-open');
+}
+
+function closeLightbox() {
+  state.lightboxOpen = false;
+  const modal = els.lightboxModal || $('lightbox-modal');
+  if (modal) modal.hidden = true;
+  if (!state.activeModal && state.bookmarkModalNoteId === null) {
+    document.body.classList.remove('modal-open');
+  }
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
@@ -1130,6 +1391,9 @@ function renderDetail(note, loading = false) {
   const bookmarkBtn = $('detail-bookmark-btn');
 
   if (!note) {
+    state.detailImages = [];
+    state.detailImageIndex = 0;
+    renderDetailCarousel();
     titleEl.textContent = '';
     authorEl.textContent = '';
     timeEl.textContent = '';
@@ -1144,6 +1408,16 @@ function renderDetail(note, loading = false) {
     syncBookmarkButton(bookmarkBtn, false, 0);
     syncDetailCommentCount(0);
     return;
+  }
+
+  state.detailImages = normalizeNoteImages(note);
+  if (state.detailImageIndex >= state.detailImages.length) {
+    state.detailImageIndex = 0;
+  }
+  renderDetailCarousel();
+  if (state.lightboxOpen) {
+    if (state.detailImages.length === 0) closeLightbox();
+    else renderLightbox();
   }
 
   titleEl.textContent = note.title || '';
@@ -1173,6 +1447,9 @@ function openDetail(id) {
   const key = String(id);
   const cached = state.notes.find((n) => String(n.id) === key);
   state.detailNote = cached ? { ...cached } : null;
+  state.detailImages = cached ? normalizeNoteImages(cached) : [];
+  state.detailImageIndex = 0;
+  closeLightbox();
   state.comments = [];
   state.commentsNoteId = key;
   state.commentsError = '';
@@ -2212,27 +2489,253 @@ function setComposeHeading(isEdit) {
   }
 }
 
+/* ---------- Compose Image Manager ---------- */
+function setComposeImagesError(message) {
+  const el = $('compose-images-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function renderComposeImages() {
+  const counterEl = $('compose-images-counter');
+  const listEl = $('compose-images-list');
+  const uploadBtn = $('compose-upload-btn');
+  const images = Array.isArray(state.composeImages) ? state.composeImages : [];
+
+  if (counterEl) {
+    counterEl.textContent = `${images.length} / ${MAX_NOTE_IMAGES}`;
+  }
+  if (uploadBtn) {
+    uploadBtn.disabled = Boolean(state.composeUploading || images.length >= MAX_NOTE_IMAGES);
+    uploadBtn.textContent = state.composeUploading ? '上传中...' : '添加图片';
+  }
+  if (!listEl) return;
+  if (images.length === 0) {
+    listEl.innerHTML = '';
+    return;
+  }
+  listEl.innerHTML = images.map((img, idx) => {
+    const isCover = idx === 0;
+    const isLast = idx === images.length - 1;
+    const coverBadge = isCover ? '<span class="compose-image-cover-badge" data-testid="compose-image-cover-badge">封面</span>' : '';
+    const setCoverBtn = isCover
+      ? ''
+      : `<button class="compose-image-action-btn" type="button" data-testid="compose-image-cover-btn" data-action="cover" data-image-index="${idx}">设为封面</button>`;
+    return (
+      `<div class="compose-image-item${isCover ? ' is-cover' : ''}" data-testid="compose-image-item" data-image-id="${escapeAttr(img.id)}" data-image-index="${idx}">` +
+      '<div class="compose-image-thumb-wrap">' +
+      `<img class="compose-image-thumb" src="${escapeAttr(img.url)}" alt="${escapeAttr(img.filename || `图片 ${idx + 1}`)}">` +
+      coverBadge +
+      '</div>' +
+      '<div class="compose-image-actions">' +
+      setCoverBtn +
+      `<button class="compose-image-action-btn" type="button" data-testid="compose-image-prev-btn" data-action="prev" data-image-index="${idx}"${isCover ? ' disabled' : ''}>前移</button>` +
+      `<button class="compose-image-action-btn" type="button" data-testid="compose-image-next-btn" data-action="next" data-image-index="${idx}"${isLast ? ' disabled' : ''}>后移</button>` +
+      `<button class="compose-image-action-btn compose-image-remove-btn" type="button" data-testid="compose-image-remove-btn" data-action="remove" data-image-index="${idx}">移除</button>` +
+      '</div>' +
+      '</div>'
+    );
+  }).join('');
+}
+
+function deleteUploadedImageBestEffort(imageId) {
+  const id = Number(imageId);
+  if (!Number.isInteger(id) || id <= 0) return Promise.resolve();
+  return fetch(`/api/uploads/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    cache: 'no-store',
+  }).catch(() => {});
+}
+
+function cleanupEditUploadedImages() {
+  if (!state.editUploadedImageIds || state.editUploadedImageIds.size === 0) return;
+  const ids = [...state.editUploadedImageIds];
+  state.editUploadedImageIds.clear();
+  ids.forEach((id) => { deleteUploadedImageBestEffort(id); });
+}
+
+function isAllowedImageFile(file) {
+  if (!file) return false;
+  const mime = typeof file.type === 'string' ? file.type.toLowerCase().trim() : '';
+  if (mime) return ALLOWED_IMAGE_TYPES.has(mime);
+  const name = typeof file.name === 'string' ? file.name : '';
+  return ALLOWED_IMAGE_EXT_RE.test(name);
+}
+
+async function handleImageFilesSelected(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (files.length === 0) return;
+
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再上传图片');
+    return;
+  }
+
+  setComposeImagesError('');
+  if (state.composeImages.length + files.length > MAX_NOTE_IMAGES) {
+    setComposeImagesError(`每篇笔记最多上传 ${MAX_NOTE_IMAGES} 张图片`);
+    return;
+  }
+  for (const file of files) {
+    if (!isAllowedImageFile(file)) {
+      setComposeImagesError('仅支持 PNG / JPG / WebP / GIF 格式的图片');
+      return;
+    }
+    if (Number(file.size) > MAX_IMAGE_BYTES) {
+      setComposeImagesError('单张图片大小不能超过 5MB');
+      return;
+    }
+  }
+  if (typeof FormData === 'undefined') {
+    setComposeImagesError('当前环境不支持文件上传');
+    return;
+  }
+
+  const formData = new FormData();
+  files.forEach((file) => {
+    formData.append('images', file);
+  });
+
+  state.composeUploading = true;
+  renderComposeImages();
+  try {
+    const response = await fetch('/api/uploads', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: formData,
+    });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!response.ok) {
+      if (response.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        openAuthModal('请先登录后再上传图片');
+        return;
+      }
+      const fallback = response.status === 413
+        ? '单张图片大小不能超过 5MB'
+        : '图片上传失败，请稍后重试';
+      setComposeImagesError(formatServerError(data, fallback));
+      return;
+    }
+    const uploaded = Array.isArray(data.images)
+      ? data.images.map(normalizeImageItem).filter(Boolean)
+      : [];
+    const isEdit = state.editingNoteId != null;
+    uploaded.forEach((img) => {
+      state.composeImages.push(img);
+      if (isEdit) {
+        state.editUploadedImageIds.add(img.id);
+      }
+    });
+    if (!isEdit && uploaded.length > 0) {
+      saveComposeDraft();
+    }
+  } catch (_) {
+    setComposeImagesError('网络请求失败，请稍后重试');
+  } finally {
+    state.composeUploading = false;
+    renderComposeImages();
+    const inputEl = $('compose-image-input');
+    if (inputEl) inputEl.value = '';
+  }
+}
+
+function setCoverImage(index) {
+  const idx = Number(index);
+  if (!Number.isInteger(idx) || idx <= 0 || idx >= state.composeImages.length) return;
+  const [item] = state.composeImages.splice(idx, 1);
+  state.composeImages.unshift(item);
+  renderComposeImages();
+  if (state.editingNoteId == null) saveComposeDraft();
+}
+
+function moveComposeImage(index, delta) {
+  const idx = Number(index);
+  const target = idx + Number(delta);
+  if (
+    !Number.isInteger(idx) ||
+    !Number.isInteger(target) ||
+    idx < 0 ||
+    target < 0 ||
+    idx >= state.composeImages.length ||
+    target >= state.composeImages.length
+  ) {
+    return;
+  }
+  const tmp = state.composeImages[idx];
+  state.composeImages[idx] = state.composeImages[target];
+  state.composeImages[target] = tmp;
+  renderComposeImages();
+  if (state.editingNoteId == null) saveComposeDraft();
+}
+
+function removeComposeImage(index) {
+  const idx = Number(index);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= state.composeImages.length) return;
+  const [removed] = state.composeImages.splice(idx, 1);
+  setComposeImagesError('');
+  if (state.editingNoteId != null) {
+    if (removed && state.editUploadedImageIds.has(removed.id)) {
+      state.editUploadedImageIds.delete(removed.id);
+      deleteUploadedImageBestEffort(removed.id);
+    }
+  } else {
+    if (removed && !removed.isSeed) {
+      deleteUploadedImageBestEffort(removed.id);
+    }
+    saveComposeDraft();
+  }
+  renderComposeImages();
+}
+
 function clearComposeFormFields() {
   const titleEl = $('compose-title');
   const contentEl = $('compose-content');
   const customTagEl = $('compose-custom-tag-input');
   const titleCounter = $('compose-title-counter');
   const contentCounter = $('compose-content-counter');
+  const imageInput = $('compose-image-input');
   if (titleEl) titleEl.value = '';
   if (contentEl) contentEl.value = '';
   if (customTagEl) customTagEl.value = '';
   if (titleCounter) titleCounter.textContent = '0 / 120';
   if (contentCounter) contentCounter.textContent = '0 / 20000';
+  if (imageInput) imageInput.value = '';
   state.composeTags = [];
+  state.composeImages = [];
+  state.composeUploading = false;
+  setComposeImagesError('');
   setComposeErrors({});
   setComposeFormError('');
   setComposeMode('write');
   updateComposePreview();
   renderRecommendedTags();
   renderComposeTags();
+  renderComposeImages();
 }
 
 function clearComposeDraft() {
+  const toDeleteIds = new Set();
+  state.composeImages.forEach((img) => {
+    if (img && img.id && !img.isSeed) toDeleteIds.add(img.id);
+  });
+  const saved = readSavedDraft();
+  if (saved && Array.isArray(saved.images)) {
+    saved.images.forEach((img) => {
+      if (img && img.id && !img.isSeed) toDeleteIds.add(img.id);
+    });
+  }
+  toDeleteIds.forEach((id) => { deleteUploadedImageBestEffort(id); });
   clearComposeFormFields();
   removeSavedDraft();
   setComposeDraftBar('');
@@ -2246,8 +2749,13 @@ function openEditModal(note) {
   if (!note || !canMutateNote(note, 'canEdit')) return;
   hideDeleteConfirm();
   hideBookmarkToast();
+  closeLightbox();
   closeBookmarkModal();
   state.editingNoteId = note.id;
+  state.editUploadedImageIds = new Set();
+  state.composeImages = normalizeNoteImages(note);
+  state.composeUploading = false;
+  setComposeImagesError('');
   setComposeHeading(true);
   setComposeDraftBar('');
 
@@ -2275,6 +2783,7 @@ function openEditModal(note) {
   updateComposePreview();
   renderRecommendedTags();
   renderComposeTags();
+  renderComposeImages();
   openModal('compose');
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
@@ -2286,6 +2795,9 @@ function openComposeModal() {
     return;
   }
   state.editingNoteId = null;
+  state.editUploadedImageIds = new Set();
+  state.composeUploading = false;
+  setComposeImagesError('');
   setComposeHeading(false);
   const authorEl = $('compose-author');
   if (authorEl) authorEl.textContent = `发布作者：@${state.user.username}`;
@@ -2300,7 +2812,8 @@ function openComposeModal() {
   const hasCurrentInput = Boolean(
     (titleEl && titleEl.value.trim()) ||
     (contentEl && contentEl.value.trim()) ||
-    state.composeTags.length > 0
+    state.composeTags.length > 0 ||
+    state.composeImages.length > 0
   );
   const savedDraft = readSavedDraft();
 
@@ -2309,6 +2822,9 @@ function openComposeModal() {
     if (contentEl) contentEl.value = savedDraft.content;
     if (customTagEl) customTagEl.value = '';
     state.composeTags = savedDraft.tags.slice();
+    state.composeImages = Array.isArray(savedDraft.images)
+      ? savedDraft.images.map(normalizeImageItem).filter(Boolean)
+      : [];
     if (titleCounter) titleCounter.textContent = `${savedDraft.title.length} / 120`;
     if (contentCounter) contentCounter.textContent = `${savedDraft.content.length} / 20000`;
     setComposeMode('write');
@@ -2326,6 +2842,7 @@ function openComposeModal() {
       setComposeDraftBar('');
     }
   } else {
+    state.composeImages = [];
     if (titleCounter) titleCounter.textContent = '0 / 120';
     if (contentCounter) contentCounter.textContent = '0 / 20000';
     setComposeMode('write');
@@ -2335,6 +2852,7 @@ function openComposeModal() {
 
   renderRecommendedTags();
   renderComposeTags();
+  renderComposeImages();
   updateDraftBadge();
   openModal('compose');
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
@@ -2345,6 +2863,7 @@ async function submitCompose(event) {
   const title = $('compose-title').value.trim();
   const content = $('compose-content').value.trim();
   const tags = state.composeTags.slice();
+  const imageIds = state.composeImages.map((img) => img.id);
   const errors = {};
   if (!title) errors.title = '请输入标题';
   else if (title.length > 120) errors.title = '标题最多 120 个字符';
@@ -2368,7 +2887,7 @@ async function submitCompose(event) {
       : '/api/notes';
     const result = await api(endpoint, {
       method: isEdit ? 'PUT' : 'POST',
-      body: JSON.stringify({ title, content, tags }),
+      body: JSON.stringify({ title, content, tags, imageIds }),
     });
     if (!result.ok) {
       const serverErrors = (result.data && result.data.errors && typeof result.data.errors === 'object')
@@ -2396,10 +2915,23 @@ async function submitCompose(event) {
     if (isEdit) {
       const updatedNote = result.data && result.data.note;
       if (updatedNote) {
-        const index = state.notes.findIndex((n) => String(n.id) === String(updatedNote.id));
-        if (index !== -1) state.notes[index] = { ...state.notes[index], ...updatedNote };
+        const normalizedImages = normalizeNoteImages(updatedNote);
+        const merged = {
+          ...updatedNote,
+          images: normalizedImages,
+          coverImage: normalizedImages[0] || null,
+        };
+        const index = state.notes.findIndex((n) => String(n.id) === String(merged.id));
+        if (index !== -1) state.notes[index] = { ...state.notes[index], ...merged };
+        if (state.detailNote && String(state.detailNote.id) === String(merged.id)) {
+          state.detailNote = { ...state.detailNote, ...merged };
+          state.detailImages = normalizedImages;
+          state.detailImageIndex = 0;
+          renderDetail(state.detailNote, false);
+        }
         renderNotes();
       }
+      state.editUploadedImageIds.clear();
       state.editingNoteId = null;
       clearComposeFormFields();
       setComposeHeading(false);
@@ -2407,7 +2939,10 @@ async function submitCompose(event) {
       closeModal();
       await Promise.all([loadTags(), loadNotes()]);
     } else {
-      clearComposeDraft();
+      state.composeImages = [];
+      clearComposeFormFields();
+      removeSavedDraft();
+      setComposeDraftBar('');
       closeModal();
       state.viewMode = 'feed';
       state.activeFolderId = null;
@@ -2458,17 +2993,25 @@ function isEditableTarget(target) {
   return false;
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false) {
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0) {
   if (!event) return null;
   if (event.key === 'Escape') {
+    if (lightboxOpen) return 'close-lightbox';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
     return activeModal ? 'close-modal' : null;
+  }
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
+    if (isEditableTarget(event.target)) return null;
+    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen)) && Number(detailImageCount) > 1;
+    if (!canFlip) return null;
+    return event.key === 'ArrowLeft' ? 'image-prev' : 'image-next';
   }
   if (event.key === '/') {
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
       return null;
     }
-    if (activeModal || bookmarkModalOpen) return null;
+    if (activeModal || bookmarkModalOpen || lightboxOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
@@ -2641,6 +3184,53 @@ function bindStaticListeners() {
     });
   }
 
+  const carouselImgBtn = $('detail-carousel-img-btn');
+  if (carouselImgBtn) {
+    carouselImgBtn.addEventListener('click', openLightbox);
+  }
+  const carouselPrevBtn = $('detail-carousel-prev');
+  if (carouselPrevBtn) {
+    carouselPrevBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex - 1));
+  }
+  const carouselNextBtn = $('detail-carousel-next');
+  if (carouselNextBtn) {
+    carouselNextBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex + 1));
+  }
+  const carouselDots = $('detail-carousel-dots');
+  if (carouselDots) {
+    carouselDots.addEventListener('click', (e) => {
+      const dot = e.target.closest('[data-carousel-index]');
+      if (dot) setDetailImageIndex(Number(dot.dataset.carouselIndex));
+    });
+  }
+
+  const lightboxModal = els.lightboxModal || $('lightbox-modal');
+  if (lightboxModal) {
+    lightboxModal.addEventListener('click', (e) => {
+      if (e.target === lightboxModal || (e.target.classList && e.target.classList.contains('lightbox-shell'))) {
+        closeLightbox();
+      }
+    });
+  }
+  const lightboxCloseBtn = $('lightbox-close-btn');
+  if (lightboxCloseBtn) {
+    lightboxCloseBtn.addEventListener('click', closeLightbox);
+  }
+  const lightboxPrevBtn = $('lightbox-prev-btn');
+  if (lightboxPrevBtn) {
+    lightboxPrevBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setDetailImageIndex(state.detailImageIndex - 1);
+    });
+  }
+  const lightboxNextBtn = $('lightbox-next-btn');
+  if (lightboxNextBtn) {
+    lightboxNextBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setDetailImageIndex(state.detailImageIndex + 1);
+    });
+  }
+
   if (els.bookmarkModal) {
     els.bookmarkModal.addEventListener('click', (e) => {
       if (e.target === els.bookmarkModal) closeBookmarkModal();
@@ -2782,17 +3372,66 @@ function bindStaticListeners() {
       saveComposeDraft();
     }
   });
+  const composeUploadBtn = $('compose-upload-btn');
+  const composeImageInput = $('compose-image-input');
+  if (composeUploadBtn && composeImageInput) {
+    composeUploadBtn.addEventListener('click', () => {
+      if (!state.authenticated || !state.user) {
+        openAuthModal('请先登录后再上传图片');
+        return;
+      }
+      if (typeof composeImageInput.click === 'function') composeImageInput.click();
+    });
+  }
+  if (composeImageInput) {
+    composeImageInput.addEventListener('change', (e) => {
+      const files = (e && e.target && e.target.files) || composeImageInput.files || [];
+      handleImageFilesSelected(files);
+    });
+  }
+  const composeImagesList = $('compose-images-list');
+  if (composeImagesList) {
+    composeImagesList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const idx = Number(btn.dataset.imageIndex);
+      const action = btn.dataset.action;
+      if (action === 'cover') setCoverImage(idx);
+      else if (action === 'prev') moveComposeImage(idx, -1);
+      else if (action === 'next') moveComposeImage(idx, 1);
+      else if (action === 'remove') removeComposeImage(idx);
+    });
+  }
+
   $('compose-form').addEventListener('submit', submitCompose);
+
+  if (typeof window !== 'undefined' && typeof window?.addEventListener === 'function') {
+    window.addEventListener('resize', () => {
+      if (state.notes.length === 0) return;
+      if (getMasonryColumnCount() !== state.lastMasonryCols) {
+        renderNotes();
+      }
+    });
+  }
 
   document.addEventListener('keydown', (e) => {
     const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
-    const action = resolveGlobalKeyAction(e, state.activeModal, bookmarkModalOpen);
-    if (action === 'close-bookmark-modal') {
+    const action = resolveGlobalKeyAction(e, state.activeModal, bookmarkModalOpen, state.lightboxOpen, state.detailImages.length);
+    if (action === 'close-lightbox') {
+      e.preventDefault();
+      closeLightbox();
+    } else if (action === 'close-bookmark-modal') {
       e.preventDefault();
       closeBookmarkModal();
     } else if (action === 'close-modal') {
       e.preventDefault();
       closeModal();
+    } else if (action === 'image-prev') {
+      e.preventDefault();
+      setDetailImageIndex(state.detailImageIndex - 1);
+    } else if (action === 'image-next') {
+      e.preventDefault();
+      setDetailImageIndex(state.detailImageIndex + 1);
     } else if (action === 'focus-search') {
       e.preventDefault();
       els.searchInput.focus();

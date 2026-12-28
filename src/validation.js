@@ -1,4 +1,5 @@
 import { PRESET_TAGS } from './seed.js';
+import { MAX_IMAGES_PER_NOTE } from './images.js';
 
 const USERNAME_RE = /^[A-Za-z0-9_.\-\u4e00-\u9fff]+$/;
 const PRESET_BY_NORM = new Map(PRESET_TAGS.map((tag) => [tag.toLowerCase(), tag]));
@@ -115,10 +116,41 @@ export function validateNoteInput(input) {
     if (tags.length > 8) errors.tags = '最多只能添加 8 个标签';
   }
 
+  let imageIds = undefined;
+  const hasImageIds =
+    Object.prototype.hasOwnProperty.call(body, 'imageIds') &&
+    body.imageIds !== undefined;
+  if (hasImageIds) {
+    if (!Array.isArray(body.imageIds)) {
+      errors.imageIds = '图片列表格式无效';
+    } else {
+      const seen = new Set();
+      const cleaned = [];
+      let badId = false;
+      for (const item of body.imageIds) {
+        if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+          badId = true;
+          continue;
+        }
+        if (!seen.has(item)) {
+          seen.add(item);
+          cleaned.push(item);
+        }
+      }
+      if (badId) {
+        errors.imageIds = '图片 ID 无效';
+      } else if (cleaned.length > MAX_IMAGES_PER_NOTE) {
+        errors.imageIds = `每篇笔记最多绑定 ${MAX_IMAGES_PER_NOTE} 张图片`;
+      } else {
+        imageIds = cleaned;
+      }
+    }
+  }
+
   const ok = Object.keys(errors).length === 0;
   return {
     ok,
-    data: { title, content, tags },
+    data: { title, content, tags, imageIds },
     errors,
     error: firstError(errors),
   };

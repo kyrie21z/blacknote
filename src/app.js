@@ -1,9 +1,18 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDatabase, runInTransaction } from './db.js';
 import { seedIfEmpty, PRESET_TAGS, RECOMMENDED_TAGS } from './seed.js';
+import {
+  resolveUploadsDir,
+  ensureUploadsDir,
+  validateAndInspectImage,
+  parseMultipartImages,
+  safeUnlinkUpload,
+  resolveSafeUploadPath,
+} from './images.js';
 import {
   hashPassword,
   verifyPassword,
@@ -42,6 +51,7 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
@@ -124,7 +134,22 @@ function formatBookmarkFolder(row, noteCount = row.note_count ?? 0) {
   };
 }
 
-function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = null, sessionUser = null) {
+function formatImage(row) {
+  return {
+    id: row.id,
+    url: row.url,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    size: row.size_bytes,
+    width: row.width,
+    height: row.height,
+    position: row.position,
+    isSeed: Boolean(row.is_seed),
+    createdAt: row.created_at,
+  };
+}
+
+function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = null, sessionUser = null, images = []) {
   const bookmarkCount = bookmarkInfo ? bookmarkInfo.count : 0;
   const bookmarkedFolderIds = bookmarkInfo ? bookmarkInfo.folderIds : [];
   const bookmarked = bookmarkInfo ? Boolean(bookmarkInfo.bookmarked) : false;
@@ -143,6 +168,8 @@ function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = nu
     bookmarkCount,
     bookmarked,
     bookmarkedFolderIds,
+    images,
+    coverImage: images[0] || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at || null,
     canEdit: canManage,
@@ -196,9 +223,10 @@ function serveStaticFile(res, filePath) {
   res.end(content);
 }
 
-export function createApp({ dbPath, publicDir } = {}) {
+export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const db = openDatabase(dbPath);
-  seedIfEmpty(db);
+  const resolvedUploadsDir = ensureUploadsDir(resolveUploadsDir(dbPath, uploadsDir));
+  seedIfEmpty(db, { uploadsDir: resolvedUploadsDir });
   const staticRoot = path.resolve(publicDir || path.join(process.cwd(), 'public'));
 
   const selectNoteById = db.prepare('SELECT * FROM notes WHERE id = ?');
@@ -341,6 +369,57 @@ export function createApp({ dbPath, publicDir } = {}) {
   const deleteUserBookmarkForNoteFolder = db.prepare(
     'DELETE FROM note_bookmarks WHERE note_id = ? AND user_id = ? AND folder_id = ?'
   );
+
+  const selectAllNoteImages = db.prepare(
+    'SELECT * FROM note_images WHERE note_id IS NOT NULL ORDER BY note_id ASC, position ASC, id ASC'
+  );
+  const selectImagesByNote = db.prepare(
+    'SELECT * FROM note_images WHERE note_id = ? ORDER BY position ASC, id ASC'
+  );
+  const selectImageById = db.prepare('SELECT * FROM note_images WHERE id = ?');
+  const insertNoteImage = db.prepare(
+    `INSERT INTO note_images (
+       note_id, uploader_id, filename, url, mime_type, size_bytes,
+       width, height, position, is_seed, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  );
+  const bindImageToNote = db.prepare(
+    'UPDATE note_images SET note_id = ?, position = ? WHERE id = ?'
+  );
+  const deleteImageById = db.prepare('DELETE FROM note_images WHERE id = ?');
+  const selectImageRefsByFilename = db.prepare(
+    'SELECT COUNT(*) AS count FROM note_images WHERE filename = ?'
+  );
+  const selectImageFilesByNote = db.prepare(
+    'SELECT filename, is_seed FROM note_images WHERE note_id = ?'
+  );
+
+  function getAllImagesByNote() {
+    const map = new Map();
+    for (const row of selectAllNoteImages.all()) {
+      if (!map.has(row.note_id)) map.set(row.note_id, []);
+      map.get(row.note_id).push(formatImage(row));
+    }
+    return map;
+  }
+
+  function getImagesForNote(noteId) {
+    return selectImagesByNote.all(noteId).map(formatImage);
+  }
+
+  function cleanupUnreferencedFiles(records) {
+    if (!records || records.length === 0) return;
+    const seen = new Set();
+    for (const rec of records) {
+      if (!rec || rec.is_seed === 1 || !rec.filename) continue;
+      if (seen.has(rec.filename)) continue;
+      seen.add(rec.filename);
+      const refs = selectImageRefsByFilename.get(rec.filename).count;
+      if (refs === 0) {
+        safeUnlinkUpload(resolvedUploadsDir, rec.filename);
+      }
+    }
+  }
 
   function ensureDefaultBookmarkFolder(userId) {
     let folder = selectDefaultBookmarkFolder.get(userId);
@@ -581,6 +660,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         }
 
         const tagsByNote = getAllTagsByNote();
+        const imagesByNote = getAllImagesByNote();
         const commentCountsByNote = getAllCommentCountsByNote();
         const bookmarkCountsByNote = getAllBookmarkCountsByNote();
         const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser?.id);
@@ -598,7 +678,8 @@ export function createApp({ dbPath, publicDir } = {}) {
                 likedSet.has(row.id),
                 commentCountsByNote.get(row.id) || 0,
                 buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-                sessionUser
+                sessionUser,
+                imagesByNote.get(row.id) || []
               )
             );
             sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -625,7 +706,8 @@ export function createApp({ dbPath, publicDir } = {}) {
               likedSet.has(note.id),
               commentCountsByNote.get(note.id) || 0,
               buildBookmarkInfo(note.id, bookmarkCountsByNote, userFoldersByNote),
-              sessionUser
+              sessionUser,
+              imagesByNote.get(note.id) || []
             )
           );
           sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -653,7 +735,8 @@ export function createApp({ dbPath, publicDir } = {}) {
             likedSet.has(row.id),
             commentCountsByNote.get(row.id) || 0,
             buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-            sessionUser
+            sessionUser,
+            imagesByNote.get(row.id) || []
           )
         );
         sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
@@ -1034,6 +1117,7 @@ export function createApp({ dbPath, publicDir } = {}) {
         `;
         const rows = db.prepare(sql).all(...params);
         const tagsByNote = getAllTagsByNote();
+        const imagesByNote = getAllImagesByNote();
         const commentCountsByNote = getAllCommentCountsByNote();
         const bookmarkCountsByNote = getAllBookmarkCountsByNote();
         const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser.id);
@@ -1048,7 +1132,8 @@ export function createApp({ dbPath, publicDir } = {}) {
             likedSet.has(row.id),
             commentCountsByNote.get(row.id) || 0,
             buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-            sessionUser
+            sessionUser,
+            imagesByNote.get(row.id) || []
           ),
           bookmarkedAt: row.bookmarked_at,
         }));
@@ -1168,6 +1253,126 @@ export function createApp({ dbPath, publicDir } = {}) {
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/uploads') {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再上传图片' }, newCookies);
+          return;
+        }
+        const parsed = await parseMultipartImages(req);
+        if (!parsed.ok) {
+          sendJson(res, parsed.status, { error: parsed.error }, newCookies);
+          return;
+        }
+
+        const validated = [];
+        for (const file of parsed.files) {
+          const check = validateAndInspectImage(file.buffer, {
+            declaredMime: file.declaredMime,
+            originalFilename: file.originalFilename,
+          });
+          if (!check.ok) {
+            sendJson(res, check.status, { error: check.error }, newCookies);
+            return;
+          }
+          validated.push({ buffer: file.buffer, info: check });
+        }
+
+        const createdAt = new Date().toISOString();
+        const writtenFiles = [];
+        let insertedRows;
+        try {
+          const prepared = validated.map(({ buffer, info }) => {
+            const filename = `${crypto.randomUUID()}${info.ext}`;
+            const filePath = path.join(resolvedUploadsDir, filename);
+            fs.writeFileSync(filePath, buffer, { flag: 'wx' });
+            writtenFiles.push(filename);
+            return { filename, url: `/uploads/${filename}`, info };
+          });
+
+          insertedRows = runInTransaction(db, () => {
+            const rows = [];
+            for (const item of prepared) {
+              const info = insertNoteImage.run(
+                null,
+                sessionUser.id,
+                item.filename,
+                item.url,
+                item.info.mimeType,
+                item.info.size,
+                item.info.width,
+                item.info.height,
+                0,
+                createdAt
+              );
+              rows.push(selectImageById.get(Number(info.lastInsertRowid)));
+            }
+            return rows;
+          });
+        } catch (err) {
+          for (const filename of writtenFiles) {
+            safeUnlinkUpload(resolvedUploadsDir, filename);
+          }
+          throw err;
+        }
+
+        sendJson(
+          res,
+          201,
+          { images: insertedRows.map(formatImage) },
+          newCookies
+        );
+        return;
+      }
+
+      const uploadIdMatch = /^\/api\/uploads\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && uploadIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再删除图片' }, newCookies);
+          return;
+        }
+        const imageId = parsePositiveId(uploadIdMatch[1]);
+        if (!imageId) {
+          req.resume();
+          sendJson(res, 404, { error: '图片不存在' }, newCookies);
+          return;
+        }
+        const result = runInTransaction(db, () => {
+          const row = selectImageById.get(imageId);
+          if (!row) {
+            return { status: 404, payload: { error: '图片不存在' }, cleanup: [] };
+          }
+          if (row.is_seed === 1) {
+            return { status: 403, payload: { error: '系统示例图片不可删除' }, cleanup: [] };
+          }
+          if (row.note_id !== null) {
+            return {
+              status: 409,
+              payload: { error: '已绑定笔记的图片请通过编辑笔记移除' },
+              cleanup: [],
+            };
+          }
+          if (row.uploader_id !== sessionUser.id) {
+            return {
+              status: 403,
+              payload: { error: '无权删除其他账号上传的图片' },
+              cleanup: [],
+            };
+          }
+          deleteImageById.run(imageId);
+          return {
+            status: 200,
+            payload: { ok: true, id: imageId },
+            cleanup: [{ filename: row.filename, is_seed: row.is_seed }],
+          };
+        });
+        cleanupUnreferencedFiles(result.cleanup);
+        req.resume();
+        sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
       const noteIdMatch = /^\/api\/notes\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && noteIdMatch) {
         const id = parsePositiveId(noteIdMatch[1]);
@@ -1185,6 +1390,7 @@ export function createApp({ dbPath, publicDir } = {}) {
           : `visitor:${ensureVisitor()}`;
         const liked = Boolean(selectNoteLike.get(id, actorKey));
         const tagsByNote = getAllTagsByNote();
+        const images = getImagesForNote(id);
         const commentCount = selectCommentCountForNote.get(id).count;
         const bookmarkState = getBookmarkStateForNoteUser(id, sessionUser?.id);
         sendJson(
@@ -1201,7 +1407,8 @@ export function createApp({ dbPath, publicDir } = {}) {
                 bookmarked: bookmarkState.bookmarked,
                 folderIds: bookmarkState.folderIds,
               },
-              sessionUser
+              sessionUser,
+              images
             ),
           },
           newCookies
@@ -1242,16 +1449,70 @@ export function createApp({ dbPath, publicDir } = {}) {
           sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
           return;
         }
-        const { title, content, tags } = validation.data;
+        const { title, content, tags, imageIds } = validation.data;
         const summary = extractPlainSummary(content);
         const updatedAt = new Date().toISOString();
 
         const result = runInTransaction(db, () => {
           const current = selectNoteById.get(noteId);
-          if (!current) return { status: 404, payload: { error: '笔记不存在' } };
+          if (!current) return { status: 404, payload: { error: '笔记不存在' }, cleanup: [] };
           if (sessionUser.id !== current.author_id) {
-            return { status: 403, payload: { error: '无权编辑该笔记' } };
+            return { status: 403, payload: { error: '无权编辑该笔记' }, cleanup: [] };
           }
+
+          let removedFiles = [];
+          if (imageIds !== undefined) {
+            const currentImages = selectImagesByNote.all(noteId);
+            for (const imageId of imageIds) {
+              const imgRow = selectImageById.get(imageId);
+              if (!imgRow) {
+                return {
+                  status: 400,
+                  payload: {
+                    error: '图片不存在或已失效',
+                    errors: { imageIds: '图片不存在或已失效' },
+                  },
+                  cleanup: [],
+                };
+              }
+              if (imgRow.note_id === noteId) continue;
+              if (imgRow.is_seed === 1) {
+                return {
+                  status: 403,
+                  payload: { error: '无权绑定系统示例图片' },
+                  cleanup: [],
+                };
+              }
+              if (imgRow.note_id !== null) {
+                return {
+                  status: 409,
+                  payload: { error: '图片已绑定其他笔记' },
+                  cleanup: [],
+                };
+              }
+              if (imgRow.uploader_id !== sessionUser.id) {
+                return {
+                  status: 403,
+                  payload: { error: '无权绑定其他账号上传的图片' },
+                  cleanup: [],
+                };
+              }
+            }
+
+            const keepSet = new Set(imageIds);
+            const removedRows = currentImages.filter((r) => !keepSet.has(r.id));
+            removedFiles = removedRows.map((r) => ({
+              filename: r.filename,
+              is_seed: r.is_seed,
+            }));
+            for (const r of removedRows) {
+              deleteImageById.run(r.id);
+            }
+            imageIds.forEach((imageId, position) => {
+              bindImageToNote.run(noteId, position, imageId);
+            });
+          }
+
           updateNote.run(title, content, summary, updatedAt, noteId);
           deleteTagsByNote.run(noteId);
           tags.forEach((tag, position) => {
@@ -1262,8 +1523,10 @@ export function createApp({ dbPath, publicDir } = {}) {
           const liked = Boolean(selectNoteLike.get(noteId, actorKey));
           const commentCount = selectCommentCountForNote.get(noteId).count;
           const bookmarkState = getBookmarkStateForNoteUser(noteId, sessionUser.id);
+          const images = getImagesForNote(noteId);
           return {
             status: 200,
+            cleanup: removedFiles,
             payload: {
               note: formatNote(
                 updatedRow,
@@ -1275,12 +1538,14 @@ export function createApp({ dbPath, publicDir } = {}) {
                   bookmarked: bookmarkState.bookmarked,
                   folderIds: bookmarkState.folderIds,
                 },
-                sessionUser
+                sessionUser,
+                images
               ),
             },
           };
         });
 
+        cleanupUnreferencedFiles(result.cleanup);
         sendJson(res, result.status, result.payload, newCookies);
         return;
       }
@@ -1311,14 +1576,16 @@ export function createApp({ dbPath, publicDir } = {}) {
 
         const result = runInTransaction(db, () => {
           const current = selectNoteById.get(noteId);
-          if (!current) return { status: 404, payload: { error: '笔记不存在' } };
+          if (!current) return { status: 404, payload: { error: '笔记不存在' }, cleanup: [] };
           if (sessionUser.id !== current.author_id) {
-            return { status: 403, payload: { error: '无权删除该笔记' } };
+            return { status: 403, payload: { error: '无权删除该笔记' }, cleanup: [] };
           }
+          const imageFiles = selectImageFilesByNote.all(noteId);
           deleteNoteById.run(noteId);
-          return { status: 200, payload: { ok: true, noteId } };
+          return { status: 200, payload: { ok: true, noteId }, cleanup: imageFiles };
         });
 
+        cleanupUnreferencedFiles(result.cleanup);
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
         return;
@@ -1340,11 +1607,35 @@ export function createApp({ dbPath, publicDir } = {}) {
           sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
           return;
         }
-        const { title, content, tags } = validation.data;
+        const { title, content, tags, imageIds } = validation.data;
         const summary = extractPlainSummary(content);
         const createdAt = new Date().toISOString();
 
-        const noteId = runInTransaction(db, () => {
+        const result = runInTransaction(db, () => {
+          if (imageIds && imageIds.length > 0) {
+            for (const imageId of imageIds) {
+              const imgRow = selectImageById.get(imageId);
+              if (!imgRow) {
+                return {
+                  status: 400,
+                  payload: {
+                    error: '图片不存在或已失效',
+                    errors: { imageIds: '图片不存在或已失效' },
+                  },
+                };
+              }
+              if (imgRow.is_seed === 1) {
+                return { status: 403, payload: { error: '无权绑定系统示例图片' } };
+              }
+              if (imgRow.uploader_id !== sessionUser.id) {
+                return { status: 403, payload: { error: '无权绑定其他账号上传的图片' } };
+              }
+              if (imgRow.note_id !== null) {
+                return { status: 409, payload: { error: '图片已绑定其他笔记' } };
+              }
+            }
+          }
+
           const info = insertNote.run(
             title,
             content,
@@ -1357,16 +1648,20 @@ export function createApp({ dbPath, publicDir } = {}) {
           tags.forEach((tag, position) => {
             insertTag.run(id, tag, tag.toLowerCase(), position);
           });
-          return id;
+          if (imageIds && imageIds.length > 0) {
+            imageIds.forEach((imageId, position) => {
+              bindImageToNote.run(id, position, imageId);
+            });
+          }
+          const row = selectNoteById.get(id);
+          const images = getImagesForNote(id);
+          return {
+            status: 201,
+            payload: { note: formatNote(row, tags, false, 0, null, sessionUser, images) },
+          };
         });
 
-        const row = selectNoteById.get(noteId);
-        sendJson(
-          res,
-          201,
-          { note: formatNote(row, tags, false, 0, null, sessionUser) },
-          newCookies
-        );
+        sendJson(res, result.status, result.payload, newCookies);
         return;
       }
 
@@ -1509,6 +1804,43 @@ export function createApp({ dbPath, publicDir } = {}) {
 
       if (pathname.startsWith('/api/')) {
         sendJson(res, 404, { error: '接口不存在' }, newCookies);
+        return;
+      }
+
+      const rawReqPath = (req.url || '/').split('?')[0];
+      if (
+        pathname === '/uploads' ||
+        pathname.startsWith('/uploads/') ||
+        rawReqPath.startsWith('/uploads/')
+      ) {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { error: '不支持的请求方法' });
+          return;
+        }
+        const targetPath = pathname.startsWith('/uploads/') ? pathname : rawReqPath;
+        const resolved = resolveSafeUploadPath(resolvedUploadsDir, targetPath);
+        if (!resolved.ok) {
+          sendJson(res, resolved.status, { error: resolved.error });
+          return;
+        }
+        let content;
+        try {
+          content = fs.readFileSync(resolved.filePath);
+        } catch {
+          sendJson(res, 404, { error: '图片不存在' });
+          return;
+        }
+        const ext = path.extname(resolved.filename).toLowerCase();
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'public, max-age=86400',
+        });
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(content);
         return;
       }
 

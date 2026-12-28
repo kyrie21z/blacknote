@@ -97,6 +97,21 @@ export function openDatabase(dbPath) {
       PRIMARY KEY (note_id, user_id, folder_id)
     );
 
+    CREATE TABLE IF NOT EXISTS note_images (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,
+      uploader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      filename TEXT NOT NULL,
+      url TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+      width INTEGER NOT NULL CHECK (width > 0),
+      height INTEGER NOT NULL CHECK (height > 0),
+      position INTEGER NOT NULL DEFAULT 0,
+      is_seed INTEGER NOT NULL DEFAULT 0 CHECK (is_seed IN (0, 1)),
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_popular ON notes(like_count DESC, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_norm, note_id);
@@ -109,6 +124,9 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_note_bookmarks_note ON note_bookmarks(note_id, user_id);
     CREATE INDEX IF NOT EXISTS idx_note_bookmarks_user_folder ON note_bookmarks(user_id, folder_id, created_at DESC, note_id DESC);
     CREATE INDEX IF NOT EXISTS idx_note_bookmarks_user_created ON note_bookmarks(user_id, created_at DESC, note_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_note_images_note_pos ON note_images(note_id, position ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_note_images_filename ON note_images(filename);
+    CREATE INDEX IF NOT EXISTS idx_note_images_uploader ON note_images(uploader_id, note_id);
   `);
 
   const noteColumns = db.prepare('PRAGMA table_info(notes)').all();
