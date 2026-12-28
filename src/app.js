@@ -197,10 +197,43 @@ function formatComment(row, liked, canDelete, includeReplies = false) {
   return formatted;
 }
 
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 50;
+
 function parsePositiveId(raw) {
   if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
   const id = Number(raw);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function parsePagination(url) {
+  const rawLimit = url.searchParams.get('limit');
+  let limit = DEFAULT_LIMIT;
+  if (rawLimit !== null && rawLimit !== '') {
+    if (!/^\d+$/.test(rawLimit)) {
+      return { ok: false, status: 400, error: '每页数量参数无效，请输入正整数' };
+    }
+    const parsedLimit = Number(rawLimit);
+    if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1) {
+      return { ok: false, status: 400, error: '每页数量参数无效，请输入正整数' };
+    }
+    limit = Math.min(parsedLimit, MAX_LIMIT);
+  }
+
+  const rawOffset = url.searchParams.get('offset');
+  let offset = 0;
+  if (rawOffset !== null && rawOffset !== '') {
+    if (!/^\d+$/.test(rawOffset)) {
+      return { ok: false, status: 400, error: '分页偏移参数无效，请输入非负整数' };
+    }
+    const parsedOffset = Number(rawOffset);
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+      return { ok: false, status: 400, error: '分页偏移参数无效，请输入非负整数' };
+    }
+    offset = parsedOffset;
+  }
+
+  return { ok: true, limit, offset };
 }
 
 function serveStaticFile(res, filePath) {
@@ -230,10 +263,63 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const staticRoot = path.resolve(publicDir || path.join(process.cwd(), 'public'));
 
   const selectNoteById = db.prepare('SELECT * FROM notes WHERE id = ?');
-  const selectNoteTags = db.prepare(
-    'SELECT note_id, tag FROM note_tags ORDER BY note_id, position ASC'
+  const selectTagsForNote = db.prepare(
+    'SELECT tag FROM note_tags WHERE note_id = ? ORDER BY position ASC'
   );
-  const selectLikesByActor = db.prepare('SELECT note_id FROM note_likes WHERE actor_key = ?');
+  const selectUserById = db.prepare(
+    'SELECT id, username, created_at FROM users WHERE id = ?'
+  );
+  const selectFollowRow = db.prepare(
+    'SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?'
+  );
+  const insertFollow = db.prepare(
+    'INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)'
+  );
+  const deleteFollow = db.prepare(
+    'DELETE FROM follows WHERE follower_id = ? AND following_id = ?'
+  );
+  const selectFollowerCountByUser = db.prepare(
+    'SELECT COUNT(*) AS count FROM follows WHERE following_id = ?'
+  );
+  const selectFollowingCountByUser = db.prepare(
+    'SELECT COUNT(*) AS count FROM follows WHERE follower_id = ?'
+  );
+  const selectAuthorPostCount = db.prepare(
+    'SELECT COUNT(*) AS count FROM notes WHERE author_id = ?'
+  );
+  const selectAuthorLikeReceivedCount = db.prepare(
+    'SELECT COALESCE(SUM(like_count), 0) AS count FROM notes WHERE author_id = ?'
+  );
+  const selectUserLikeGivenCount = db.prepare(
+    `SELECT COUNT(*) AS count
+     FROM note_likes nl
+     JOIN notes n ON n.id = nl.note_id
+     WHERE nl.actor_key = ?`
+  );
+  const selectPostsByAuthorPage = db.prepare(
+    `SELECT n.*
+     FROM notes n
+     WHERE n.author_id = ?
+     ORDER BY n.created_at DESC, n.id DESC
+     LIMIT ? OFFSET ?`
+  );
+  const selectLikesByActorPage = db.prepare(
+    `SELECT n.*
+     FROM note_likes nl
+     JOIN notes n ON n.id = nl.note_id
+     WHERE nl.actor_key = ?
+     ORDER BY nl.created_at DESC, n.id DESC
+     LIMIT ? OFFSET ?`
+  );
+  const selectBookmarksByUserPage = db.prepare(
+    `SELECT n.*
+     FROM note_bookmarks nb
+     JOIN notes n ON n.id = nb.note_id
+     WHERE nb.user_id = ?
+     GROUP BY n.id
+     ORDER BY MAX(nb.created_at) DESC, n.id DESC
+     LIMIT ? OFFSET ?`
+  );
   const selectNoteLike = db.prepare(
     'SELECT 1 FROM note_likes WHERE note_id = ? AND actor_key = ?'
   );
@@ -248,9 +334,6 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const deleteTagsByNote = db.prepare('DELETE FROM note_tags WHERE note_id = ?');
   const insertTag = db.prepare(
     'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
-  );
-  const selectCommentCountsByNote = db.prepare(
-    'SELECT note_id, COUNT(*) AS count FROM comments GROUP BY note_id'
   );
   const selectCommentCountForNote = db.prepare(
     'SELECT COUNT(*) AS count FROM comments WHERE note_id = ?'
@@ -348,14 +431,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const deleteBookmarkFolderById = db.prepare(
     'DELETE FROM bookmark_folders WHERE id = ? AND user_id = ?'
   );
-  const selectBookmarkCountsByNote = db.prepare(
-    'SELECT note_id, COUNT(DISTINCT user_id) AS count FROM note_bookmarks GROUP BY note_id'
-  );
   const selectBookmarkCountForNote = db.prepare(
     'SELECT COUNT(DISTINCT user_id) AS count FROM note_bookmarks WHERE note_id = ?'
-  );
-  const selectUserBookmarksAll = db.prepare(
-    'SELECT note_id, folder_id FROM note_bookmarks WHERE user_id = ? ORDER BY note_id, folder_id ASC'
   );
   const selectUserBookmarkFoldersForNote = db.prepare(
     'SELECT folder_id FROM note_bookmarks WHERE note_id = ? AND user_id = ? ORDER BY folder_id ASC'
@@ -370,9 +447,6 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     'DELETE FROM note_bookmarks WHERE note_id = ? AND user_id = ? AND folder_id = ?'
   );
 
-  const selectAllNoteImages = db.prepare(
-    'SELECT * FROM note_images WHERE note_id IS NOT NULL ORDER BY note_id ASC, position ASC, id ASC'
-  );
   const selectImagesByNote = db.prepare(
     'SELECT * FROM note_images WHERE note_id = ? ORDER BY position ASC, id ASC'
   );
@@ -394,13 +468,106 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     'SELECT filename, is_seed FROM note_images WHERE note_id = ?'
   );
 
-  function getAllImagesByNote() {
+  function getTagsForNoteIds(noteIds) {
     const map = new Map();
-    for (const row of selectAllNoteImages.all()) {
-      if (!map.has(row.note_id)) map.set(row.note_id, []);
-      map.get(row.note_id).push(formatImage(row));
+    if (!noteIds || noteIds.length === 0) return map;
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
+      const chunk = noteIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT note_id, tag FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY note_id, position ASC`
+        )
+        .all(...chunk);
+      for (const row of rows) {
+        if (!map.has(row.note_id)) map.set(row.note_id, []);
+        map.get(row.note_id).push(row.tag);
+      }
     }
     return map;
+  }
+
+  function hydrateNotes(rows, sessionUser, actorKey) {
+    if (!rows || rows.length === 0) return [];
+    const noteIds = [...new Set(rows.map((r) => r.id))];
+    const CHUNK_SIZE = 500;
+    const tagsByNote = new Map();
+    const imagesByNote = new Map();
+    const commentCountsByNote = new Map();
+    const bookmarkCountsByNote = new Map();
+    const userFoldersByNote = new Map();
+    const likedSet = new Set();
+
+    for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
+      const chunk = noteIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+
+      for (const row of db
+        .prepare(
+          `SELECT note_id, tag FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY note_id, position ASC`
+        )
+        .all(...chunk)) {
+        if (!tagsByNote.has(row.note_id)) tagsByNote.set(row.note_id, []);
+        tagsByNote.get(row.note_id).push(row.tag);
+      }
+
+      for (const row of db
+        .prepare(
+          `SELECT * FROM note_images WHERE note_id IN (${placeholders}) ORDER BY note_id, position ASC, id ASC`
+        )
+        .all(...chunk)) {
+        if (!imagesByNote.has(row.note_id)) imagesByNote.set(row.note_id, []);
+        imagesByNote.get(row.note_id).push(formatImage(row));
+      }
+
+      for (const row of db
+        .prepare(
+          `SELECT note_id, COUNT(*) AS count FROM comments WHERE note_id IN (${placeholders}) GROUP BY note_id`
+        )
+        .all(...chunk)) {
+        commentCountsByNote.set(row.note_id, row.count);
+      }
+
+      for (const row of db
+        .prepare(
+          `SELECT note_id, COUNT(DISTINCT user_id) AS count FROM note_bookmarks WHERE note_id IN (${placeholders}) GROUP BY note_id`
+        )
+        .all(...chunk)) {
+        bookmarkCountsByNote.set(row.note_id, row.count);
+      }
+
+      if (sessionUser) {
+        for (const row of db
+          .prepare(
+            `SELECT note_id, folder_id FROM note_bookmarks WHERE user_id = ? AND note_id IN (${placeholders}) ORDER BY note_id, folder_id ASC`
+          )
+          .all(sessionUser.id, ...chunk)) {
+          if (!userFoldersByNote.has(row.note_id)) userFoldersByNote.set(row.note_id, []);
+          userFoldersByNote.get(row.note_id).push(row.folder_id);
+        }
+      }
+
+      for (const row of db
+        .prepare(
+          `SELECT note_id FROM note_likes WHERE actor_key = ? AND note_id IN (${placeholders})`
+        )
+        .all(actorKey, ...chunk)) {
+        likedSet.add(row.note_id);
+      }
+    }
+
+    return rows.map((row) =>
+      formatNote(
+        row,
+        tagsByNote.get(row.id) || [],
+        likedSet.has(row.id),
+        commentCountsByNote.get(row.id) || 0,
+        buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
+        sessionUser,
+        imagesByNote.get(row.id) || []
+      )
+    );
   }
 
   function getImagesForNote(noteId) {
@@ -440,24 +607,6 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     return folder;
   }
 
-  function getAllBookmarkCountsByNote() {
-    const map = new Map();
-    for (const row of selectBookmarkCountsByNote.all()) {
-      map.set(row.note_id, row.count);
-    }
-    return map;
-  }
-
-  function getUserBookmarkFoldersByNote(userId) {
-    const map = new Map();
-    if (!userId) return map;
-    for (const row of selectUserBookmarksAll.all(userId)) {
-      if (!map.has(row.note_id)) map.set(row.note_id, []);
-      map.get(row.note_id).push(row.folder_id);
-    }
-    return map;
-  }
-
   function getBookmarkStateForNoteUser(noteId, userId) {
     const bookmarkCount = selectBookmarkCountForNote.get(noteId).count;
     const folderIds = userId
@@ -478,23 +627,6 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
       bookmarked: folderIds.length > 0,
       folderIds,
     };
-  }
-
-  function getAllTagsByNote() {
-    const map = new Map();
-    for (const row of selectNoteTags.all()) {
-      if (!map.has(row.note_id)) map.set(row.note_id, []);
-      map.get(row.note_id).push(row.tag);
-    }
-    return map;
-  }
-
-  function getAllCommentCountsByNote() {
-    const map = new Map();
-    for (const row of selectCommentCountsByNote.all()) {
-      map.set(row.note_id, row.count);
-    }
-    return map;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -625,6 +757,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         const otherEntries = rows
           .filter((row) => !presetSet.has(row.tag_norm))
           .map((row) => normalizedRows.get(row.tag_norm));
+        const hotTags = rows
+          .filter((row) => row.count > 0)
+          .slice(0, 10)
+          .map((row) => normalizedRows.get(row.tag_norm));
         sendJson(
           res,
           200,
@@ -632,6 +768,157 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             presetTags: PRESET_TAGS,
             recommendedTags: RECOMMENDED_TAGS,
             tags: [...presetEntries, ...otherEntries],
+            hotTags,
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const userFollowMatch = /^\/api\/users\/([^/]+)\/follow$/.exec(pathname);
+      if ((method === 'POST' || method === 'DELETE') && userFollowMatch) {
+        req.resume();
+        if (!sessionUser) {
+          sendJson(
+            res,
+            401,
+            { error: method === 'POST' ? '请先登录后再关注作者' : '请先登录后再取消关注' },
+            newCookies
+          );
+          return;
+        }
+        const targetUserId = parsePositiveId(userFollowMatch[1]);
+        if (!targetUserId) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const targetUser = selectUserById.get(targetUserId);
+        if (!targetUser) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        if (sessionUser.id === targetUserId) {
+          sendJson(
+            res,
+            400,
+            { error: method === 'POST' ? '不能关注自己' : '不能取消关注自己' },
+            newCookies
+          );
+          return;
+        }
+        if (method === 'POST') {
+          insertFollow.run(sessionUser.id, targetUserId, new Date().toISOString());
+        } else {
+          deleteFollow.run(sessionUser.id, targetUserId);
+        }
+        const followerCount = selectFollowerCountByUser.get(targetUserId).count;
+        const followingCount = selectFollowingCountByUser.get(targetUserId).count;
+        const actorFollowingCount = selectFollowingCountByUser.get(sessionUser.id).count;
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            userId: targetUserId,
+            isFollowing: method === 'POST',
+            followerCount,
+            followingCount,
+            actorFollowingCount,
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const userProfileMatch = /^\/api\/users\/([^/]+)\/profile$/.exec(pathname);
+      if (method === 'GET' && userProfileMatch) {
+        const targetUserId = parsePositiveId(userProfileMatch[1]);
+        if (!targetUserId) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const targetUser = selectUserById.get(targetUserId);
+        if (!targetUser) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const tab = String(url.searchParams.get('tab') || 'posts').trim().toLowerCase();
+        if (tab !== 'posts' && tab !== 'bookmarks' && tab !== 'likes') {
+          sendJson(res, 400, { error: '不支持的主页分类' }, newCookies);
+          return;
+        }
+        const pagination = parsePagination(url);
+        if (!pagination.ok) {
+          sendJson(res, pagination.status, { error: pagination.error }, newCookies);
+          return;
+        }
+        const { limit, offset } = pagination;
+        const isSelf = Boolean(sessionUser && sessionUser.id === targetUser.id);
+        if (tab === 'bookmarks' && !isSelf) {
+          sendJson(res, 403, { error: '仅本人可查看收藏列表' }, newCookies);
+          return;
+        }
+        const actorKey = sessionUser
+          ? `user:${sessionUser.id}`
+          : `visitor:${ensureVisitor()}`;
+
+        const followingCount = selectFollowingCountByUser.get(targetUser.id).count;
+        const followerCount = selectFollowerCountByUser.get(targetUser.id).count;
+        const likeReceivedCount = selectAuthorLikeReceivedCount.get(targetUser.id).count;
+        const postCount = selectAuthorPostCount.get(targetUser.id).count;
+        const targetActorKey = `user:${targetUser.id}`;
+        const likeGivenCount = selectUserLikeGivenCount.get(targetActorKey).count;
+        const bookmarkCount = isSelf
+          ? selectTotalBookmarkedByUser.get(targetUser.id).count
+          : null;
+        const isFollowing = Boolean(
+          sessionUser && !isSelf && selectFollowRow.get(sessionUser.id, targetUser.id)
+        );
+
+        let total;
+        let rows;
+        if (tab === 'posts') {
+          total = postCount;
+          rows = selectPostsByAuthorPage.all(targetUser.id, limit, offset);
+        } else if (tab === 'likes') {
+          total = likeGivenCount;
+          rows = selectLikesByActorPage.all(targetActorKey, limit, offset);
+        } else {
+          total = bookmarkCount;
+          rows = selectBookmarksByUserPage.all(targetUser.id, limit, offset);
+        }
+
+        const notes = hydrateNotes(rows, sessionUser, actorKey);
+        const hasMore = offset + notes.length < total;
+        const nextOffset = hasMore ? offset + notes.length : null;
+
+        sendJson(
+          res,
+          200,
+          {
+            profile: {
+              id: targetUser.id,
+              username: targetUser.username,
+              createdAt: targetUser.created_at,
+              bio: null,
+              isSelf,
+              isFollowing,
+              stats: {
+                followingCount,
+                followerCount,
+                likeReceivedCount,
+                postCount,
+                likeGivenCount,
+                bookmarkCount,
+              },
+            },
+            tab,
+            notes,
+            total,
+            limit,
+            offset,
+            hasMore,
+            nextOffset,
           },
           newCookies
         );
@@ -639,6 +926,24 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/notes') {
+        const pagination = parsePagination(url);
+        if (!pagination.ok) {
+          sendJson(res, pagination.status, { error: pagination.error }, newCookies);
+          return;
+        }
+        const { limit, offset } = pagination;
+        const hasRound2Params =
+          url.searchParams.has('feed') ||
+          url.searchParams.has('limit') ||
+          url.searchParams.has('offset');
+
+        const rawFeed = String(url.searchParams.get('feed') || 'discover').trim().toLowerCase();
+        const feed = rawFeed === 'following' ? 'following' : 'discover';
+        if (feed === 'following' && !sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看关注动态' }, newCookies);
+          return;
+        }
+
         const rawSort = String(url.searchParams.get('sort') || 'latest').trim().toLowerCase();
         const sort =
           rawSort === 'popular' || rawSort === 'hot' || rawSort === 'relevant'
@@ -652,6 +957,14 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
 
         const where = [];
         const params = [];
+        let followingCount = 0;
+        if (feed === 'following') {
+          followingCount = selectFollowingCountByUser.get(sessionUser.id).count;
+          where.push(
+            'EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = n.author_id) AND n.author_id != ?'
+          );
+          params.push(sessionUser.id, sessionUser.id);
+        }
         if (tag) {
           where.push(
             'EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND nt.tag_norm = ?)'
@@ -659,30 +972,43 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           params.push(tag.toLowerCase());
         }
 
-        const tagsByNote = getAllTagsByNote();
-        const imagesByNote = getAllImagesByNote();
-        const commentCountsByNote = getAllCommentCountsByNote();
-        const bookmarkCountsByNote = getAllBookmarkCountsByNote();
-        const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser?.id);
-        const likedSet = new Set(selectLikesByActor.all(actorKey).map((r) => r.note_id));
+        const sendNotesResponse = (notes, total) => {
+          if (sort === 'relevant' && !hasRound2Params) {
+            sendJson(res, 200, { notes, total, sort, tag, q }, newCookies);
+            return;
+          }
+          const hasMore = offset + notes.length < total;
+          const nextOffset = hasMore ? offset + notes.length : null;
+          const payload = {
+            notes,
+            total,
+            limit,
+            offset,
+            hasMore,
+            nextOffset,
+            feed,
+            sort,
+            tag,
+            q,
+          };
+          if (feed === 'following') payload.followingCount = followingCount;
+          sendJson(res, 200, payload, newCookies);
+        };
 
         if (sort === 'relevant' && q) {
           const parsedQuery = parseQuery(q);
           if (parsedQuery.tokens.length === 0) {
-            const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY n.created_at DESC, n.id DESC`;
-            const rows = db.prepare(sql).all(...params);
-            const notes = rows.map((row) =>
-              formatNote(
-                row,
-                tagsByNote.get(row.id) || [],
-                likedSet.has(row.id),
-                commentCountsByNote.get(row.id) || 0,
-                buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-                sessionUser,
-                imagesByNote.get(row.id) || []
+            const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+            const total = db
+              .prepare(`SELECT COUNT(*) AS count FROM notes n${whereSql}`)
+              .get(...params).count;
+            const rows = db
+              .prepare(
+                `SELECT n.* FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC LIMIT ? OFFSET ?`
               )
-            );
-            sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+              .all(...params, limit, offset);
+            const notes = hydrateNotes(rows, sessionUser, actorKey);
+            sendNotesResponse(notes, total);
             return;
           }
 
@@ -692,25 +1018,26 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             params.push(...likeFilter.params);
           }
 
-          const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY n.created_at DESC, n.id DESC`;
-          const rows = db.prepare(sql).all(...params);
+          const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+          const rows = db
+            .prepare(
+              `SELECT n.id, n.title, n.content, n.summary, n.author_id, n.author_username, n.like_count, n.created_at, n.updated_at FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC`
+            )
+            .all(...params);
+          if (rows.length === 0) {
+            sendNotesResponse([], 0);
+            return;
+          }
+          const candidateTagsByNote = getTagsForNoteIds(rows.map((r) => r.id));
           const candidates = rows.map((row) => ({
             ...row,
-            tags: tagsByNote.get(row.id) || [],
+            tags: candidateTagsByNote.get(row.id) || [],
           }));
           const ranked = rankNotes(candidates, q);
-          const notes = ranked.map(({ note }) =>
-            formatNote(
-              note,
-              note.tags,
-              likedSet.has(note.id),
-              commentCountsByNote.get(note.id) || 0,
-              buildBookmarkInfo(note.id, bookmarkCountsByNote, userFoldersByNote),
-              sessionUser,
-              imagesByNote.get(note.id) || []
-            )
-          );
-          sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+          const total = ranked.length;
+          const pageRows = ranked.slice(offset, offset + limit).map(({ note }) => note);
+          const notes = hydrateNotes(pageRows, sessionUser, actorKey);
+          sendNotesResponse(notes, total);
           return;
         }
 
@@ -726,20 +1053,15 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sort === 'popular' || sort === 'hot'
             ? 'n.like_count DESC, n.created_at DESC, n.id DESC'
             : 'n.created_at DESC, n.id DESC';
-        const sql = `SELECT n.* FROM notes n${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY ${orderBy}`;
-        const rows = db.prepare(sql).all(...params);
-        const notes = rows.map((row) =>
-          formatNote(
-            row,
-            tagsByNote.get(row.id) || [],
-            likedSet.has(row.id),
-            commentCountsByNote.get(row.id) || 0,
-            buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-            sessionUser,
-            imagesByNote.get(row.id) || []
-          )
-        );
-        sendJson(res, 200, { notes, total: notes.length, sort, tag, q }, newCookies);
+        const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+        const total = db
+          .prepare(`SELECT COUNT(*) AS count FROM notes n${whereSql}`)
+          .get(...params).count;
+        const rows = db
+          .prepare(`SELECT n.* FROM notes n${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
+          .all(...params, limit, offset);
+        const notes = hydrateNotes(rows, sessionUser, actorKey);
+        sendNotesResponse(notes, total);
         return;
       }
 
@@ -1116,26 +1438,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           ORDER BY MAX(nb.created_at) DESC, n.id DESC
         `;
         const rows = db.prepare(sql).all(...params);
-        const tagsByNote = getAllTagsByNote();
-        const imagesByNote = getAllImagesByNote();
-        const commentCountsByNote = getAllCommentCountsByNote();
-        const bookmarkCountsByNote = getAllBookmarkCountsByNote();
-        const userFoldersByNote = getUserBookmarkFoldersByNote(sessionUser.id);
-        const likedSet = new Set(
-          selectLikesByActor.all(`user:${sessionUser.id}`).map((r) => r.note_id)
-        );
-
-        const notes = rows.map((row) => ({
-          ...formatNote(
-            row,
-            tagsByNote.get(row.id) || [],
-            likedSet.has(row.id),
-            commentCountsByNote.get(row.id) || 0,
-            buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
-            sessionUser,
-            imagesByNote.get(row.id) || []
-          ),
-          bookmarkedAt: row.bookmarked_at,
+        const hydrated = hydrateNotes(rows, sessionUser, `user:${sessionUser.id}`);
+        const notes = hydrated.map((note, idx) => ({
+          ...note,
+          bookmarkedAt: rows[idx].bookmarked_at,
         }));
 
         sendJson(
@@ -1389,7 +1695,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           ? `user:${sessionUser.id}`
           : `visitor:${ensureVisitor()}`;
         const liked = Boolean(selectNoteLike.get(id, actorKey));
-        const tagsByNote = getAllTagsByNote();
+        const tags = selectTagsForNote.all(id).map((r) => r.tag);
         const images = getImagesForNote(id);
         const commentCount = selectCommentCountForNote.get(id).count;
         const bookmarkState = getBookmarkStateForNoteUser(id, sessionUser?.id);
@@ -1399,7 +1705,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           {
             note: formatNote(
               row,
-              tagsByNote.get(id) || [],
+              tags,
               liked,
               commentCount,
               {

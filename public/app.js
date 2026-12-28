@@ -3,12 +3,28 @@ import { renderMarkdown, extractPlainSummary, escapeHtml, estimateReadingTime, f
 const PRESET_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers'];
 const RECOMMENDED_FALLBACK = ['LLM', 'Systems', 'Algorithms', 'Papers', 'PyTorch', 'Distributed', 'Compiler', 'CUDA'];
 const DRAFT_KEY_PREFIX = 'blacknote_draft_v1:';
+const SEARCH_HISTORY_KEY_PREFIX = 'blacknote_search_history_v1:';
+const SEARCH_HISTORY_MAX = 10;
+const FEED_PAGE_SIZE = 20;
 const MAX_NOTE_IMAGES = 9;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
 const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
+const memorySearchHistory = new Map();
+
 const $ = (id) => document.getElementById(id);
+
+function createPaginationState() {
+  return {
+    limit: FEED_PAGE_SIZE,
+    offset: 0,
+    total: 0,
+    hasMore: false,
+    nextOffset: null,
+    loadingMore: false,
+  };
+}
 
 const state = {
   authenticated: false,
@@ -16,8 +32,14 @@ const state = {
   notes: [],
   total: 0,
   sort: 'latest',
+  feed: 'discover',
+  followingCount: null,
+  pagination: createPaginationState(),
+  masonryColHeights: [],
   activeTag: '',
   searchQuery: '',
+  searchDropdownOpen: false,
+  hotTags: [],
   viewMode: 'feed',
   bookmarkFolders: [],
   totalBookmarked: 0,
@@ -25,6 +47,7 @@ const state = {
   bookmarkInFlight: new Set(),
   pendingBookmarksView: false,
   pendingBookmarkNoteId: null,
+  pendingFollowUserId: null,
   bookmarkModalNoteId: null,
   bookmarkModalSelectedIds: new Set(),
   bookmarkModalSaving: false,
@@ -60,22 +83,45 @@ const state = {
   deleteNoteInFlight: false,
   likeInFlight: new Set(),
   lastMasonryCols: 0,
+  profileModalOpen: false,
+  profileUserId: null,
+  profileData: null,
+  profileTab: 'posts',
+  profileNotes: [],
+  profilePagination: createPaginationState(),
+  profileLoading: false,
+  profileError: '',
+  profileSeq: 0,
+  profileFollowInFlight: false,
+  profileMutatedFollow: false,
 };
 
 const els = {
   authArea: $('auth-area'),
   searchInput: $('search-input'),
   searchClear: $('search-clear'),
+  searchDropdown: $('search-dropdown'),
+  searchHistorySection: $('search-history-section'),
+  searchHistoryList: $('search-history-list'),
+  hotTagsSection: $('hot-tags-section'),
+  hotTagsList: $('hot-tags-list'),
+  feedDiscoverBtn: $('feed-discover-btn'),
+  feedFollowingBtn: $('feed-following-btn'),
+  sortTabs: $('sort-tabs'),
   tagBar: $('tag-bar'),
   bookmarkFolderBar: $('bookmark-folder-bar'),
   bookmarkFolderChips: $('bookmark-folder-chips'),
   notesGrid: $('notes-grid'),
+  feedPagination: $('feed-pagination'),
+  loadMoreBtn: $('load-more-btn'),
+  feedEndHint: $('feed-end-hint'),
   feedMeta: $('feed-meta'),
   detailModal: $('detail-modal'),
   authModal: $('auth-modal'),
   composeModal: $('compose-modal'),
   bookmarkModal: $('bookmark-modal'),
   lightboxModal: $('lightbox-modal'),
+  profileModal: $('profile-modal'),
   bookmarkToast: $('bookmark-toast'),
 };
 
@@ -105,6 +151,14 @@ function getAvatarInitial(username) {
   if (!trimmed) return '?';
   const chars = Array.from(trimmed);
   return safeText(chars[0].toUpperCase());
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 function formatTime(iso) {
@@ -395,6 +449,29 @@ async function loadAuth() {
   updateDraftBadge();
 }
 
+function resetUserScopedState() {
+  state.followingCount = null;
+  state.bookmarkFolders = [];
+  state.totalBookmarked = 0;
+  state.activeFolderId = null;
+  state.pagination = createPaginationState();
+  state.masonryColHeights = [];
+  state.profileSeq += 1;
+  state.profileModalOpen = false;
+  state.profileUserId = null;
+  state.profileData = null;
+  state.profileTab = 'posts';
+  state.profileNotes = [];
+  state.profilePagination = createPaginationState();
+  state.profileLoading = false;
+  state.profileError = '';
+  state.profileFollowInFlight = false;
+  state.profileMutatedFollow = false;
+  const profileModal = els.profileModal || $('profile-modal');
+  if (profileModal) profileModal.hidden = true;
+  closeSearchDropdown();
+}
+
 async function handleLogout() {
   try {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
@@ -407,13 +484,15 @@ async function handleLogout() {
   state.pendingDetailNoteId = null;
   state.pendingBookmarksView = false;
   state.pendingBookmarkNoteId = null;
+  state.pendingFollowUserId = null;
   state.editingNoteId = null;
   state.editUploadedImageIds = new Set();
   state.composeImages = [];
+  state.notes = [];
+  state.total = 0;
+  resetUserScopedState();
+  state.feed = 'discover';
   state.viewMode = 'feed';
-  state.bookmarkFolders = [];
-  state.totalBookmarked = 0;
-  state.activeFolderId = null;
   clearComposeFormFields();
   setComposeHeading(false);
   setComposeDraftBar('');
@@ -424,6 +503,7 @@ async function handleLogout() {
   closeBookmarkModal();
   updateViewModeUI();
   renderHeaderAuth();
+  renderSearchDropdown();
   updateDraftBadge();
   if (state.activeModal === 'compose') {
     closeModal();
@@ -439,6 +519,134 @@ async function handleLogout() {
   }
 }
 
+/* ---------- Search History & Hot Tags ---------- */
+function getSearchHistoryKey() {
+  const scope = (state.authenticated && state.user && state.user.id != null)
+    ? String(state.user.id)
+    : 'guest';
+  return `${SEARCH_HISTORY_KEY_PREFIX}${scope}`;
+}
+
+function normalizeSearchHistoryList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+    if (out.length >= SEARCH_HISTORY_MAX) break;
+  }
+  return out;
+}
+
+function readSearchHistory() {
+  const key = getSearchHistoryKey();
+  const storage = getDraftStorage();
+  if (storage) {
+    try {
+      const raw = storage.getItem(key);
+      if (raw == null) return memorySearchHistory.has(key) ? memorySearchHistory.get(key).slice() : [];
+      const parsed = JSON.parse(raw);
+      const list = normalizeSearchHistoryList(parsed);
+      memorySearchHistory.set(key, list.slice());
+      return list;
+    } catch (_) {
+      // Fall back to in-memory history.
+    }
+  }
+  return memorySearchHistory.has(key) ? memorySearchHistory.get(key).slice() : [];
+}
+
+function writeSearchHistory(list) {
+  const key = getSearchHistoryKey();
+  const normalized = normalizeSearchHistoryList(list);
+  memorySearchHistory.set(key, normalized.slice());
+  const storage = getDraftStorage();
+  if (storage) {
+    try {
+      storage.setItem(key, JSON.stringify(normalized));
+    } catch (_) {
+      // Keep in-memory fallback only.
+    }
+  }
+  return normalized;
+}
+
+function recordSearchHistory(rawTerm) {
+  const term = String(rawTerm || '').trim();
+  if (!term) return;
+  const existing = readSearchHistory().filter((item) => item.toLowerCase() !== term.toLowerCase());
+  writeSearchHistory([term, ...existing].slice(0, SEARCH_HISTORY_MAX));
+  if (state.searchDropdownOpen) renderSearchDropdown();
+}
+
+function clearSearchHistory() {
+  const key = getSearchHistoryKey();
+  memorySearchHistory.delete(key);
+  const storage = getDraftStorage();
+  if (storage) {
+    try {
+      storage.removeItem(key);
+    } catch (_) {
+      // Ignore storage errors.
+    }
+  }
+  renderSearchDropdown();
+}
+
+function renderSearchDropdown() {
+  const dropdown = els.searchDropdown || $('search-dropdown');
+  const historySection = els.searchHistorySection || $('search-history-section');
+  const historyList = els.searchHistoryList || $('search-history-list');
+  const hotSection = els.hotTagsSection || $('hot-tags-section');
+  const hotList = els.hotTagsList || $('hot-tags-list');
+  if (!dropdown) return;
+
+  const history = readSearchHistory();
+  const hotTags = Array.isArray(state.hotTags) ? state.hotTags : [];
+
+  if (historySection && historyList) {
+    historySection.hidden = history.length === 0;
+    historyList.innerHTML = history.map((term) =>
+      `<button class="search-history-chip" type="button" data-testid="search-history-item" data-query="${escapeAttr(term)}">${safeText(term)}</button>`
+    ).join('');
+  }
+
+  if (hotSection && hotList) {
+    hotSection.hidden = hotTags.length === 0;
+    const activeLower = state.activeTag.toLowerCase();
+    hotList.innerHTML = hotTags.map((tag) => {
+      const name = typeof tag === 'string' ? tag.trim() : String((tag && tag.name) || '').trim();
+      if (!name) return '';
+      const count = tag && typeof tag === 'object' ? Math.max(0, Number(tag.count) || 0) : 0;
+      const active = Boolean(state.activeTag && name.toLowerCase() === activeLower);
+      const countHtml = count > 0 ? `<span class="hot-tag-count">${count}</span>` : '';
+      return (
+        `<button class="hot-tag-item${active ? ' is-active' : ''}" type="button" data-testid="hot-tag-item" data-tag="${escapeAttr(name)}" aria-pressed="${active}">` +
+        `#${safeText(name)}${countHtml}</button>`
+      );
+    }).join('');
+  }
+
+  const hasContent = history.length > 0 || hotTags.length > 0;
+  dropdown.hidden = !state.searchDropdownOpen || !hasContent;
+}
+
+function openSearchDropdown() {
+  state.searchDropdownOpen = true;
+  renderSearchDropdown();
+}
+
+function closeSearchDropdown() {
+  state.searchDropdownOpen = false;
+  const dropdown = els.searchDropdown || $('search-dropdown');
+  if (dropdown) dropdown.hidden = true;
+}
+
 /* ---------- Search, Sort & Tags ---------- */
 let searchTimer = null;
 
@@ -446,9 +654,12 @@ function updateSearchClear() {
   els.searchClear.hidden = els.searchInput.value.length === 0;
 }
 
-function applySearch(raw) {
+function applySearch(raw, { recordHistory = false, force = false } = {}) {
   const query = String(raw || '').trim();
-  if (query === state.searchQuery) return;
+  if (recordHistory && query) {
+    recordSearchHistory(query);
+  }
+  if (!force && query === state.searchQuery) return;
   state.searchQuery = query;
   loadNotes();
 }
@@ -462,12 +673,29 @@ function clearSearch() {
 }
 
 function renderSortTabs() {
+  const discoverBtn = els.feedDiscoverBtn || $('feed-discover-btn');
+  const followingBtn = els.feedFollowingBtn || $('feed-following-btn');
+  const bookmarksBtn = $('view-bookmarks-btn');
   const latest = $('sort-latest');
   const popular = $('sort-popular');
-  const bookmarksBtn = $('view-bookmarks-btn');
-  const inBookmarks = state.viewMode === 'bookmarks';
+  const inDiscover = state.feed === 'discover';
+  const inFollowing = state.feed === 'following';
+  const inBookmarks = state.feed === 'bookmarks';
   const isLatest = !inBookmarks && state.sort === 'latest';
   const isPopular = !inBookmarks && state.sort === 'popular';
+
+  if (discoverBtn) {
+    discoverBtn.classList.toggle('is-active', inDiscover);
+    discoverBtn.setAttribute('aria-pressed', String(inDiscover));
+  }
+  if (followingBtn) {
+    followingBtn.classList.toggle('is-active', inFollowing);
+    followingBtn.setAttribute('aria-pressed', String(inFollowing));
+  }
+  if (bookmarksBtn) {
+    bookmarksBtn.classList.toggle('is-active', inBookmarks);
+    bookmarksBtn.setAttribute('aria-pressed', String(inBookmarks));
+  }
   if (latest) {
     latest.classList.toggle('is-active', isLatest);
     latest.setAttribute('aria-pressed', String(isLatest));
@@ -476,21 +704,21 @@ function renderSortTabs() {
     popular.classList.toggle('is-active', isPopular);
     popular.setAttribute('aria-pressed', String(isPopular));
   }
-  if (bookmarksBtn) {
-    bookmarksBtn.classList.toggle('is-active', inBookmarks);
-    bookmarksBtn.setAttribute('aria-pressed', String(inBookmarks));
-  }
 }
 
 function updateViewModeUI() {
-  const inBookmarks = state.viewMode === 'bookmarks';
+  const inBookmarks = state.feed === 'bookmarks';
+  state.viewMode = inBookmarks ? 'bookmarks' : 'feed';
+  const sortTabs = els.sortTabs || $('sort-tabs');
+  if (sortTabs) sortTabs.hidden = inBookmarks;
   if (els.bookmarkFolderBar) els.bookmarkFolderBar.hidden = !inBookmarks;
   if (els.tagBar) els.tagBar.hidden = inBookmarks;
   renderSortTabs();
 }
 
 function setSort(sort) {
-  if (state.viewMode === 'bookmarks') {
+  if (state.feed === 'bookmarks') {
+    state.feed = 'discover';
     state.viewMode = 'feed';
     state.sort = sort;
     hideFolderInlineForm();
@@ -505,6 +733,15 @@ function setSort(sort) {
 }
 
 function switchToFeedView() {
+  state.feed = 'discover';
+  state.viewMode = 'feed';
+  hideFolderInlineForm();
+  updateViewModeUI();
+  loadNotes();
+}
+
+function switchToFollowingView() {
+  state.feed = 'following';
   state.viewMode = 'feed';
   hideFolderInlineForm();
   updateViewModeUI();
@@ -516,10 +753,12 @@ async function switchToBookmarksView() {
     state.pendingCompose = false;
     state.pendingDetailNoteId = null;
     state.pendingBookmarkNoteId = null;
+    state.pendingFollowUserId = null;
     state.pendingBookmarksView = true;
     openAuthModal('请先登录后再查看我的收藏');
     return;
   }
+  state.feed = 'bookmarks';
   state.viewMode = 'bookmarks';
   hideFolderInlineForm();
   updateViewModeUI();
@@ -719,28 +958,113 @@ async function loadTags() {
       if (Array.isArray(data.presetTags)) state.presetTags = data.presetTags;
       if (Array.isArray(data.recommendedTags)) state.recommendedTags = data.recommendedTags;
       if (Array.isArray(data.tags)) state.tags = data.tags;
+      if (Array.isArray(data.hotTags)) {
+        state.hotTags = data.hotTags.filter((t) => t && Number(t.count) > 0).slice(0, 10);
+      } else if (Array.isArray(data.tags)) {
+        state.hotTags = data.tags
+          .filter((t) => t && Number(t.count) > 0)
+          .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0) || String(a.name).localeCompare(String(b.name)))
+          .slice(0, 10);
+      }
     }
   } catch (_) {
     // Keep fallback tag lists.
   }
   renderTagBar();
+  if (state.searchDropdownOpen) renderSearchDropdown();
 }
 
-/* ---------- Notes Feed ---------- */
-async function loadNotes() {
-  const seq = ++state.loadSeq;
-  const inBookmarks = state.viewMode === 'bookmarks';
+/* ---------- Notes Feed & Pagination ---------- */
+function renderPagination() {
+  const wrap = els.feedPagination || $('feed-pagination');
+  const loadMoreBtn = els.loadMoreBtn || $('load-more-btn');
+  const endHint = els.feedEndHint || $('feed-end-hint');
+  if (!wrap) return;
+
+  const isGuestFollowing = state.feed === 'following' && !state.authenticated;
+  if (isGuestFollowing || state.notes.length === 0) {
+    wrap.hidden = true;
+    if (loadMoreBtn) loadMoreBtn.hidden = true;
+    if (endHint) endHint.hidden = true;
+    return;
+  }
+
+  wrap.hidden = false;
+  const hasMore = Boolean(state.pagination.hasMore);
+  const loadingMore = Boolean(state.pagination.loadingMore);
+  if (loadMoreBtn) {
+    loadMoreBtn.hidden = !hasMore;
+    loadMoreBtn.disabled = loadingMore;
+    loadMoreBtn.textContent = loadingMore ? '加载中...' : '加载更多';
+  }
+  if (endHint) {
+    endHint.hidden = hasMore || state.notes.length === 0;
+  }
+}
+
+function updateFeedMetaText() {
+  if (!els.feedMeta) return;
+  if (state.feed === 'bookmarks') {
+    const activeFolder = state.activeFolderId !== null
+      ? state.bookmarkFolders.find((f) => Number(f.id) === Number(state.activeFolderId))
+      : null;
+    const scopeLabel = activeFolder ? activeFolder.name : '全部收藏';
+    els.feedMeta.textContent = `${state.total} 篇收藏 · ${scopeLabel}`;
+  } else if (state.feed === 'following') {
+    if (!state.authenticated) {
+      els.feedMeta.textContent = '关注动态';
+    } else {
+      els.feedMeta.textContent = `${state.total} 篇关注动态 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+    }
+  } else {
+    els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+  }
+}
+
+async function loadNotes({ append = false } = {}) {
+  const inBookmarks = state.feed === 'bookmarks';
+  const inFollowing = state.feed === 'following';
+
+  if (inFollowing && !state.authenticated) {
+    state.loadSeq += 1;
+    state.notes = [];
+    state.total = 0;
+    state.followingCount = null;
+    state.pagination = createPaginationState();
+    renderNotes();
+    return;
+  }
+
+  if (append) {
+    if (state.pagination.loadingMore || !state.pagination.hasMore || state.pagination.nextOffset == null) {
+      return;
+    }
+    state.pagination.loadingMore = true;
+    renderPagination();
+  }
+
+  const seq = append ? state.loadSeq : ++state.loadSeq;
+  const offset = append ? Number(state.pagination.nextOffset) || 0 : 0;
+  const limit = state.pagination.limit || FEED_PAGE_SIZE;
   const params = new URLSearchParams();
   let endpoint;
+
   if (inBookmarks) {
     if (state.activeFolderId !== null) params.set('folderId', String(state.activeFolderId));
     if (state.searchQuery) params.set('q', state.searchQuery);
+    if (append) {
+      params.set('limit', String(limit));
+      params.set('offset', String(offset));
+    }
     const qs = params.toString();
     endpoint = qs ? `/api/bookmarks?${qs}` : '/api/bookmarks';
   } else {
     params.set('sort', state.sort);
+    params.set('feed', inFollowing ? 'following' : 'discover');
     if (state.activeTag) params.set('tag', state.activeTag);
     if (state.searchQuery) params.set('q', state.searchQuery);
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
     endpoint = `/api/notes?${params.toString()}`;
   }
 
@@ -748,26 +1072,95 @@ async function loadNotes() {
   try {
     result = await api(endpoint);
   } catch (_) {
-    if (seq === state.loadSeq) renderErrorState(inBookmarks ? '加载收藏失败，请刷新页面重试' : '加载笔记失败，请刷新页面重试');
+    if (seq !== state.loadSeq) return;
+    if (append) {
+      state.pagination.loadingMore = false;
+      renderPagination();
+      showBookmarkToast('加载更多失败，请稍后重试');
+    } else {
+      state.pagination = createPaginationState();
+      renderErrorState(inBookmarks ? '加载收藏失败，请刷新页面重试' : '加载笔记失败，请刷新页面重试');
+    }
     return;
   }
   if (seq !== state.loadSeq) return;
+
   if (!result.ok) {
+    if (append) {
+      state.pagination.loadingMore = false;
+      renderPagination();
+      showBookmarkToast(formatServerError(result.data, '加载更多失败'));
+      return;
+    }
     if (inBookmarks && result.status === 401) {
       state.authenticated = false;
       state.user = null;
+      state.feed = 'discover';
       state.viewMode = 'feed';
       state.pendingBookmarksView = true;
+      state.pagination = createPaginationState();
       renderHeaderAuth();
       updateViewModeUI();
       openAuthModal('请先登录后再查看我的收藏');
       return;
     }
+    if (inFollowing && result.status === 401) {
+      state.authenticated = false;
+      state.user = null;
+      state.notes = [];
+      state.total = 0;
+      state.followingCount = null;
+      state.pagination = createPaginationState();
+      renderHeaderAuth();
+      renderNotes();
+      return;
+    }
+    state.pagination = createPaginationState();
     renderErrorState(result.data && result.data.error ? result.data.error : (inBookmarks ? '加载收藏失败' : '加载笔记失败'));
     return;
   }
-  state.notes = Array.isArray(result.data.notes) ? result.data.notes : [];
-  state.total = typeof result.data.total === 'number' ? result.data.total : state.notes.length;
+
+  const incoming = Array.isArray(result.data.notes) ? result.data.notes : [];
+  const nextTotal = typeof result.data.total === 'number' ? result.data.total : incoming.length;
+  const hasMore = Boolean(result.data.hasMore);
+  const nextOffset = result.data.nextOffset != null ? Number(result.data.nextOffset) : null;
+  if (typeof result.data.followingCount === 'number') {
+    state.followingCount = result.data.followingCount;
+  } else if (!inFollowing) {
+    state.followingCount = null;
+  }
+
+  if (append) {
+    const existingIds = new Set(state.notes.map((n) => String(n.id)));
+    const uniqueNew = incoming.filter((n) => n && !existingIds.has(String(n.id)));
+    state.notes = [...state.notes, ...uniqueNew];
+    state.total = nextTotal;
+    state.pagination = {
+      limit: Number(result.data.limit) || limit,
+      offset,
+      total: nextTotal,
+      hasMore,
+      nextOffset,
+      loadingMore: false,
+    };
+    updateFeedMetaText();
+    if (uniqueNew.length > 0) {
+      appendNotesToMasonry(uniqueNew);
+    }
+    renderPagination();
+    return;
+  }
+
+  state.notes = incoming;
+  state.total = nextTotal;
+  state.pagination = {
+    limit: Number(result.data.limit) || limit,
+    offset: Number(result.data.offset) || 0,
+    total: nextTotal,
+    hasMore,
+    nextOffset,
+    loadingMore: false,
+  };
   renderNotes();
 }
 
@@ -806,12 +1199,39 @@ function distributeMasonryColumns(notes, colCount) {
     columns[minIdx].push(note);
     heights[minIdx] += estimateCardHeight(note);
   });
-  return columns;
+  return { columns, heights };
+}
+
+function appendNotesToMasonry(newNotes) {
+  if (!Array.isArray(newNotes) || newNotes.length === 0) return;
+  const colEls = Array.from(els.notesGrid.querySelectorAll('[data-testid="masonry-col"]'));
+  const colCount = getMasonryColumnCount();
+  const canAppend =
+    colEls.length > 0 &&
+    colEls.length === colCount &&
+    colEls.length === state.lastMasonryCols &&
+    state.masonryColHeights.length === colEls.length &&
+    colEls.every((el) => typeof el.insertAdjacentHTML === 'function');
+
+  if (!canAppend) {
+    renderNotes();
+    return;
+  }
+
+  newNotes.forEach((note) => {
+    let minIdx = 0;
+    for (let i = 1; i < state.masonryColHeights.length; i += 1) {
+      if (state.masonryColHeights[i] < state.masonryColHeights[minIdx]) minIdx = i;
+    }
+    colEls[minIdx].insertAdjacentHTML('beforeend', renderCard(note));
+    state.masonryColHeights[minIdx] += estimateCardHeight(note);
+  });
 }
 
 function renderErrorState(message) {
   els.feedMeta.textContent = '';
   els.notesGrid.classList.add('is-empty');
+  state.masonryColHeights = [];
   els.notesGrid.innerHTML =
     '<div class="empty-state" data-testid="empty-state">' +
     '<div class="empty-mark">ERROR</div>' +
@@ -819,11 +1239,53 @@ function renderErrorState(message) {
     '<p class="empty-desc">请稍后重试。</p>' +
     '<button class="btn btn-outline" type="button" id="reset-filters-btn" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
     '</div>';
-  $('reset-filters-btn').addEventListener('click', resetFilters);
+  const resetBtn = $('reset-filters-btn');
+  if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+  renderPagination();
 }
 
 function renderEmptyState() {
-  if (state.viewMode === 'bookmarks') {
+  if (state.feed === 'following') {
+    if (!state.authenticated) {
+      return (
+        '<div class="empty-state" data-testid="empty-state">' +
+        '<div class="empty-mark">FOLLOWING</div>' +
+        '<h2 class="empty-title">登录后查看你关注的作者动态</h2>' +
+        '<p class="empty-desc">登录后即可浏览已关注作者的最新笔记与热门内容。</p>' +
+        '<button class="btn btn-primary" type="button" id="following-login-btn" data-testid="following-login-btn">登录 / 注册</button>' +
+        '</div>'
+      );
+    }
+    if (state.searchQuery || state.activeTag) {
+      return (
+        '<div class="empty-state" data-testid="empty-state">' +
+        '<div class="empty-mark">NO RESULTS</div>' +
+        '<h2 class="empty-title">未找到匹配的关注动态</h2>' +
+        '<p class="empty-desc">试试调整搜索关键词或标签筛选。</p>' +
+        '<button class="btn btn-outline" type="button" id="reset-filters-btn" data-testid="reset-filters-btn">清除筛选 / 重置搜索</button>' +
+        '</div>'
+      );
+    }
+    if (state.followingCount === 0) {
+      return (
+        '<div class="empty-state" data-testid="empty-state">' +
+        '<div class="empty-mark">FOLLOWING</div>' +
+        '<h2 class="empty-title">还没有关注任何作者</h2>' +
+        '<p class="empty-desc">在笔记卡片或详情页点击作者名，即可访问主页并关注。</p>' +
+        '<button class="btn btn-outline" type="button" id="following-discover-btn" data-testid="following-discover-btn">去发现页看看</button>' +
+        '</div>'
+      );
+    }
+    return (
+      '<div class="empty-state" data-testid="empty-state">' +
+      '<div class="empty-mark">FOLLOWING</div>' +
+      '<h2 class="empty-title">关注的作者暂未发布笔记</h2>' +
+      '<p class="empty-desc">稍后再来看看，或前往发现页浏览更多内容。</p>' +
+      '<button class="btn btn-outline" type="button" id="following-discover-btn" data-testid="following-discover-btn">去发现页看看</button>' +
+      '</div>'
+    );
+  }
+  if (state.feed === 'bookmarks') {
     let title = '还没有收藏的笔记';
     let desc = '发现值得保存的技术笔记时，点击书签图标即可收藏。';
     if (state.searchQuery) {
@@ -935,7 +1397,7 @@ function renderCard(note) {
     `<div class="note-card-tags">${tagsHtml}</div>` +
     '<div class="note-card-footer">' +
     '<div class="card-byline">' +
-    `<span class="card-author">@${safeText(note.authorUsername)}</span>` +
+    `<button class="card-author card-author-btn" type="button" data-testid="card-author-btn" data-author-id="${escapeAttr(note.authorId != null ? note.authorId : '')}" aria-label="查看作者 @${escapeAttr(note.authorUsername)} 的主页">@${safeText(note.authorUsername)}</button>` +
     '<span class="meta-dot" aria-hidden="true">·</span>' +
     `<time class="card-time note-date">${formatTime(note.createdAt)}</time>` +
     '<span class="meta-dot" aria-hidden="true">·</span>' +
@@ -958,41 +1420,52 @@ function renderCard(note) {
 }
 
 function renderNotes() {
-  if (state.viewMode === 'bookmarks') {
-    const activeFolder = state.activeFolderId !== null
-      ? state.bookmarkFolders.find((f) => Number(f.id) === Number(state.activeFolderId))
-      : null;
-    const scopeLabel = activeFolder ? activeFolder.name : '全部收藏';
-    els.feedMeta.textContent = `${state.total} 篇收藏 · ${scopeLabel}`;
-  } else {
-    els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
-  }
+  updateFeedMetaText();
   if (state.notes.length === 0) {
     els.notesGrid.classList.add('is-empty');
     state.lastMasonryCols = 0;
+    state.masonryColHeights = [];
     els.notesGrid.innerHTML = renderEmptyState();
+    const loginBtn = $('following-login-btn');
+    if (loginBtn) {
+      loginBtn.addEventListener('click', () => {
+        state.pendingCompose = false;
+        state.pendingDetailNoteId = null;
+        state.pendingBookmarksView = false;
+        state.pendingBookmarkNoteId = null;
+        state.pendingFollowUserId = null;
+        openAuthModal('请先登录后查看关注动态');
+      });
+    }
+    const discoverBtn = $('following-discover-btn');
+    if (discoverBtn) discoverBtn.addEventListener('click', switchToFeedView);
     const browseBtn = $('browse-all-notes-btn');
     if (browseBtn) browseBtn.addEventListener('click', switchToFeedView);
     const resetBtn = $('reset-filters-btn');
     if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+    renderPagination();
     return;
   }
   els.notesGrid.classList.remove('is-empty');
   const colCount = getMasonryColumnCount();
   state.lastMasonryCols = colCount;
-  const columns = distributeMasonryColumns(state.notes, colCount);
+  const { columns, heights } = distributeMasonryColumns(state.notes, colCount);
+  state.masonryColHeights = heights;
   els.notesGrid.innerHTML = columns.map((colNotes, idx) =>
     `<div class="masonry-col" data-testid="masonry-col" data-masonry-col="${idx}">${colNotes.map(renderCard).join('')}</div>`
   ).join('');
+  renderPagination();
 }
 
 function resetFilters() {
+  state.feed = 'discover';
   state.viewMode = 'feed';
   state.activeFolderId = null;
   state.activeTag = '';
   state.searchQuery = '';
   els.searchInput.value = '';
   hideFolderInlineForm();
+  closeSearchDropdown();
   updateSearchClear();
   updateViewModeUI();
   renderTagBar();
@@ -1372,7 +1845,7 @@ function closeLightbox() {
   state.lightboxOpen = false;
   const modal = els.lightboxModal || $('lightbox-modal');
   if (modal) modal.hidden = true;
-  if (!state.activeModal && state.bookmarkModalNoteId === null) {
+  if (!state.activeModal && state.bookmarkModalNoteId === null && !state.profileModalOpen) {
     document.body.classList.remove('modal-open');
   }
 }
@@ -2151,8 +2624,356 @@ function closeBookmarkModal() {
   const input = $('bookmark-new-folder-input');
   if (input) input.value = '';
   setBookmarkModalError('');
-  if (!state.activeModal) {
+  if (!state.activeModal && !state.profileModalOpen && !state.lightboxOpen) {
     document.body.classList.remove('modal-open');
+  }
+}
+
+/* ---------- Author Profile Modal ---------- */
+function renderProfileTabs() {
+  const isSelf = Boolean(state.profileData && state.profileData.isSelf);
+  const postsBtn = $('profile-tab-posts');
+  const bookmarksBtn = $('profile-tab-bookmarks');
+  const likesBtn = $('profile-tab-likes');
+  if (bookmarksBtn) bookmarksBtn.hidden = !isSelf;
+
+  const tabs = [
+    { el: postsBtn, key: 'posts' },
+    { el: bookmarksBtn, key: 'bookmarks' },
+    { el: likesBtn, key: 'likes' },
+  ];
+  tabs.forEach(({ el, key }) => {
+    if (!el) return;
+    const active = state.profileTab === key;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-selected', String(active));
+  });
+}
+
+function renderProfilePagination() {
+  const wrap = $('profile-pagination');
+  const loadMoreBtn = $('profile-load-more-btn');
+  const endHint = $('profile-end-hint');
+  if (!wrap) return;
+  if (state.profileNotes.length === 0 || state.profileLoading) {
+    wrap.hidden = true;
+    if (loadMoreBtn) loadMoreBtn.hidden = true;
+    if (endHint) endHint.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const hasMore = Boolean(state.profilePagination.hasMore);
+  const loadingMore = Boolean(state.profilePagination.loadingMore);
+  if (loadMoreBtn) {
+    loadMoreBtn.hidden = !hasMore;
+    loadMoreBtn.disabled = loadingMore;
+    loadMoreBtn.textContent = loadingMore ? '加载中...' : '加载更多';
+  }
+  if (endHint) {
+    endHint.hidden = hasMore || state.profileNotes.length === 0;
+  }
+}
+
+function renderProfileHeader() {
+  const errorEl = $('profile-error');
+  const headerEl = $('profile-header');
+  const avatarEl = $('profile-avatar');
+  const usernameEl = $('profile-username');
+  const submetaEl = $('profile-submeta');
+  const followingEl = $('profile-stat-following');
+  const followersEl = $('profile-stat-followers');
+  const likesEl = $('profile-stat-likes');
+  const followBtn = $('profile-follow-btn');
+
+  if (errorEl) {
+    errorEl.textContent = state.profileError || '';
+    errorEl.hidden = !state.profileError;
+  }
+  const profile = state.profileData;
+  if (!profile) {
+    if (headerEl) headerEl.hidden = Boolean(state.profileError);
+    if (avatarEl) avatarEl.textContent = '';
+    if (usernameEl) usernameEl.textContent = state.profileLoading ? '加载中...' : '';
+    if (submetaEl) submetaEl.textContent = '';
+    if (followingEl) followingEl.textContent = '0';
+    if (followersEl) followersEl.textContent = '0';
+    if (likesEl) likesEl.textContent = '0';
+    if (followBtn) followBtn.hidden = true;
+    return;
+  }
+
+  if (headerEl) headerEl.hidden = false;
+  if (avatarEl) {
+    const trimmed = String(profile.username || '').trim();
+    avatarEl.textContent = trimmed ? Array.from(trimmed)[0].toUpperCase() : '?';
+  }
+  if (usernameEl) usernameEl.textContent = `@${profile.username || ''}`;
+  if (submetaEl) {
+    if (profile.bio) {
+      submetaEl.textContent = String(profile.bio);
+    } else {
+      const joined = formatDate(profile.createdAt);
+      submetaEl.textContent = joined ? `加入于 ${joined}` : '';
+    }
+  }
+  const stats = profile.stats || {};
+  if (followingEl) followingEl.textContent = String(Math.max(0, Number(stats.followingCount) || 0));
+  if (followersEl) followersEl.textContent = String(Math.max(0, Number(stats.followerCount) || 0));
+  if (likesEl) likesEl.textContent = String(Math.max(0, Number(stats.likeReceivedCount) || 0));
+
+  if (followBtn) {
+    if (profile.isSelf) {
+      followBtn.hidden = true;
+    } else {
+      const isFollowing = Boolean(profile.isFollowing);
+      followBtn.hidden = false;
+      followBtn.disabled = Boolean(state.profileFollowInFlight);
+      followBtn.classList.toggle('is-following', isFollowing);
+      followBtn.setAttribute('aria-pressed', String(isFollowing));
+      followBtn.textContent = isFollowing ? '已关注' : '关注';
+    }
+  }
+}
+
+function renderProfileNotes() {
+  const listEl = $('profile-notes-list');
+  if (!listEl) return;
+
+  if (state.profileLoading && state.profileNotes.length === 0) {
+    listEl.innerHTML = '<div class="profile-empty" data-testid="profile-loading">加载中...</div>';
+    renderProfilePagination();
+    return;
+  }
+  if (state.profileError && !state.profileData) {
+    listEl.innerHTML = '';
+    renderProfilePagination();
+    return;
+  }
+  if (!Array.isArray(state.profileNotes) || state.profileNotes.length === 0) {
+    const emptyText = state.profileTab === 'bookmarks'
+      ? '暂无收藏笔记'
+      : (state.profileTab === 'likes' ? '暂无点赞笔记' : '暂未发布笔记');
+    listEl.innerHTML = `<div class="profile-empty" data-testid="profile-empty">${safeText(emptyText)}</div>`;
+    renderProfilePagination();
+    return;
+  }
+
+  listEl.innerHTML = state.profileNotes.map((note) => {
+    const images = normalizeNoteImages(note);
+    const thumbHtml = images.length > 0
+      ? `<img class="profile-note-thumb" src="${escapeAttr(images[0].url)}" alt="${escapeAttr(note.title || '')}" loading="lazy">`
+      : '';
+    const summaryRaw = extractPlainSummary(note.summary || note.content || '');
+    const excerptHtml = summaryRaw ? `<p class="profile-note-excerpt">${safeText(summaryRaw)}</p>` : '';
+    const likeCount = Math.max(0, Number(note.likeCount) || 0);
+    const commentCount = normalizeCommentCount(note.commentCount);
+    return (
+      `<button class="profile-note-item" type="button" data-testid="profile-note-item" data-note-id="${escapeAttr(note.id)}">` +
+      '<div class="profile-note-main">' +
+      `<h3 class="profile-note-title">${safeText(note.title || '')}</h3>` +
+      excerptHtml +
+      '<div class="profile-note-meta">' +
+      `<span>@${safeText(note.authorUsername || '')}</span>` +
+      `<span>${safeText(formatDate(note.createdAt))}</span>` +
+      `<span>赞 ${likeCount}</span>` +
+      `<span>评 ${commentCount}</span>` +
+      '</div>' +
+      '</div>' +
+      thumbHtml +
+      '</button>'
+    );
+  }).join('');
+  renderProfilePagination();
+}
+
+function renderProfileModal() {
+  renderProfileHeader();
+  renderProfileTabs();
+  renderProfileNotes();
+}
+
+async function loadProfile({ tab = state.profileTab, append = false } = {}) {
+  const userId = state.profileUserId;
+  if (!userId) return;
+
+  if (append) {
+    if (state.profilePagination.loadingMore || !state.profilePagination.hasMore || state.profilePagination.nextOffset == null) {
+      return;
+    }
+    state.profilePagination.loadingMore = true;
+    renderProfilePagination();
+  }
+
+  const seq = append ? state.profileSeq : ++state.profileSeq;
+  const offset = append ? Number(state.profilePagination.nextOffset) || 0 : 0;
+  const limit = state.profilePagination.limit || FEED_PAGE_SIZE;
+
+  if (!append) {
+    state.profileLoading = true;
+    state.profileError = '';
+    state.profileTab = tab;
+    renderProfileModal();
+  }
+
+  let result;
+  try {
+    result = await api(`/api/users/${encodeURIComponent(userId)}/profile?tab=${encodeURIComponent(tab)}&limit=${limit}&offset=${offset}`);
+  } catch (_) {
+    if (seq !== state.profileSeq) return;
+    if (append) {
+      state.profilePagination.loadingMore = false;
+      renderProfilePagination();
+    } else {
+      state.profileLoading = false;
+      state.profileError = '加载作者主页失败，请稍后重试';
+      renderProfileModal();
+    }
+    return;
+  }
+  if (seq !== state.profileSeq) return;
+
+  if (!result.ok) {
+    if (append) {
+      state.profilePagination.loadingMore = false;
+      renderProfilePagination();
+      return;
+    }
+    state.profileLoading = false;
+    state.profileError = formatServerError(
+      result.data,
+      result.status === 404
+        ? '用户不存在'
+        : (result.status === 403 ? '无权查看该内容' : '加载作者主页失败')
+    );
+    if (result.status === 404) state.profileData = null;
+    renderProfileModal();
+    return;
+  }
+
+  state.profileLoading = false;
+  state.profileError = '';
+  if (result.data.profile) {
+    state.profileData = result.data.profile;
+  }
+  const resolvedTab = result.data.tab || tab;
+  state.profileTab = resolvedTab;
+  const incoming = Array.isArray(result.data.notes) ? result.data.notes : [];
+  if (append) {
+    const existingIds = new Set(state.profileNotes.map((n) => String(n.id)));
+    const uniqueNew = incoming.filter((n) => n && !existingIds.has(String(n.id)));
+    state.profileNotes = [...state.profileNotes, ...uniqueNew];
+  } else {
+    state.profileNotes = incoming;
+  }
+  state.profilePagination = {
+    limit: Number(result.data.limit) || limit,
+    offset: Number(result.data.offset) || offset,
+    total: typeof result.data.total === 'number' ? result.data.total : state.profileNotes.length,
+    hasMore: Boolean(result.data.hasMore),
+    nextOffset: result.data.nextOffset != null ? Number(result.data.nextOffset) : null,
+    loadingMore: false,
+  };
+  renderProfileModal();
+}
+
+async function openProfileModal(userId, options = {}) {
+  const key = String(userId == null ? '' : userId).trim();
+  if (!key) return;
+  const modal = els.profileModal || $('profile-modal');
+  if (!modal) return;
+
+  closeSearchDropdown();
+  const isSameUser = state.profileUserId === key;
+  state.profileUserId = key;
+  state.profileModalOpen = true;
+  state.profileError = '';
+  state.profileMutatedFollow = false;
+  state.profileTab = options.tab || 'posts';
+  if (!isSameUser) {
+    state.profileData = null;
+  }
+  state.profileNotes = [];
+  state.profilePagination = createPaginationState();
+
+  modal.hidden = false;
+  document.body.classList.add('modal-open');
+  await loadProfile({ tab: state.profileTab, append: false });
+}
+
+function closeProfileModal({ refreshFollowing = true } = {}) {
+  const modal = els.profileModal || $('profile-modal');
+  if (modal) modal.hidden = true;
+  const shouldRefresh = refreshFollowing && state.profileMutatedFollow && state.feed === 'following';
+  state.profileModalOpen = false;
+  state.profileFollowInFlight = false;
+  state.profileMutatedFollow = false;
+  state.profileSeq += 1;
+  if (!state.activeModal && state.bookmarkModalNoteId === null && !state.lightboxOpen) {
+    document.body.classList.remove('modal-open');
+  }
+  if (shouldRefresh) {
+    loadNotes();
+  }
+}
+
+async function toggleProfileFollow() {
+  if (!state.profileUserId || !state.profileData || state.profileData.isSelf) return;
+  if (!state.authenticated) {
+    const targetId = state.profileUserId;
+    closeProfileModal({ refreshFollowing: false });
+    state.pendingCompose = false;
+    state.pendingBookmarksView = false;
+    state.pendingBookmarkNoteId = null;
+    state.pendingDetailNoteId = null;
+    state.pendingFollowUserId = targetId;
+    openAuthModal('请先登录后再关注作者');
+    return;
+  }
+  if (state.profileFollowInFlight) return;
+
+  const targetId = String(state.profileUserId);
+  const wasFollowing = Boolean(state.profileData.isFollowing);
+  state.profileFollowInFlight = true;
+  state.profileError = '';
+  renderProfileHeader();
+
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(targetId)}/follow`, {
+      method: wasFollowing ? 'DELETE' : 'POST',
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        state.authenticated = false;
+        state.user = null;
+        renderHeaderAuth();
+        closeProfileModal({ refreshFollowing: false });
+        state.pendingFollowUserId = targetId;
+        openAuthModal('请先登录后再关注作者');
+        return;
+      }
+      state.profileError = formatServerError(result.data, '操作失败，请稍后重试');
+      renderProfileHeader();
+      return;
+    }
+    if (state.profileData && String(state.profileUserId) === targetId) {
+      state.profileData.isFollowing = Boolean(result.data.isFollowing);
+      if (!state.profileData.stats) state.profileData.stats = {};
+      if (typeof result.data.followerCount === 'number') {
+        state.profileData.stats.followerCount = result.data.followerCount;
+      }
+      if (typeof result.data.followingCount === 'number') {
+        state.profileData.stats.followingCount = result.data.followingCount;
+      }
+      state.profileMutatedFollow = true;
+    }
+    if (state.feed === 'following') {
+      loadNotes();
+    }
+  } catch (_) {
+    state.profileError = '网络请求失败，请稍后重试';
+  } finally {
+    state.profileFollowInFlight = false;
+    renderProfileHeader();
   }
 }
 
@@ -2332,21 +3153,36 @@ async function submitAuth(event) {
       ));
       return;
     }
+    const prevUserId = state.user && state.user.id != null ? String(state.user.id) : null;
     state.user = result.data.user || { id: null, username };
     state.authenticated = true;
-    $('auth-password').value = '';
-    setAuthNotice('');
-    setAuthError('');
-    renderHeaderAuth();
-    updateDraftBadge();
+    const nextUserId = state.user && state.user.id != null ? String(state.user.id) : null;
     const shouldCompose = state.pendingCompose;
     const returnDetailId = state.pendingDetailNoteId;
     const shouldOpenBookmarks = state.pendingBookmarksView;
     const pendingBookmarkId = state.pendingBookmarkNoteId;
+    const pendingFollowId = state.pendingFollowUserId;
     state.pendingCompose = false;
     state.pendingDetailNoteId = null;
     state.pendingBookmarksView = false;
     state.pendingBookmarkNoteId = null;
+    state.pendingFollowUserId = null;
+
+    if (prevUserId !== nextUserId) {
+      resetUserScopedState();
+      if (state.feed === 'bookmarks' && !shouldOpenBookmarks) {
+        state.feed = 'discover';
+        state.viewMode = 'feed';
+      }
+      updateViewModeUI();
+    }
+
+    $('auth-password').value = '';
+    setAuthNotice('');
+    setAuthError('');
+    renderHeaderAuth();
+    renderSearchDropdown();
+    updateDraftBadge();
     closeModal();
     if (shouldOpenBookmarks) {
       await switchToBookmarksView();
@@ -2355,6 +3191,7 @@ async function submitAuth(event) {
       if (shouldCompose) openComposeModal();
       else if (returnDetailId) openDetail(returnDetailId);
       if (pendingBookmarkId) await openBookmarkModal(pendingBookmarkId);
+      if (pendingFollowId) await openProfileModal(pendingFollowId);
     }
   } catch (_) {
     setAuthError('网络请求失败，请稍后重试');
@@ -2944,6 +3781,7 @@ async function submitCompose(event) {
       removeSavedDraft();
       setComposeDraftBar('');
       closeModal();
+      state.feed = 'discover';
       state.viewMode = 'feed';
       state.activeFolderId = null;
       state.activeTag = '';
@@ -2954,7 +3792,9 @@ async function submitCompose(event) {
       updateSearchClear();
       updateViewModeUI();
       await Promise.all([loadTags(), loadNotes()]);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
     }
   } catch (_) {
     setComposeFormError('网络请求失败，请稍后重试');
@@ -2993,17 +3833,20 @@ function isEditableTarget(target) {
   return false;
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0) {
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false) {
   if (!event) return null;
   if (event.key === 'Escape') {
     if (lightboxOpen) return 'close-lightbox';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
-    return activeModal ? 'close-modal' : null;
+    if (profileModalOpen) return 'close-profile-modal';
+    if (activeModal) return 'close-modal';
+    if (searchDropdownOpen) return 'close-search-dropdown';
+    return null;
   }
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
     if (isEditableTarget(event.target)) return null;
-    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen)) && Number(detailImageCount) > 1;
+    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen)) && Number(detailImageCount) > 1;
     if (!canFlip) return null;
     return event.key === 'ArrowLeft' ? 'image-prev' : 'image-next';
   }
@@ -3011,7 +3854,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
       return null;
     }
-    if (activeModal || bookmarkModalOpen || lightboxOpen) return null;
+    if (activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
@@ -3035,6 +3878,12 @@ function bindStaticListeners() {
     }
   });
 
+  els.searchInput.addEventListener('focus', () => {
+    openSearchDropdown();
+  });
+  els.searchInput.addEventListener('click', () => {
+    openSearchDropdown();
+  });
   els.searchInput.addEventListener('input', () => {
     updateSearchClear();
     clearTimeout(searchTimer);
@@ -3044,9 +3893,14 @@ function bindStaticListeners() {
     if (e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(searchTimer);
-      applySearch(els.searchInput.value);
-    } else if (e.key === 'Escape' && !state.activeModal) {
-      clearSearch();
+      closeSearchDropdown();
+      applySearch(els.searchInput.value, { recordHistory: true });
+    } else if (e.key === 'Escape' && !state.activeModal && !state.profileModalOpen) {
+      if (state.searchDropdownOpen) {
+        closeSearchDropdown();
+      } else {
+        clearSearch();
+      }
     }
   });
   els.searchClear.addEventListener('click', () => {
@@ -3054,11 +3908,64 @@ function bindStaticListeners() {
     els.searchInput.focus();
   });
 
+  const searchHistoryClear = $('search-history-clear');
+  if (searchHistoryClear) {
+    searchHistoryClear.addEventListener('click', (e) => {
+      e.stopPropagation();
+      clearSearchHistory();
+    });
+  }
+  const searchDropdown = els.searchDropdown || $('search-dropdown');
+  if (searchDropdown) {
+    searchDropdown.addEventListener('click', (e) => {
+      const historyBtn = e.target.closest('[data-testid="search-history-item"]');
+      if (historyBtn) {
+        const query = historyBtn.dataset.query || '';
+        clearTimeout(searchTimer);
+        els.searchInput.value = query;
+        updateSearchClear();
+        recordSearchHistory(query);
+        state.searchQuery = query;
+        closeSearchDropdown();
+        loadNotes();
+        return;
+      }
+      const hotTagBtn = e.target.closest('[data-testid="hot-tag-item"]');
+      if (hotTagBtn) {
+        const tag = hotTagBtn.dataset.tag || '';
+        if (state.feed === 'bookmarks') {
+          state.feed = 'discover';
+          state.viewMode = 'feed';
+          hideFolderInlineForm();
+          updateViewModeUI();
+        }
+        state.activeTag = tag;
+        renderTagBar();
+        renderSearchDropdown();
+        closeSearchDropdown();
+        loadNotes();
+      }
+    });
+  }
+  document.addEventListener('click', (e) => {
+    if (!state.searchDropdownOpen) return;
+    if (e.target && typeof e.target.closest === 'function' && e.target.closest('.search-wrap')) return;
+    closeSearchDropdown();
+  });
+
+  const feedDiscoverBtn = els.feedDiscoverBtn || $('feed-discover-btn');
+  if (feedDiscoverBtn) feedDiscoverBtn.addEventListener('click', switchToFeedView);
+  const feedFollowingBtn = els.feedFollowingBtn || $('feed-following-btn');
+  if (feedFollowingBtn) feedFollowingBtn.addEventListener('click', switchToFollowingView);
   $('sort-latest').addEventListener('click', () => setSort('latest'));
   $('sort-popular').addEventListener('click', () => setSort('popular'));
   const viewBookmarksBtn = $('view-bookmarks-btn');
   if (viewBookmarksBtn) {
     viewBookmarksBtn.addEventListener('click', switchToBookmarksView);
+  }
+  const loadMoreBtn = els.loadMoreBtn || $('load-more-btn');
+  if (loadMoreBtn) {
+    loadMoreBtn.addEventListener('click', () => loadNotes({ append: true }));
   }
 
   if (els.bookmarkFolderChips) {
@@ -3105,10 +4012,24 @@ function bindStaticListeners() {
     const tag = chip.dataset.tag || '';
     state.activeTag = (tag && state.activeTag.toLowerCase() !== tag.toLowerCase()) ? tag : '';
     renderTagBar();
+    if (state.searchDropdownOpen) renderSearchDropdown();
     loadNotes();
   });
 
   els.notesGrid.addEventListener('click', (e) => {
+    const authorBtn = e.target.closest('.card-author-btn');
+    if (authorBtn) {
+      e.stopPropagation();
+      const authorId = authorBtn.dataset.authorId || '';
+      if (authorId) {
+        openProfileModal(authorId);
+      } else {
+        const card = authorBtn.closest('[data-note-id]');
+        const note = card ? getNoteById(card.dataset.noteId) : null;
+        if (note && note.authorId != null) openProfileModal(note.authorId);
+      }
+      return;
+    }
     const likeBtn = e.target.closest('.like-btn');
     if (likeBtn) {
       e.stopPropagation();
@@ -3135,7 +4056,7 @@ function bindStaticListeners() {
   });
   els.notesGrid.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
+    if (e.target.closest('.card-author-btn') || e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
     const card = e.target.closest('[data-testid="note-card"]');
     if (card && e.target === card) {
       e.preventDefault();
@@ -3150,6 +4071,15 @@ function bindStaticListeners() {
     });
   });
   $('detail-close-btn').addEventListener('click', closeModal);
+  const detailAuthorBtn = $('detail-author');
+  if (detailAuthorBtn) {
+    detailAuthorBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.detailNote && state.detailNote.authorId != null) {
+        openProfileModal(state.detailNote.authorId);
+      }
+    });
+  }
   const detailEditBtn = $('detail-edit-btn');
   if (detailEditBtn) {
     detailEditBtn.addEventListener('click', () => {
@@ -3414,18 +4344,68 @@ function bindStaticListeners() {
     });
   }
 
+  const profileModal = els.profileModal || $('profile-modal');
+  if (profileModal) {
+    profileModal.addEventListener('click', (e) => {
+      if (e.target === profileModal) closeProfileModal();
+    });
+  }
+  const profileCloseBtn = $('profile-close-btn');
+  if (profileCloseBtn) profileCloseBtn.addEventListener('click', () => closeProfileModal());
+  const profileFollowBtn = $('profile-follow-btn');
+  if (profileFollowBtn) profileFollowBtn.addEventListener('click', toggleProfileFollow);
+  ['profile-tab-posts', 'profile-tab-bookmarks', 'profile-tab-likes'].forEach((tabId) => {
+    const tabBtn = $(tabId);
+    if (!tabBtn) return;
+    tabBtn.addEventListener('click', () => {
+      const nextTab = tabBtn.dataset.tab || 'posts';
+      if (nextTab === 'bookmarks' && !(state.profileData && state.profileData.isSelf)) return;
+      if (state.profileTab === nextTab) return;
+      loadProfile({ tab: nextTab, append: false });
+    });
+  });
+  const profileNotesList = $('profile-notes-list');
+  if (profileNotesList) {
+    profileNotesList.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-testid="profile-note-item"]');
+      if (!item) return;
+      const noteId = item.dataset.noteId;
+      if (!noteId) return;
+      closeProfileModal({ refreshFollowing: false });
+      openDetail(noteId);
+    });
+  }
+  const profileLoadMoreBtn = $('profile-load-more-btn');
+  if (profileLoadMoreBtn) {
+    profileLoadMoreBtn.addEventListener('click', () => loadProfile({ tab: state.profileTab, append: true }));
+  }
+
   document.addEventListener('keydown', (e) => {
     const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
-    const action = resolveGlobalKeyAction(e, state.activeModal, bookmarkModalOpen, state.lightboxOpen, state.detailImages.length);
+    const action = resolveGlobalKeyAction(
+      e,
+      state.activeModal,
+      bookmarkModalOpen,
+      state.lightboxOpen,
+      state.detailImages.length,
+      state.profileModalOpen,
+      state.searchDropdownOpen
+    );
     if (action === 'close-lightbox') {
       e.preventDefault();
       closeLightbox();
     } else if (action === 'close-bookmark-modal') {
       e.preventDefault();
       closeBookmarkModal();
+    } else if (action === 'close-profile-modal') {
+      e.preventDefault();
+      closeProfileModal();
     } else if (action === 'close-modal') {
       e.preventDefault();
       closeModal();
+    } else if (action === 'close-search-dropdown') {
+      e.preventDefault();
+      closeSearchDropdown();
     } else if (action === 'image-prev') {
       e.preventDefault();
       setDetailImageIndex(state.detailImageIndex - 1);
