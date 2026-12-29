@@ -8,10 +8,21 @@ const SEARCH_HISTORY_MAX = 10;
 const FEED_PAGE_SIZE = 20;
 const MAX_NOTE_IMAGES = 9;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const NOTIF_PAGE_SIZE = 20;
+const NOTIF_POLL_INTERVAL_MS = 60000;
+const NOTIF_HIGHLIGHT_DURATION_MS = 2400;
+const NOTIF_TYPE_LABELS = {
+  note_like: '点赞',
+  note_bookmark: '收藏',
+  comment: '评论',
+  reply: '回复',
+  follow: '关注',
+};
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
 const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
 const memorySearchHistory = new Map();
+let notifHighlightTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -94,10 +105,38 @@ const state = {
   profileSeq: 0,
   profileFollowInFlight: false,
   profileMutatedFollow: false,
+  notifUnreadCount: 0,
+  notifItems: [],
+  notifFilter: 'all',
+  notifTotal: 0,
+  notifHasMore: false,
+  notifOffset: 0,
+  notifLimit: NOTIF_PAGE_SIZE,
+  notifLoading: false,
+  notifLoadingMore: false,
+  notifError: '',
+  notifSeq: 0,
+  notifUnreadSeq: 0,
+  notifInFlightRead: new Set(),
+  notifReadAllInFlight: false,
+  notifPollTimer: null,
+  pendingHighlightCommentId: null,
 };
 
 const els = {
   authArea: $('auth-area'),
+  openNotificationsBtn: $('open-notifications-btn'),
+  notifUnreadDot: $('notif-unread-dot'),
+  notifUnreadCount: $('notif-unread-count'),
+  notificationsModal: $('notifications-modal'),
+  notifFilterAll: $('notif-filter-all'),
+  notifFilterUnread: $('notif-filter-unread'),
+  notifReadAllBtn: $('notif-read-all-btn'),
+  notificationsError: $('notifications-error'),
+  notificationsList: $('notifications-list'),
+  notificationsPagination: $('notifications-pagination'),
+  notifLoadMoreBtn: $('notif-load-more-btn'),
+  notifEndHint: $('notif-end-hint'),
   searchInput: $('search-input'),
   searchClear: $('search-clear'),
   searchDropdown: $('search-dropdown'),
@@ -447,6 +486,13 @@ async function loadAuth() {
   }
   renderHeaderAuth();
   updateDraftBadge();
+  if (state.authenticated && state.user) {
+    renderNotificationsBadge();
+    startNotifPolling();
+    await loadUnreadCount();
+  } else {
+    resetNotificationsState();
+  }
 }
 
 function resetUserScopedState() {
@@ -469,6 +515,7 @@ function resetUserScopedState() {
   state.profileMutatedFollow = false;
   const profileModal = els.profileModal || $('profile-modal');
   if (profileModal) profileModal.hidden = true;
+  resetNotificationsState();
   closeSearchDropdown();
 }
 
@@ -1474,18 +1521,22 @@ function resetFilters() {
 
 /* ---------- Modal Shell ---------- */
 function openModal(name) {
-  ['detail', 'auth', 'compose'].forEach((key) => {
-    $(`${key}-modal`).hidden = key !== name;
+  ['detail', 'auth', 'compose', 'notifications'].forEach((key) => {
+    const modal = $(`${key}-modal`);
+    if (modal) modal.hidden = key !== name;
   });
   state.activeModal = name;
   document.body.classList.add('modal-open');
+  syncNotificationEntryExpanded();
 }
 
 function closeModal() {
-  ['detail', 'auth', 'compose'].forEach((key) => {
-    $(`${key}-modal`).hidden = true;
+  ['detail', 'auth', 'compose', 'notifications'].forEach((key) => {
+    const modal = $(`${key}-modal`);
+    if (modal) modal.hidden = true;
   });
   state.activeModal = null;
+  syncNotificationEntryExpanded();
   state.detailNote = null;
   state.detailImages = [];
   state.detailImageIndex = 0;
@@ -2123,6 +2174,7 @@ async function loadComments(noteId) {
     applyCommentCountToViews(key, result.data.commentCount);
   }
   renderComments();
+  highlightPendingComment();
 }
 
 function startReply(commentId) {
@@ -3088,6 +3140,474 @@ async function saveBookmarkFolders(explicitFolderIds = null) {
   }
 }
 
+/* ---------- Notifications ---------- */
+function syncNotificationEntryExpanded() {
+  const btn = els.openNotificationsBtn || $('open-notifications-btn');
+  if (!btn) return;
+  const expanded = Boolean(state.authenticated && state.user && state.activeModal === 'notifications');
+  btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+}
+
+function setNotifUnreadCount(value) {
+  const num = Number(value);
+  state.notifUnreadCount = Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  renderNotificationsBadge();
+}
+
+function renderNotificationsBadge() {
+  const btn = els.openNotificationsBtn || $('open-notifications-btn');
+  const dot = els.notifUnreadDot || $('notif-unread-dot');
+  const countEl = els.notifUnreadCount || $('notif-unread-count');
+  const readAllBtn = els.notifReadAllBtn || $('notif-read-all-btn');
+  const isAuthed = Boolean(state.authenticated && state.user);
+  const unread = Math.max(0, Number(state.notifUnreadCount) || 0);
+
+  if (!isAuthed) {
+    if (btn) {
+      btn.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    if (dot) dot.hidden = true;
+    if (countEl) {
+      countEl.hidden = true;
+      countEl.textContent = '0';
+    }
+    if (readAllBtn) readAllBtn.disabled = true;
+    return;
+  }
+
+  if (btn) btn.hidden = false;
+  syncNotificationEntryExpanded();
+  if (unread > 0) {
+    if (dot) dot.hidden = false;
+    if (countEl) {
+      countEl.hidden = false;
+      countEl.textContent = unread > 99 ? '99+' : String(unread);
+    }
+  } else {
+    if (dot) dot.hidden = true;
+    if (countEl) {
+      countEl.hidden = true;
+      countEl.textContent = '0';
+    }
+  }
+  if (readAllBtn) {
+    readAllBtn.disabled = unread <= 0 || state.notifReadAllInFlight;
+  }
+}
+
+function stopNotifPolling() {
+  if (state.notifPollTimer != null) {
+    if (typeof clearInterval === 'function') clearInterval(state.notifPollTimer);
+    state.notifPollTimer = null;
+  }
+}
+
+function startNotifPolling() {
+  stopNotifPolling();
+  if (!state.authenticated || !state.user) return;
+  if (typeof setInterval !== 'function') return;
+  state.notifPollTimer = setInterval(() => {
+    if (!state.authenticated || !state.user) {
+      stopNotifPolling();
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    loadUnreadCount();
+  }, NOTIF_POLL_INTERVAL_MS);
+}
+
+function resetNotificationsState() {
+  stopNotifPolling();
+  if (notifHighlightTimer != null) {
+    clearTimeout(notifHighlightTimer);
+    notifHighlightTimer = null;
+  }
+  state.notifSeq += 1;
+  state.notifUnreadSeq += 1;
+  state.notifUnreadCount = 0;
+  state.notifItems = [];
+  state.notifFilter = 'all';
+  state.notifTotal = 0;
+  state.notifHasMore = false;
+  state.notifOffset = 0;
+  state.notifLoading = false;
+  state.notifLoadingMore = false;
+  state.notifError = '';
+  state.notifInFlightRead.clear();
+  state.notifReadAllInFlight = false;
+  state.pendingHighlightCommentId = null;
+
+  const modal = els.notificationsModal || $('notifications-modal');
+  if (modal) modal.hidden = true;
+  if (state.activeModal === 'notifications') {
+    state.activeModal = null;
+    if (!state.profileModalOpen && state.bookmarkModalNoteId === null && !state.lightboxOpen) {
+      document.body.classList.remove('modal-open');
+    }
+  }
+  renderNotificationsBadge();
+  renderNotifications();
+}
+
+function handleNotifUnauthorized() {
+  state.authenticated = false;
+  state.user = null;
+  resetUserScopedState();
+  renderHeaderAuth();
+  renderSearchDropdown();
+  updateDraftBadge();
+}
+
+async function loadUnreadCount() {
+  if (!state.authenticated || !state.user) return;
+  const seq = ++state.notifUnreadSeq;
+  try {
+    const result = await api('/api/notifications/unread-count');
+    if (seq !== state.notifUnreadSeq || !state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (result.ok) {
+      setNotifUnreadCount(result.data.unreadCount);
+    }
+  } catch (_) {
+    // Keep last known count on transient network failures.
+  }
+}
+
+function renderNotifications() {
+  const filterAll = els.notifFilterAll || $('notif-filter-all');
+  const filterUnread = els.notifFilterUnread || $('notif-filter-unread');
+  const errorEl = els.notificationsError || $('notifications-error');
+  const listEl = els.notificationsList || $('notifications-list');
+  const paginationEl = els.notificationsPagination || $('notifications-pagination');
+  const loadMoreBtn = els.notifLoadMoreBtn || $('notif-load-more-btn');
+  const endHint = els.notifEndHint || $('notif-end-hint');
+
+  const isUnreadTab = state.notifFilter === 'unread';
+  if (filterAll) {
+    filterAll.classList.toggle('is-active', !isUnreadTab);
+    filterAll.setAttribute('aria-selected', !isUnreadTab ? 'true' : 'false');
+  }
+  if (filterUnread) {
+    filterUnread.classList.toggle('is-active', isUnreadTab);
+    filterUnread.setAttribute('aria-selected', isUnreadTab ? 'true' : 'false');
+  }
+
+  if (errorEl) {
+    errorEl.textContent = state.notifError || '';
+    errorEl.hidden = !state.notifError;
+  }
+
+  renderNotificationsBadge();
+  if (!listEl) return;
+
+  if (state.notifLoading && state.notifItems.length === 0) {
+    listEl.innerHTML = '<div class="notifications-empty" data-testid="notifications-loading">加载消息中...</div>';
+    if (paginationEl) paginationEl.hidden = true;
+    return;
+  }
+
+  if (!state.notifLoading && state.notifItems.length === 0 && !state.notifError) {
+    const emptyText = isUnreadTab ? '暂无未读消息' : '暂无消息通知';
+    listEl.innerHTML = `<div class="notifications-empty" data-testid="notifications-empty">${emptyText}</div>`;
+    if (paginationEl) paginationEl.hidden = true;
+    return;
+  }
+
+  listEl.innerHTML = state.notifItems.map((item) => {
+    const id = String(item.id);
+    const isRead = Boolean(item.isRead);
+    const inFlight = state.notifInFlightRead.has(id);
+    const typeLabel = NOTIF_TYPE_LABELS[item.type] || '通知';
+    const message = safeText(item.message || '');
+    const excerptText = item.commentExcerpt ? String(item.commentExcerpt).trim() : '';
+    const excerptHtml = excerptText
+      ? `<div class="notif-excerpt">${safeText(excerptText)}</div>`
+      : '';
+    const timeText = safeText(formatTime(item.updatedAt || item.createdAt));
+    const markReadBtn = !isRead
+      ? `<button class="notif-mark-read-btn" type="button" data-testid="notif-mark-read-btn" data-notif-id="${escapeAttr(id)}"${inFlight ? ' disabled' : ''}>${inFlight ? '处理中...' : '标为已读'}</button>`
+      : '';
+
+    return (
+      `<div class="notif-item ${isRead ? 'is-read' : 'is-unread'}" data-testid="notif-item" data-notif-id="${escapeAttr(id)}">` +
+      `<button class="notif-item-target" type="button" data-testid="notif-item-target" data-notif-id="${escapeAttr(id)}">` +
+      '<div class="notif-item-head">' +
+      '<span class="notif-item-dot" aria-hidden="true"></span>' +
+      `<span class="notif-type-label">${safeText(typeLabel)}</span>` +
+      `<time class="notif-time">${timeText}</time>` +
+      '</div>' +
+      `<div class="notif-message">${message}</div>` +
+      excerptHtml +
+      '</button>' +
+      markReadBtn +
+      '</div>'
+    );
+  }).join('');
+
+  if (paginationEl) {
+    if (state.notifItems.length > 0) {
+      paginationEl.hidden = false;
+      if (loadMoreBtn) {
+        loadMoreBtn.hidden = !state.notifHasMore;
+        loadMoreBtn.disabled = state.notifLoadingMore;
+        loadMoreBtn.textContent = state.notifLoadingMore ? '加载中...' : '加载更多';
+      }
+      if (endHint) {
+        endHint.hidden = state.notifHasMore;
+      }
+    } else {
+      paginationEl.hidden = true;
+    }
+  }
+}
+
+async function loadNotifications({ reset = true, filter = state.notifFilter } = {}) {
+  if (!state.authenticated || !state.user) return;
+  const nextFilter = filter === 'unread' ? 'unread' : 'all';
+  if (reset) {
+    state.notifFilter = nextFilter;
+    state.notifOffset = 0;
+    state.notifLoading = true;
+    state.notifLoadingMore = false;
+    state.notifError = '';
+  } else {
+    if (state.notifLoading || state.notifLoadingMore || !state.notifHasMore) return;
+    state.notifLoadingMore = true;
+    state.notifError = '';
+  }
+
+  const offset = reset ? 0 : state.notifOffset;
+  const seq = ++state.notifSeq;
+  renderNotifications();
+
+  const params = new URLSearchParams({
+    filter: state.notifFilter,
+    limit: String(state.notifLimit),
+    offset: String(offset),
+  });
+
+  let result;
+  try {
+    result = await api(`/api/notifications?${params.toString()}`);
+  } catch (_) {
+    if (seq !== state.notifSeq || !state.authenticated || !state.user) return;
+    state.notifLoading = false;
+    state.notifLoadingMore = false;
+    state.notifError = '加载消息失败，请稍后重试';
+    renderNotifications();
+    return;
+  }
+
+  if (seq !== state.notifSeq || !state.authenticated || !state.user) return;
+  if (result.status === 401) {
+    handleNotifUnauthorized();
+    return;
+  }
+  if (!result.ok) {
+    state.notifLoading = false;
+    state.notifLoadingMore = false;
+    state.notifError = formatServerError(result.data, '加载消息失败，请稍后重试');
+    renderNotifications();
+    return;
+  }
+
+  const incoming = Array.isArray(result.data.notifications) ? result.data.notifications : [];
+  if (reset) {
+    state.notifItems = incoming;
+  } else {
+    const seen = new Set(state.notifItems.map((n) => String(n.id)));
+    incoming.forEach((item) => {
+      const idKey = String(item.id);
+      if (!seen.has(idKey)) {
+        seen.add(idKey);
+        state.notifItems.push(item);
+      }
+    });
+  }
+
+  state.notifOffset = offset + incoming.length;
+  state.notifTotal = Math.max(0, Number(result.data.total) || 0);
+  state.notifHasMore = Boolean(result.data.hasMore);
+  state.notifLoading = false;
+  state.notifLoadingMore = false;
+  state.notifError = '';
+  if (result.data.unreadCount !== undefined) {
+    setNotifUnreadCount(result.data.unreadCount);
+  }
+  renderNotifications();
+}
+
+function openNotificationsModal() {
+  if (!state.authenticated || !state.user) {
+    renderNotificationsBadge();
+    return;
+  }
+  closeSearchDropdown();
+  if (state.profileModalOpen) {
+    closeProfileModal({ refreshFollowing: false });
+  }
+  openModal('notifications');
+  loadNotifications({ reset: true, filter: state.notifFilter });
+}
+
+async function markNotificationRead(id) {
+  const key = String(id == null ? '' : id);
+  if (!state.authenticated || !state.user || !key) return;
+  if (state.notifInFlightRead.has(key)) return;
+  const item = state.notifItems.find((n) => String(n.id) === key);
+  if (item && item.isRead) return;
+
+  state.notifInFlightRead.add(key);
+  if (state.activeModal === 'notifications') renderNotifications();
+
+  try {
+    const result = await api(`/api/notifications/${encodeURIComponent(key)}/read`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.notifError = formatServerError(result.data, '标记已读失败，请稍后重试');
+      return;
+    }
+    const target = state.notifItems.find((n) => String(n.id) === key);
+    if (target) target.isRead = true;
+    if (result.data.unreadCount !== undefined) {
+      setNotifUnreadCount(result.data.unreadCount);
+    } else {
+      setNotifUnreadCount(state.notifUnreadCount - 1);
+    }
+    if (state.notifFilter === 'unread') {
+      state.notifItems = state.notifItems.filter((n) => String(n.id) !== key);
+      state.notifTotal = Math.max(0, state.notifTotal - 1);
+      state.notifOffset = Math.max(0, state.notifOffset - 1);
+    }
+    state.notifError = '';
+  } catch (_) {
+    if (state.authenticated && state.user) {
+      state.notifError = '网络请求失败，请稍后重试';
+    }
+  } finally {
+    state.notifInFlightRead.delete(key);
+    if (state.authenticated && state.user) {
+      renderNotifications();
+      renderNotificationsBadge();
+    }
+  }
+}
+
+async function markAllNotificationsRead() {
+  if (!state.authenticated || !state.user) return;
+  if (state.notifReadAllInFlight || state.notifUnreadCount <= 0) return;
+
+  state.notifReadAllInFlight = true;
+  state.notifError = '';
+  renderNotificationsBadge();
+
+  try {
+    const result = await api('/api/notifications/read-all', {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.notifError = formatServerError(result.data, '全部已读失败，请稍后重试');
+      return;
+    }
+    state.notifItems = state.notifItems.map((item) => ({ ...item, isRead: true }));
+    setNotifUnreadCount(result.data.unreadCount !== undefined ? result.data.unreadCount : 0);
+    if (state.notifFilter === 'unread') {
+      state.notifItems = [];
+      state.notifTotal = 0;
+      state.notifHasMore = false;
+      state.notifOffset = 0;
+    }
+    state.notifError = '';
+  } catch (_) {
+    if (state.authenticated && state.user) {
+      state.notifError = '网络请求失败，请稍后重试';
+    }
+  } finally {
+    state.notifReadAllInFlight = false;
+    if (state.authenticated && state.user) {
+      renderNotifications();
+      renderNotificationsBadge();
+    }
+  }
+}
+
+function highlightPendingComment() {
+  if (!state.pendingHighlightCommentId) return;
+  const targetId = String(state.pendingHighlightCommentId);
+  state.pendingHighlightCommentId = null;
+
+  const listEl = $('comments-list');
+  const items = listEl && typeof listEl.querySelectorAll === 'function'
+    ? listEl.querySelectorAll('[data-testid="comment-item"]')
+    : [];
+  const targetEl = Array.from(items).find(
+    (el) => (el.getAttribute && el.getAttribute('data-comment-id') === targetId)
+      || (el.dataset && String(el.dataset.commentId) === targetId)
+  );
+
+  if (targetEl) {
+    if (targetEl.classList && typeof targetEl.classList.add === 'function') {
+      targetEl.classList.add('is-highlighted');
+    }
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ block: 'center' });
+    }
+    if (notifHighlightTimer != null) clearTimeout(notifHighlightTimer);
+    notifHighlightTimer = setTimeout(() => {
+      if (targetEl.classList && typeof targetEl.classList.remove === 'function') {
+        targetEl.classList.remove('is-highlighted');
+      }
+      notifHighlightTimer = null;
+    }, NOTIF_HIGHLIGHT_DURATION_MS);
+    return;
+  }
+
+  const commentsCol = $('detail-comments-col');
+  if (commentsCol && typeof commentsCol.scrollIntoView === 'function') {
+    commentsCol.scrollIntoView({ block: 'start' });
+  }
+}
+
+function navigateFromNotification(item) {
+  if (!item) return;
+  if (!item.isRead) {
+    markNotificationRead(item.id);
+  }
+  closeModal();
+  if (item.type === 'follow') {
+    const actorId = item.actor && item.actor.id != null ? item.actor.id : null;
+    if (actorId != null) {
+      openProfileModal(actorId);
+    }
+    return;
+  }
+  if ((item.type === 'comment' || item.type === 'reply') && item.noteId != null) {
+    state.pendingHighlightCommentId = item.commentId != null ? String(item.commentId) : null;
+    openDetail(item.noteId);
+    return;
+  }
+  if ((item.type === 'note_like' || item.type === 'note_bookmark') && item.noteId != null) {
+    openDetail(item.noteId);
+  }
+}
+
 /* ---------- Auth Modal ---------- */
 function setAuthError(message) {
   const el = $('auth-error');
@@ -3168,8 +3688,8 @@ async function submitAuth(event) {
     state.pendingBookmarkNoteId = null;
     state.pendingFollowUserId = null;
 
+    resetUserScopedState();
     if (prevUserId !== nextUserId) {
-      resetUserScopedState();
       if (state.feed === 'bookmarks' && !shouldOpenBookmarks) {
         state.feed = 'discover';
         state.viewMode = 'feed';
@@ -3181,6 +3701,9 @@ async function submitAuth(event) {
     setAuthNotice('');
     setAuthError('');
     renderHeaderAuth();
+    renderNotificationsBadge();
+    startNotifPolling();
+    loadUnreadCount();
     renderSearchDropdown();
     updateDraftBadge();
     closeModal();
@@ -4064,11 +4587,70 @@ function bindStaticListeners() {
     }
   });
 
-  ['detail', 'auth', 'compose'].forEach((name) => {
+  ['detail', 'auth', 'compose', 'notifications'].forEach((name) => {
     const overlay = $(`${name}-modal`);
+    if (!overlay) return;
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) closeModal();
     });
+  });
+
+  const openNotificationsBtn = els.openNotificationsBtn || $('open-notifications-btn');
+  if (openNotificationsBtn) {
+    openNotificationsBtn.addEventListener('click', openNotificationsModal);
+  }
+  const notificationsCloseBtn = $('notifications-close-btn');
+  if (notificationsCloseBtn) {
+    notificationsCloseBtn.addEventListener('click', closeModal);
+  }
+  const notifFilterAll = els.notifFilterAll || $('notif-filter-all');
+  if (notifFilterAll) {
+    notifFilterAll.addEventListener('click', () => {
+      if (state.notifFilter === 'all' && !state.notifLoading) return;
+      loadNotifications({ reset: true, filter: 'all' });
+    });
+  }
+  const notifFilterUnread = els.notifFilterUnread || $('notif-filter-unread');
+  if (notifFilterUnread) {
+    notifFilterUnread.addEventListener('click', () => {
+      if (state.notifFilter === 'unread' && !state.notifLoading) return;
+      loadNotifications({ reset: true, filter: 'unread' });
+    });
+  }
+  const notifReadAllBtn = els.notifReadAllBtn || $('notif-read-all-btn');
+  if (notifReadAllBtn) {
+    notifReadAllBtn.addEventListener('click', markAllNotificationsRead);
+  }
+  const notifLoadMoreBtn = els.notifLoadMoreBtn || $('notif-load-more-btn');
+  if (notifLoadMoreBtn) {
+    notifLoadMoreBtn.addEventListener('click', () => loadNotifications({ reset: false }));
+  }
+  const notificationsList = els.notificationsList || $('notifications-list');
+  if (notificationsList) {
+    notificationsList.addEventListener('click', (e) => {
+      const markReadBtn = e.target.closest('[data-testid="notif-mark-read-btn"]');
+      if (markReadBtn) {
+        e.stopPropagation();
+        markNotificationRead(markReadBtn.dataset.notifId);
+        return;
+      }
+      const targetBtn = e.target.closest('[data-testid="notif-item-target"]');
+      if (targetBtn) {
+        const notifId = String(targetBtn.dataset.notifId || '');
+        const item = state.notifItems.find((n) => String(n.id) === notifId);
+        if (item) navigateFromNotification(item);
+      }
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', () => {
+      if (state.authenticated && state.user) loadUnreadCount();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.authenticated && state.user) {
+      loadUnreadCount();
+    }
   });
   $('detail-close-btn').addEventListener('click', closeModal);
   const detailAuthorBtn = $('detail-author');

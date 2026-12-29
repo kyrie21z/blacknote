@@ -134,6 +134,53 @@ function formatBookmarkFolder(row, noteCount = row.note_count ?? 0) {
   };
 }
 
+function truncateExcerpt(text, maxLength = 80) {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return null;
+  const chars = Array.from(normalized);
+  if (chars.length <= maxLength) return normalized;
+  return `${chars.slice(0, maxLength - 1).join('')}…`;
+}
+
+function buildNotificationMessage(row) {
+  const username = row.actor_username || '用户';
+  const noteTitle = row.note_title || '';
+  switch (row.type) {
+    case 'note_like':
+      return row.actor_count > 1
+        ? `${username} 等 ${row.actor_count} 人点赞了你的笔记《${noteTitle}》`
+        : `${username} 点赞了你的笔记《${noteTitle}》`;
+    case 'note_bookmark':
+      return `${username} 收藏了你的笔记《${noteTitle}》`;
+    case 'comment':
+      return `${username} 评论了你的笔记《${noteTitle}》`;
+    case 'reply':
+      return `${username} 回复了你的评论`;
+    case 'follow':
+      return `${username} 关注了你`;
+    default:
+      return `${username} 有新的互动`;
+  }
+}
+
+function formatNotification(row) {
+  return {
+    id: row.id,
+    type: row.type,
+    actor: { id: row.actor_id, username: row.actor_username },
+    actorCount: row.actor_count,
+    noteId: row.note_id ?? null,
+    noteTitle: row.note_title ?? null,
+    commentId: row.comment_id ?? null,
+    commentRootId: row.comment_root_id ?? null,
+    commentExcerpt: row.comment_content ? truncateExcerpt(row.comment_content, 80) : null,
+    message: buildNotificationMessage(row),
+    isRead: row.is_read === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function formatImage(row) {
   return {
     id: row.id,
@@ -467,6 +514,142 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const selectImageFilesByNote = db.prepare(
     'SELECT filename, is_seed FROM note_images WHERE note_id = ?'
   );
+
+  const selectLoggedInNoteLikers = db.prepare(
+    `SELECT u.id, u.username, nl.created_at
+     FROM note_likes nl
+     JOIN users u ON nl.actor_key = 'user:' || u.id
+     WHERE nl.note_id = ? AND u.id != ?
+     ORDER BY nl.created_at DESC, u.id DESC`
+  );
+  const upsertNoteLikeNotification = db.prepare(
+    `INSERT INTO notifications (
+       recipient_id, type, actor_id, actor_username, actor_count,
+       note_id, comment_id, is_read, created_at, updated_at
+     ) VALUES (?, 'note_like', ?, ?, ?, ?, NULL, 0, ?, ?)
+     ON CONFLICT(recipient_id, note_id, type) WHERE type = 'note_like'
+     DO UPDATE SET
+       actor_id = excluded.actor_id,
+       actor_username = excluded.actor_username,
+       actor_count = excluded.actor_count,
+       is_read = 0,
+       updated_at = excluded.updated_at`
+  );
+  const updateNoteLikeNotificationOnUnlike = db.prepare(
+    `UPDATE notifications
+     SET actor_id = ?, actor_username = ?, actor_count = ?, updated_at = ?
+     WHERE recipient_id = ? AND note_id = ? AND type = 'note_like'`
+  );
+  const deleteNoteLikeNotification = db.prepare(
+    `DELETE FROM notifications
+     WHERE recipient_id = ? AND note_id = ? AND type = 'note_like'`
+  );
+  const upsertNoteBookmarkNotification = db.prepare(
+    `INSERT INTO notifications (
+       recipient_id, type, actor_id, actor_username, actor_count,
+       note_id, comment_id, is_read, created_at, updated_at
+     ) VALUES (?, 'note_bookmark', ?, ?, 1, ?, NULL, 0, ?, ?)
+     ON CONFLICT(recipient_id, note_id, actor_id, type) WHERE type = 'note_bookmark'
+     DO UPDATE SET
+       actor_username = excluded.actor_username,
+       is_read = 0,
+       updated_at = excluded.updated_at`
+  );
+  const deleteNoteBookmarkNotification = db.prepare(
+    `DELETE FROM notifications
+     WHERE recipient_id = ? AND note_id = ? AND actor_id = ? AND type = 'note_bookmark'`
+  );
+  const selectNoteIdsInBookmarkFolder = db.prepare(
+    `SELECT nb.note_id, n.author_id
+     FROM note_bookmarks nb
+     JOIN notes n ON n.id = nb.note_id
+     WHERE nb.folder_id = ? AND nb.user_id = ?`
+  );
+  const insertCommentNotification = db.prepare(
+    `INSERT INTO notifications (
+       recipient_id, type, actor_id, actor_username, actor_count,
+       note_id, comment_id, is_read, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, ?)`
+  );
+  const upsertFollowNotification = db.prepare(
+    `INSERT INTO notifications (
+       recipient_id, type, actor_id, actor_username, actor_count,
+       note_id, comment_id, is_read, created_at, updated_at
+     ) VALUES (?, 'follow', ?, ?, 1, NULL, NULL, 0, ?, ?)
+     ON CONFLICT(recipient_id, actor_id, type) WHERE type = 'follow'
+     DO UPDATE SET
+       actor_username = excluded.actor_username,
+       is_read = 0,
+       updated_at = excluded.updated_at`
+  );
+  const deleteFollowNotification = db.prepare(
+    `DELETE FROM notifications
+     WHERE recipient_id = ? AND actor_id = ? AND type = 'follow'`
+  );
+  const selectUnreadNotificationCount = db.prepare(
+    'SELECT COUNT(*) AS count FROM notifications WHERE recipient_id = ? AND is_read = 0'
+  );
+  const selectTotalNotificationCount = db.prepare(
+    'SELECT COUNT(*) AS count FROM notifications WHERE recipient_id = ?'
+  );
+  const selectNotificationsAllPage = db.prepare(
+    `SELECT n.*, no.title AS note_title, c.content AS comment_content, COALESCE(c.root_id, c.id) AS comment_root_id
+     FROM notifications n
+     LEFT JOIN notes no ON no.id = n.note_id
+     LEFT JOIN comments c ON c.id = n.comment_id
+     WHERE n.recipient_id = ?
+     ORDER BY n.updated_at DESC, n.id DESC
+     LIMIT ? OFFSET ?`
+  );
+  const selectNotificationsUnreadPage = db.prepare(
+    `SELECT n.*, no.title AS note_title, c.content AS comment_content, COALESCE(c.root_id, c.id) AS comment_root_id
+     FROM notifications n
+     LEFT JOIN notes no ON no.id = n.note_id
+     LEFT JOIN comments c ON c.id = n.comment_id
+     WHERE n.recipient_id = ? AND n.is_read = 0
+     ORDER BY n.updated_at DESC, n.id DESC
+     LIMIT ? OFFSET ?`
+  );
+  const markAllNotificationsRead = db.prepare(
+    'UPDATE notifications SET is_read = 1 WHERE recipient_id = ? AND is_read = 0'
+  );
+  const markNotificationRead = db.prepare(
+    'UPDATE notifications SET is_read = 1 WHERE id = ? AND recipient_id = ?'
+  );
+  const selectNotificationExistsForRecipient = db.prepare(
+    'SELECT 1 FROM notifications WHERE id = ? AND recipient_id = ?'
+  );
+
+  function syncNoteLikeNotification(noteId, authorId, { isNewLike, actorId, actorUsername, now } = {}) {
+    const likers = selectLoggedInNoteLikers.all(noteId, authorId);
+    if (likers.length === 0) {
+      deleteNoteLikeNotification.run(authorId, noteId);
+      return;
+    }
+    const latest = isNewLike && actorId != null
+      ? { id: actorId, username: actorUsername, created_at: now }
+      : likers[0];
+    if (isNewLike) {
+      upsertNoteLikeNotification.run(
+        authorId,
+        latest.id,
+        latest.username,
+        likers.length,
+        noteId,
+        now,
+        now
+      );
+    } else {
+      updateNoteLikeNotificationOnUnlike.run(
+        latest.id,
+        latest.username,
+        likers.length,
+        latest.created_at,
+        authorId,
+        noteId
+      );
+    }
+  }
 
   function getTagsForNoteIds(noteIds) {
     const map = new Map();
@@ -806,11 +989,24 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           );
           return;
         }
-        if (method === 'POST') {
-          insertFollow.run(sessionUser.id, targetUserId, new Date().toISOString());
-        } else {
-          deleteFollow.run(sessionUser.id, targetUserId);
-        }
+        const now = new Date().toISOString();
+        runInTransaction(db, () => {
+          if (method === 'POST') {
+            const info = insertFollow.run(sessionUser.id, targetUserId, now);
+            if (info.changes > 0 && sessionUser.id !== targetUserId) {
+              upsertFollowNotification.run(
+                targetUserId,
+                sessionUser.id,
+                sessionUser.username,
+                now,
+                now
+              );
+            }
+          } else {
+            deleteFollow.run(sessionUser.id, targetUserId);
+            deleteFollowNotification.run(targetUserId, sessionUser.id);
+          }
+        });
         const followerCount = selectFollowerCountByUser.get(targetUserId).count;
         const followingCount = selectFollowingCountByUser.get(targetUserId).count;
         const actorFollowingCount = selectFollowingCountByUser.get(sessionUser.id).count;
@@ -1178,6 +1374,31 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             createdAt
           );
           const commentId = Number(info.lastInsertRowid);
+          if (parentId === null) {
+            if (note.author_id !== sessionUser.id) {
+              insertCommentNotification.run(
+                note.author_id,
+                'comment',
+                sessionUser.id,
+                sessionUser.username,
+                noteId,
+                commentId,
+                createdAt,
+                createdAt
+              );
+            }
+          } else if (replyToUserId !== null && replyToUserId !== sessionUser.id) {
+            insertCommentNotification.run(
+              replyToUserId,
+              'reply',
+              sessionUser.id,
+              sessionUser.username,
+              noteId,
+              commentId,
+              createdAt,
+              createdAt
+            );
+          }
           const row = selectCommentById.get(commentId);
           const commentCount = selectCommentCountForNote.get(noteId).count;
           const comment = formatComment(row, false, true, rootId === null);
@@ -1372,7 +1593,15 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             return { status: 400, payload: { error: '默认收藏夹不可删除' } };
           }
           const deletedBookmarkCount = selectBookmarkCountByFolder.get(folderId).count;
+          const affectedNotes = selectNoteIdsInBookmarkFolder.all(folderId, sessionUser.id);
           deleteBookmarkFolderById.run(folderId, sessionUser.id);
+          for (const item of affectedNotes) {
+            if (item.author_id === sessionUser.id) continue;
+            const remaining = selectUserBookmarkFoldersForNote.all(item.note_id, sessionUser.id).length;
+            if (remaining === 0) {
+              deleteNoteBookmarkNotification.run(item.author_id, item.note_id, sessionUser.id);
+            }
+          }
           return {
             status: 200,
             payload: { ok: true, folderId, deletedBookmarkCount },
@@ -1489,9 +1718,9 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           const note = selectNoteById.get(noteId);
           if (!note) return { status: 404, payload: { error: '笔记不存在' } };
 
+          const hadBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
           if (mode === 'toggle') {
-            const currentFolders = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id);
-            if (currentFolders.length > 0) {
+            if (hadBookmarks) {
               deleteUserBookmarksForNote.run(noteId, sessionUser.id);
             } else {
               const defaultFolder = ensureDefaultBookmarkFolder(sessionUser.id);
@@ -1507,6 +1736,21 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             deleteUserBookmarksForNote.run(noteId, sessionUser.id);
             for (const fid of folderIds) {
               insertNoteBookmark.run(noteId, sessionUser.id, fid, createdAt);
+            }
+          }
+          const hasBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
+          if (note.author_id !== sessionUser.id) {
+            if (!hadBookmarks && hasBookmarks) {
+              upsertNoteBookmarkNotification.run(
+                note.author_id,
+                sessionUser.id,
+                sessionUser.username,
+                noteId,
+                createdAt,
+                createdAt
+              );
+            } else if (hadBookmarks && !hasBookmarks) {
+              deleteNoteBookmarkNotification.run(note.author_id, noteId, sessionUser.id);
             }
           }
 
@@ -1537,6 +1781,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           const note = selectNoteById.get(noteId);
           if (!note) return { status: 404, payload: { error: '笔记不存在' } };
 
+          const hadBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
           if (rawFolderId) {
             const folderId = parsePositiveId(rawFolderId);
             if (!folderId) return { status: 404, payload: { error: '收藏夹不存在' } };
@@ -1547,6 +1792,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             deleteUserBookmarkForNoteFolder.run(noteId, sessionUser.id, folderId);
           } else {
             deleteUserBookmarksForNote.run(noteId, sessionUser.id);
+          }
+          const hasBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
+          if (hadBookmarks && !hasBookmarks && note.author_id !== sessionUser.id) {
+            deleteNoteBookmarkNotification.run(note.author_id, noteId, sessionUser.id);
           }
 
           return {
@@ -1984,7 +2233,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         const createdAt = new Date().toISOString();
 
         const result = runInTransaction(db, () => {
-          const note = db.prepare('SELECT id FROM notes WHERE id = ?').get(noteId);
+          const note = db.prepare('SELECT id, author_id FROM notes WHERE id = ?').get(noteId);
           if (!note) return null;
           const existing = db
             .prepare('SELECT 1 FROM note_likes WHERE note_id = ? AND actor_key = ?')
@@ -2005,6 +2254,14 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             ).run(noteId, actorKey, createdAt);
             db.prepare('UPDATE notes SET like_count = like_count + 1 WHERE id = ?').run(noteId);
             liked = true;
+          }
+          if (sessionUser && note.author_id !== sessionUser.id) {
+            syncNoteLikeNotification(noteId, note.author_id, {
+              isNewLike: liked,
+              actorId: sessionUser.id,
+              actorUsername: sessionUser.username,
+              now: createdAt,
+            });
           }
           const updated = db.prepare('SELECT like_count FROM notes WHERE id = ?').get(noteId);
           return { noteId, liked, likeCount: updated.like_count };
@@ -2105,6 +2362,106 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         });
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/notifications/unread-count') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看通知' }, newCookies);
+          return;
+        }
+        const unreadCount = selectUnreadNotificationCount.get(sessionUser.id).count;
+        sendJson(res, 200, { unreadCount }, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/notifications') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看通知' }, newCookies);
+          return;
+        }
+        const rawFilter = url.searchParams.get('filter');
+        const filter =
+          rawFilter === null || rawFilter === ''
+            ? 'all'
+            : String(rawFilter).trim().toLowerCase();
+        if (filter !== 'all' && filter !== 'unread') {
+          sendJson(res, 400, { error: '无效的通知筛选参数' }, newCookies);
+          return;
+        }
+        const pagination = parsePagination(url);
+        if (!pagination.ok) {
+          sendJson(res, pagination.status, { error: pagination.error }, newCookies);
+          return;
+        }
+        const { limit, offset } = pagination;
+        const unreadCount = selectUnreadNotificationCount.get(sessionUser.id).count;
+        const total =
+          filter === 'unread'
+            ? unreadCount
+            : selectTotalNotificationCount.get(sessionUser.id).count;
+        const rows = (
+          filter === 'unread'
+            ? selectNotificationsUnreadPage
+            : selectNotificationsAllPage
+        ).all(sessionUser.id, limit, offset);
+        const notifications = rows.map(formatNotification);
+        const hasMore = offset + notifications.length < total;
+        sendJson(
+          res,
+          200,
+          { notifications, total, unreadCount, hasMore, limit, offset, filter },
+          newCookies
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/notifications/read-all') {
+        req.resume();
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再操作通知' }, newCookies);
+          return;
+        }
+        const info = markAllNotificationsRead.run(sessionUser.id);
+        sendJson(
+          res,
+          200,
+          { ok: true, updatedCount: Number(info.changes), unreadCount: 0 },
+          newCookies
+        );
+        return;
+      }
+
+      const notificationReadMatch = /^\/api\/notifications\/([^/]+)\/read$/.exec(pathname);
+      if (method === 'POST' && notificationReadMatch) {
+        req.resume();
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再操作通知' }, newCookies);
+          return;
+        }
+        const notificationId = parsePositiveId(notificationReadMatch[1]);
+        if (!notificationId) {
+          sendJson(res, 404, { error: '通知不存在' }, newCookies);
+          return;
+        }
+        const result = runInTransaction(db, () => {
+          const exists = selectNotificationExistsForRecipient.get(
+            notificationId,
+            sessionUser.id
+          );
+          if (!exists) return null;
+          markNotificationRead.run(notificationId, sessionUser.id);
+          const unreadCount = Math.max(
+            0,
+            selectUnreadNotificationCount.get(sessionUser.id).count
+          );
+          return { ok: true, id: notificationId, isRead: true, unreadCount };
+        });
+        if (!result) {
+          sendJson(res, 404, { error: '通知不存在' }, newCookies);
+          return;
+        }
+        sendJson(res, 200, result, newCookies);
         return;
       }
 

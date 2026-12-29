@@ -120,6 +120,20 @@ export function openDatabase(dbPath) {
       CHECK (follower_id != following_id)
     );
 
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type TEXT NOT NULL CHECK (type IN ('note_like', 'note_bookmark', 'comment', 'reply', 'follow')),
+      actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      actor_username TEXT NOT NULL,
+      actor_count INTEGER NOT NULL DEFAULT 1 CHECK (actor_count >= 1),
+      note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,
+      comment_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+      is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_popular ON notes(like_count DESC, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_author_created ON notes(author_id, created_at DESC, id DESC);
@@ -138,6 +152,16 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_note_images_note_pos ON note_images(note_id, position ASC, id ASC);
     CREATE INDEX IF NOT EXISTS idx_note_images_filename ON note_images(filename);
     CREATE INDEX IF NOT EXISTS idx_note_images_uploader ON note_images(uploader_id, note_id);
+    CREATE INDEX IF NOT EXISTS idx_notifications_recipient_time
+      ON notifications(recipient_id, updated_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_recipient_read_time
+      ON notifications(recipient_id, is_read, updated_at DESC, id DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_note_like_agg
+      ON notifications(recipient_id, note_id, type) WHERE type = 'note_like';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_note_bookmark_dedupe
+      ON notifications(recipient_id, note_id, actor_id, type) WHERE type = 'note_bookmark';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_follow_dedupe
+      ON notifications(recipient_id, actor_id, type) WHERE type = 'follow';
   `);
 
   const noteColumns = db.prepare('PRAGMA table_info(notes)').all();

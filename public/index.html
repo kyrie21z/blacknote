@@ -56,6 +56,24 @@
       </div>
 
       <div class="header-actions">
+        <button
+          class="btn btn-ghost notif-entry-btn"
+          type="button"
+          id="open-notifications-btn"
+          data-testid="open-notifications-btn"
+          aria-label="消息通知"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          hidden
+        >
+          <svg class="notif-bell-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span class="notif-label">消息</span>
+          <span class="notif-dot" id="notif-unread-dot" data-testid="notif-unread-dot" aria-hidden="true" hidden></span>
+          <span class="notif-count" id="notif-unread-count" data-testid="notif-unread-count" hidden>0</span>
+        </button>
         <button class="btn btn-primary" type="button" data-testid="open-compose-btn" id="open-compose-btn">发布笔记<span class="draft-indicator" id="compose-draft-badge" data-testid="compose-draft-badge" hidden>草稿</span></button>
         <div class="auth-area" id="auth-area">
           <button class="btn btn-ghost" type="button" data-testid="open-auth-btn" id="open-auth-btn">登录 / 注册</button>
@@ -411,6 +429,31 @@
         <div class="profile-pagination" id="profile-pagination" data-testid="profile-pagination" hidden>
           <button class="btn btn-outline load-more-btn" type="button" id="profile-load-more-btn" data-testid="profile-load-more-btn" hidden>加载更多</button>
           <span class="feed-end-hint" id="profile-end-hint" data-testid="profile-end-hint" hidden>已展示全部内容</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Notifications Modal -->
+  <div class="modal-overlay" data-testid="notifications-modal" id="notifications-modal" role="dialog" aria-modal="true" aria-label="消息通知" hidden>
+    <div class="modal-panel notifications-panel">
+      <div class="modal-header">
+        <span class="modal-kicker">INBOX / NOTIFICATIONS</span>
+        <button class="modal-close" type="button" data-testid="notifications-close-btn" id="notifications-close-btn" aria-label="关闭消息通知">×</button>
+      </div>
+      <div class="notifications-toolbar">
+        <div class="notifications-tabs" role="tablist" aria-label="通知筛选">
+          <button class="notif-tab is-active" type="button" id="notif-filter-all" data-testid="notif-filter-all" data-filter="all" role="tab" aria-selected="true">全部</button>
+          <button class="notif-tab" type="button" id="notif-filter-unread" data-testid="notif-filter-unread" data-filter="unread" role="tab" aria-selected="false">未读</button>
+        </div>
+        <button class="btn btn-outline notif-read-all-btn" type="button" id="notif-read-all-btn" data-testid="notif-read-all-btn" disabled>全部已读</button>
+      </div>
+      <div class="modal-scroll notifications-scroll" id="notifications-scroll">
+        <div class="notifications-error" id="notifications-error" data-testid="notifications-error" role="alert" hidden></div>
+        <div class="notifications-list" id="notifications-list" data-testid="notifications-list"></div>
+        <div class="notifications-pagination" id="notifications-pagination" data-testid="notifications-pagination" hidden>
+          <button class="btn btn-outline load-more-btn" type="button" id="notif-load-more-btn" data-testid="notif-load-more-btn" hidden>加载更多</button>
+          <span class="feed-end-hint" id="notif-end-hint" data-testid="notif-end-hint" hidden>已展示全部消息</span>
         </div>
       </div>
     </div>
