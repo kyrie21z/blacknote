@@ -39,6 +39,7 @@ import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.
 const MAX_BODY_BYTES = 256 * 1024;
 const SHARED_MARKDOWN_PATH = fileURLToPath(new URL('./markdown.js', import.meta.url));
 const SHARED_CARD_EXPORT_PATH = fileURLToPath(new URL('./card-export.js', import.meta.url));
+const SHARED_COMMAND_PALETTE_PATH = fileURLToPath(new URL('./command-palette.js', import.meta.url));
 const PRESET_BY_NORM = new Map(PRESET_TAGS.map((tag) => [tag.toLowerCase(), tag]));
 
 const MIME_TYPES = {
@@ -837,6 +838,11 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
 
       if (method === 'GET' && pathname === '/shared/card-export.js') {
         serveStaticFile(res, SHARED_CARD_EXPORT_PATH);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/shared/command-palette.js') {
+        serveStaticFile(res, SHARED_COMMAND_PALETTE_PATH);
         return;
       }
 

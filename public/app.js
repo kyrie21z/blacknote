@@ -131,6 +131,14 @@ const state = {
   exportCardBusy: false,
   exportCardSpec: null,
   exportCardFilename: '',
+  commandPaletteOpen: false,
+  commandPaletteQuery: '',
+  commandPaletteItems: [],
+  commandPaletteResults: [],
+  commandPaletteActiveIndex: 0,
+  commandPaletteReturnFocus: null,
+  commandPaletteMru: [],
+  commandPaletteLoading: false,
 };
 
 const els = {
@@ -171,6 +179,10 @@ const els = {
   bookmarkModal: $('bookmark-modal'),
   lightboxModal: $('lightbox-modal'),
   profileModal: $('profile-modal'),
+  commandPaletteModal: $('command-palette-modal'),
+  commandPaletteBtn: $('open-command-palette-btn'),
+  commandPaletteInput: $('command-palette-input'),
+  commandPaletteList: $('command-palette-list'),
   bookmarkToast: $('bookmark-toast'),
 };
 
@@ -558,6 +570,7 @@ async function handleLogout() {
   hideBookmarkToast();
   closeLightbox();
   closeBookmarkModal();
+  closeCommandPalette({ restoreFocus: false });
   updateViewModeUI();
   renderHeaderAuth();
   renderSearchDropdown();
@@ -4954,9 +4967,15 @@ async function handleExportCardCopy() {
   }
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false) {
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false, commandPaletteOpen = false, deleteConfirmOpen = false) {
   if (!event) return null;
+  if (isCommandPaletteShortcutFallback(event)) {
+    if (commandPaletteOpen) return 'toggle-command-palette';
+    if (lightboxOpen || deleteConfirmOpen) return null;
+    return 'toggle-command-palette';
+  }
   if (event.key === 'Escape') {
+    if (commandPaletteOpen) return 'close-command-palette';
     if (lightboxOpen) return 'close-lightbox';
     if (exportCardOpen) return 'close-export-card-modal';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
@@ -4966,21 +4985,761 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     return null;
   }
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
+    if (commandPaletteOpen) return null;
+    if (event.ctrlKey || event.metaKey || event.altKey || isCommandPaletteImeComposingFallback(event)) return null;
     if (isEditableTarget(event.target)) return null;
     const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen && !exportCardOpen)) && Number(detailImageCount) > 1;
     if (!canFlip) return null;
     return event.key === 'ArrowLeft' ? 'image-prev' : 'image-next';
   }
   if (event.key === '/') {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
+    if (event.ctrlKey || event.metaKey || event.altKey || isCommandPaletteImeComposingFallback(event)) {
       return null;
     }
-    if (activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen || exportCardOpen) return null;
+    if (commandPaletteOpen || activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen || exportCardOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
   return null;
+}
+
+/* ---------- F11: Global Command Palette & Keyboard Navigation ---------- */
+const CMD_MRU_FALLBACK_KEY = 'blacknote_command_mru';
+const CMD_MRU_FALLBACK_MAX = 8;
+let commandPaletteMod = null;
+let commandPaletteModPromise = null;
+let commandPaletteFoldersSeq = 0;
+
+function getCommandPaletteSync() {
+  if (commandPaletteMod) return commandPaletteMod;
+  if (typeof globalThis !== 'undefined' && globalThis.__blacknoteCommandPalette) {
+    commandPaletteMod = globalThis.__blacknoteCommandPalette;
+    return commandPaletteMod;
+  }
+  return null;
+}
+
+async function ensureCommandPaletteModule() {
+  const cached = getCommandPaletteSync();
+  if (cached) return cached;
+  if (!commandPaletteModPromise) {
+    commandPaletteModPromise = import('/shared/command-palette.js')
+      .then((mod) => {
+        commandPaletteMod = mod;
+        return mod;
+      })
+      .catch(() => {
+        commandPaletteModPromise = null;
+        return null;
+      });
+  }
+  return commandPaletteModPromise;
+}
+
+function isCommandPaletteImeComposingFallback(event) {
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.isImeComposingEvent === 'function') {
+    return mod.isImeComposingEvent(event);
+  }
+  return Boolean(event && (event.isComposing === true || event.keyCode === 229 || event.which === 229));
+}
+
+function isCommandPaletteShortcutFallback(event) {
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.isCommandPaletteShortcut === 'function') {
+    return mod.isCommandPaletteShortcut(event);
+  }
+  if (!event || isCommandPaletteImeComposingFallback(event)) return false;
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (event.altKey || event.shiftKey) return false;
+  return String(event.key || '').toLowerCase() === 'k';
+}
+
+function moveCmdIndex(currentIndex, delta, count) {
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.moveActiveIndex === 'function') {
+    return mod.moveActiveIndex(currentIndex, delta, count, { loop: true });
+  }
+  const total = Number.isFinite(count) ? Math.floor(count) : 0;
+  if (total <= 0) return -1;
+  const cur = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : -1;
+  if (cur < 0 || cur >= total) return delta > 0 ? 0 : total - 1;
+  return (((cur + delta) % total) + total) % total;
+}
+
+function buildCmdHighlight(text, ranges) {
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.buildHighlightHtml === 'function') {
+    return mod.buildHighlightHtml(text, ranges, escapeHtml);
+  }
+  return escapeHtml(text);
+}
+
+function getCommandPaletteStorage() {
+  try {
+    if (typeof window !== 'undefined' && window && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function readCmdMruSafe() {
+  const storage = getCommandPaletteStorage();
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.readCommandMru === 'function') {
+    return mod.readCommandMru(storage, CMD_MRU_FALLBACK_MAX);
+  }
+  if (!storage || typeof storage.getItem !== 'function') return [];
+  try {
+    const raw = storage.getItem(CMD_MRU_FALLBACK_KEY);
+    if (!raw || typeof raw !== 'string') return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of parsed) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+      if (out.length >= CMD_MRU_FALLBACK_MAX) break;
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+function recordCmdMruSafe(id) {
+  const storage = getCommandPaletteStorage();
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.recordCommandMru === 'function') {
+    state.commandPaletteMru = mod.recordCommandMru(id, storage, CMD_MRU_FALLBACK_MAX);
+    return state.commandPaletteMru;
+  }
+  const trimmed = typeof id === 'string' ? id.trim() : '';
+  const current = readCmdMruSafe();
+  if (!trimmed) return current;
+  const next = [trimmed, ...current.filter((item) => item !== trimmed)].slice(0, CMD_MRU_FALLBACK_MAX);
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(CMD_MRU_FALLBACK_KEY, JSON.stringify(next));
+    } catch (_) {
+      // Ignore storage quota/privacy failures.
+    }
+  }
+  state.commandPaletteMru = next;
+  return next;
+}
+
+function rankCmdItemsSafe(items, query, mruIds) {
+  const mod = getCommandPaletteSync();
+  if (mod && typeof mod.rankCommandItems === 'function') {
+    return mod.rankCommandItems(items, query, mruIds);
+  }
+  const rawQuery = String(query == null ? '' : query).trim().toLowerCase();
+  if (!rawQuery) {
+    const mruSet = new Set(Array.isArray(mruIds) ? mruIds : []);
+    const byId = new Map();
+    items.forEach((it) => { if (it && it.id) byId.set(String(it.id), it); });
+    const used = new Set();
+    const out = [];
+    for (const id of (Array.isArray(mruIds) ? mruIds : [])) {
+      const it = byId.get(id);
+      if (!it) continue;
+      used.add(id);
+      out.push({ item: it, score: 0, titleRanges: [], subtitleRanges: [], isMru: true });
+    }
+    const rest = [];
+    for (const it of items) {
+      if (!it || (it.id && used.has(String(it.id)))) continue;
+      const entry = { item: it, score: 0, titleRanges: [], subtitleRanges: [], isMru: mruSet.has(String(it.id)) };
+      if (it.isQuickAction) out.push(entry);
+      else rest.push(entry);
+    }
+    return out.concat(rest);
+  }
+  const scored = [];
+  for (const it of items) {
+    const title = String(it.title || '');
+    const subtitle = String(it.subtitle || '');
+    const group = String(it.group || '');
+    const kw = Array.isArray(it.keywords) ? it.keywords.join(' ') : String(it.keywords || '');
+    const tIdx = title.toLowerCase().indexOf(rawQuery);
+    const sIdx = subtitle.toLowerCase().indexOf(rawQuery);
+    const kIdx = kw.toLowerCase().indexOf(rawQuery);
+    const gIdx = group.toLowerCase().indexOf(rawQuery);
+    if (tIdx < 0 && sIdx < 0 && kIdx < 0 && gIdx < 0) continue;
+    const score = (tIdx >= 0 ? 300 : 0) + (sIdx >= 0 ? 120 : 0) + (kIdx >= 0 ? 120 : 0) + (gIdx >= 0 ? 50 : 0);
+    scored.push({
+      item: it,
+      score,
+      titleRanges: tIdx >= 0 ? [[tIdx, tIdx + rawQuery.length]] : [],
+      subtitleRanges: sIdx >= 0 ? [[sIdx, sIdx + rawQuery.length]] : [],
+      isMru: false,
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+function isDeleteConfirmOpen() {
+  const el = $('detail-delete-confirm');
+  return Boolean(el && !el.hidden);
+}
+
+function isApplePlatform() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator) return false;
+    const uaDataPlatform = navigator.userAgentData && typeof navigator.userAgentData.platform === 'string'
+      ? navigator.userAgentData.platform
+      : '';
+    const platform = typeof navigator.platform === 'string' ? navigator.platform : '';
+    const ua = typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+    return /mac|iphone|ipad|ipod|apple/i.test(`${uaDataPlatform} ${platform} ${ua}`);
+  } catch (_) {
+    return false;
+  }
+}
+
+function syncCommandPaletteShortcutHint() {
+  const kbd = $('cmd-trigger-kbd');
+  if (!kbd) return;
+  kbd.textContent = isApplePlatform() ? '⌘K' : 'Ctrl K';
+}
+
+function isElementVisibleForFocus(el) {
+  if (!el || typeof el.focus !== 'function') return false;
+  if (el.isConnected === false) return false;
+  if (el.disabled === true) return false;
+  let cur = el;
+  while (cur) {
+    if (cur.hidden === true) return false;
+    if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) return false;
+    if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) return false;
+    cur = cur.parentElement || null;
+  }
+  return true;
+}
+
+function restoreFocusAfterCommandPalette(prevFocus) {
+  if (isElementVisibleForFocus(prevFocus)) {
+    prevFocus.focus();
+    return;
+  }
+  const triggerBtn = els.commandPaletteBtn || $('open-command-palette-btn');
+  if (isElementVisibleForFocus(triggerBtn)) {
+    triggerBtn.focus();
+    return;
+  }
+  const searchInput = els.searchInput || $('search-input');
+  if (isElementVisibleForFocus(searchInput)) {
+    searchInput.focus();
+    return;
+  }
+  if (typeof document !== 'undefined' && document.body && typeof document.body.focus === 'function') {
+    document.body.focus();
+  }
+}
+
+function collectCommandPaletteItems() {
+  const items = [];
+  const nextThemeLabel = state.theme === 'dark' ? '纸白' : '墨黑';
+  const currentThemeLabel = state.theme === 'dark' ? '墨黑' : '纸白';
+
+  // Quick actions
+  items.push({
+    id: 'action:compose',
+    group: '快捷操作',
+    badge: '操作',
+    title: '新建笔记',
+    subtitle: state.authenticated ? '打开发布编辑器创建新笔记' : '请先登录后发布笔记',
+    keywords: ['new', 'compose', 'create', 'write', '发布', '写作', '创建笔记'],
+    isQuickAction: true,
+    opensNewModal: true,
+    actionType: 'compose',
+  });
+  items.push({
+    id: 'action:toggle-theme',
+    group: '快捷操作',
+    badge: '主题',
+    title: '切换主题（纸白 / 墨黑）',
+    subtitle: `当前：${currentThemeLabel}，执行后切换为${nextThemeLabel}`,
+    keywords: ['theme', 'dark', 'light', 'mode', '纸白', '墨黑', '深色', '浅色', '夜间'],
+    isQuickAction: true,
+    opensNewModal: false,
+    actionType: 'toggle-theme',
+  });
+  items.push({
+    id: 'action:notifications',
+    group: '快捷操作',
+    badge: '消息',
+    title: '打开通知中心',
+    subtitle: state.authenticated
+      ? (state.notifUnreadCount > 0 ? `${state.notifUnreadCount} 条未读互动消息` : '查看点赞、收藏、评论与关注通知')
+      : '请先登录后查看消息通知',
+    keywords: ['notifications', 'inbox', 'bell', 'messages', '消息', '通知', '提醒'],
+    isQuickAction: true,
+    opensNewModal: true,
+    actionType: 'notifications',
+  });
+  items.push({
+    id: 'action:reset-filters',
+    group: '快捷操作',
+    badge: '筛选',
+    title: '重置筛选',
+    subtitle: '返回发现流并清空搜索与标签筛选',
+    keywords: ['reset', 'clear', 'filter', 'discover', '重置', '清空', '发现', '全部'],
+    isQuickAction: true,
+    opensNewModal: false,
+    actionType: 'reset-filters',
+  });
+
+  // Notes from local cache
+  const notes = Array.isArray(state.notes) ? state.notes : [];
+  for (const note of notes) {
+    if (!note || note.id == null) continue;
+    const title = String(note.title || '').trim() || '无标题笔记';
+    const authorName = String(note.authorUsername || note.author || '').trim();
+    const tags = Array.isArray(note.tags) ? note.tags.filter(Boolean).map(String) : [];
+    const rawSummary = note.summary || (typeof extractPlainSummary === 'function' ? extractPlainSummary(note.content || '', 90) : '');
+    const summarySnippet = String(rawSummary || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+    const subtitleParts = [];
+    if (authorName) subtitleParts.push(`@${authorName}`);
+    if (tags.length) subtitleParts.push(tags.slice(0, 3).map((t) => `#${t}`).join(' '));
+    if (summarySnippet) subtitleParts.push(summarySnippet);
+    items.push({
+      id: `note:${note.id}`,
+      group: '笔记',
+      badge: '笔记',
+      title,
+      subtitle: subtitleParts.join(' · ') || '打开笔记详情',
+      keywords: [authorName, ...tags, summarySnippet].filter(Boolean),
+      isQuickAction: false,
+      opensNewModal: true,
+      actionType: 'note',
+      noteId: note.id,
+    });
+  }
+
+  // Tags deduplicated
+  const seenTags = new Set();
+  const rawTags = [];
+  if (Array.isArray(state.tags)) {
+    for (const entry of state.tags) {
+      const name = typeof entry === 'string' ? entry : (entry && entry.tag ? entry.tag : (entry && entry.name ? entry.name : ''));
+      if (name) rawTags.push(String(name));
+    }
+  }
+  if (Array.isArray(state.presetTags)) {
+    for (const name of state.presetTags) {
+      if (name) rawTags.push(String(name));
+    }
+  }
+  for (const tag of rawTags) {
+    const trimmed = tag.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seenTags.has(key)) continue;
+    seenTags.add(key);
+    items.push({
+      id: `tag:${trimmed}`,
+      group: '标签',
+      badge: '标签',
+      title: `#${trimmed}`,
+      subtitle: `按标签「${trimmed}」筛选发现流`,
+      keywords: [trimmed, `#${trimmed}`, 'tag', '标签'],
+      isQuickAction: false,
+      opensNewModal: false,
+      actionType: 'tag',
+      tag: trimmed,
+    });
+  }
+
+  // Authors deduplicated from local notes cache
+  const authorsById = new Map();
+  for (const note of notes) {
+    if (!note || note.authorId == null) continue;
+    const authorName = String(note.authorUsername || note.author || '').trim();
+    if (!authorName) continue;
+    const key = String(note.authorId);
+    const existing = authorsById.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      authorsById.set(key, { id: note.authorId, username: authorName, count: 1 });
+    }
+  }
+  for (const author of authorsById.values()) {
+    items.push({
+      id: `author:${author.id}`,
+      group: '作者',
+      badge: '作者',
+      title: `@${author.username}`,
+      subtitle: `查看作者主页 · 已加载 ${author.count} 篇笔记`,
+      keywords: [author.username, `@${author.username}`, 'author', '作者'],
+      isQuickAction: false,
+      opensNewModal: true,
+      actionType: 'author',
+      authorId: author.id,
+    });
+  }
+
+  // Bookmark folders (only when authenticated)
+  if (state.authenticated && Array.isArray(state.bookmarkFolders)) {
+    for (const folder of state.bookmarkFolders) {
+      if (!folder || folder.id == null) continue;
+      const folderName = String(folder.name || '').trim();
+      if (!folderName) continue;
+      const count = normalizeBookmarkCount(folder.noteCount);
+      items.push({
+        id: `folder:${folder.id}`,
+        group: '收藏夹',
+        badge: '收藏夹',
+        title: folderName,
+        subtitle: `${count} 篇收藏${folder.isDefault ? ' · 默认收藏夹' : ''}`,
+        keywords: [folderName, '收藏夹', 'bookmark', 'folder'],
+        isQuickAction: false,
+        opensNewModal: false,
+        actionType: 'folder',
+        folderId: folder.id,
+      });
+    }
+  }
+
+  return items;
+}
+
+function setCommandPaletteStatus(message) {
+  const el = $('command-palette-status');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function updateCommandPaletteActiveDom({ scroll = false } = {}) {
+  const listEl = els.commandPaletteList || $('command-palette-list');
+  const inputEl = els.commandPaletteInput || $('command-palette-input');
+  const results = state.commandPaletteResults;
+  const activeIdx = state.commandPaletteActiveIndex;
+  const hasActive = results.length > 0 && activeIdx >= 0 && activeIdx < results.length;
+  const activeOptionId = hasActive ? `cmd-palette-option-${activeIdx}` : '';
+
+  if (inputEl && typeof inputEl.setAttribute === 'function') {
+    inputEl.setAttribute('aria-activedescendant', activeOptionId);
+  }
+  if (!listEl) return;
+
+  const buttons = typeof listEl.querySelectorAll === 'function'
+    ? listEl.querySelectorAll('[data-testid="cmd-palette-item"]')
+    : [];
+  let activeEl = null;
+  for (let i = 0; i < buttons.length; i += 1) {
+    const btn = buttons[i];
+    const btnIdx = btn.dataset && btn.dataset.cmdIndex != null ? Number(btn.dataset.cmdIndex) : i;
+    const isActive = hasActive && btnIdx === activeIdx;
+    if (btn.classList && typeof btn.classList.toggle === 'function') {
+      btn.classList.toggle('is-active', isActive);
+    }
+    if (typeof btn.setAttribute === 'function') {
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    }
+    if (isActive) activeEl = btn;
+  }
+  if (scroll && activeEl && typeof activeEl.scrollIntoView === 'function') {
+    activeEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function renderCommandPaletteResults() {
+  const listEl = els.commandPaletteList || $('command-palette-list');
+  const inputEl = els.commandPaletteInput || $('command-palette-input');
+  if (!listEl) return;
+
+  const query = state.commandPaletteQuery;
+  const trimmed = String(query == null ? '' : query).trim();
+  const ranked = rankCmdItemsSafe(state.commandPaletteItems, query, state.commandPaletteMru);
+  state.commandPaletteResults = ranked;
+
+  if (ranked.length === 0) {
+    state.commandPaletteActiveIndex = -1;
+    if (inputEl && typeof inputEl.setAttribute === 'function') {
+      inputEl.setAttribute('aria-activedescendant', '');
+    }
+    listEl.innerHTML = `<div class="cmd-palette-empty" data-testid="cmd-palette-empty">未找到匹配「${escapeHtml(trimmed)}」的命令或内容</div>`;
+    return;
+  }
+
+  if (state.commandPaletteActiveIndex < 0 || state.commandPaletteActiveIndex >= ranked.length) {
+    state.commandPaletteActiveIndex = 0;
+  }
+
+  let html = '';
+  let lastGroup = '';
+  for (let idx = 0; idx < ranked.length; idx += 1) {
+    const entry = ranked[idx];
+    const item = entry.item;
+    if (!trimmed) {
+      const groupLabel = entry.isMru ? '最近使用' : String(item.group || '其他');
+      if (groupLabel !== lastGroup) {
+        html += `<div class="cmd-palette-group-label" role="presentation">${escapeHtml(groupLabel)}</div>`;
+        lastGroup = groupLabel;
+      }
+    }
+    const isActive = idx === state.commandPaletteActiveIndex;
+    const optionId = `cmd-palette-option-${idx}`;
+    const titleHtml = buildCmdHighlight(item.title || '', entry.titleRanges);
+    const subtitleHtml = item.subtitle ? buildCmdHighlight(item.subtitle, entry.subtitleRanges) : '';
+    const mruBadgeHtml = entry.isMru ? '<span class="cmd-palette-badge cmd-palette-badge-mru">最近</span>' : '';
+    const typeBadgeHtml = item.badge ? `<span class="cmd-palette-badge">${escapeHtml(item.badge)}</span>` : '';
+    html += `<button type="button" class="cmd-palette-item${isActive ? ' is-active' : ''}" id="${optionId}" data-testid="cmd-palette-item" data-cmd-id="${escapeAttr(item.id)}" data-cmd-index="${idx}" role="option" aria-selected="${isActive ? 'true' : 'false'}">`
+      + `<span class="cmd-palette-item-main">`
+      + `<span class="cmd-palette-item-title">${titleHtml}</span>`
+      + (subtitleHtml ? `<span class="cmd-palette-item-subtitle">${subtitleHtml}</span>` : '')
+      + `</span>`
+      + `<span class="cmd-palette-item-meta">${mruBadgeHtml}${typeBadgeHtml}</span>`
+      + `</button>`;
+  }
+
+  listEl.innerHTML = html;
+  if (inputEl && typeof inputEl.setAttribute === 'function') {
+    inputEl.setAttribute('aria-activedescendant', `cmd-palette-option-${state.commandPaletteActiveIndex}`);
+  }
+}
+
+function getCommandPaletteFocusableElements() {
+  const panel = $('command-palette-panel');
+  const out = [];
+  const inputEl = els.commandPaletteInput || $('command-palette-input');
+  const closeBtn = $('command-palette-close-btn');
+  if (isElementVisibleForFocus(inputEl)) out.push(inputEl);
+  if (isElementVisibleForFocus(closeBtn)) out.push(closeBtn);
+  const listEl = els.commandPaletteList || $('command-palette-list');
+  if (listEl && typeof listEl.querySelectorAll === 'function') {
+    const items = listEl.querySelectorAll('[data-testid="cmd-palette-item"]');
+    for (let i = 0; i < items.length; i += 1) {
+      if (isElementVisibleForFocus(items[i])) out.push(items[i]);
+    }
+  }
+  if (out.length === 0 && isElementVisibleForFocus(panel)) out.push(panel);
+  return out;
+}
+
+function handleCommandPaletteTabTrap(event) {
+  const focusables = getCommandPaletteFocusableElements();
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const active = (typeof document !== 'undefined' ? document.activeElement : null) || event.target;
+  const currentIdx = focusables.indexOf(active);
+  if (event.shiftKey) {
+    if (currentIdx <= 0) {
+      event.preventDefault();
+      focusables[focusables.length - 1].focus();
+    }
+  } else if (currentIdx === -1 || currentIdx >= focusables.length - 1) {
+    event.preventDefault();
+    focusables[0].focus();
+  }
+}
+
+async function refreshCommandPaletteFoldersSilently() {
+  if (!state.authenticated || !state.commandPaletteOpen) return;
+  const seq = ++commandPaletteFoldersSeq;
+  state.commandPaletteLoading = true;
+  setCommandPaletteStatus('正在加载收藏夹…');
+  try {
+    const result = await api('/api/bookmarks/folders');
+    if (seq !== commandPaletteFoldersSeq || !state.commandPaletteOpen || !state.authenticated) return;
+    if (result && result.ok && result.data && Array.isArray(result.data.folders)) {
+      state.bookmarkFolders = result.data.folders;
+      state.totalBookmarked = normalizeBookmarkCount(result.data.totalBookmarked);
+      state.commandPaletteItems = collectCommandPaletteItems();
+      renderCommandPaletteResults();
+    }
+  } catch (_) {
+    // Graceful degradation: ignore folder refresh failures in palette.
+  } finally {
+    if (seq === commandPaletteFoldersSeq) {
+      state.commandPaletteLoading = false;
+      setCommandPaletteStatus('');
+    }
+  }
+}
+
+function openCommandPalette() {
+  const modal = els.commandPaletteModal || $('command-palette-modal');
+  if (!modal) return;
+  if (state.commandPaletteOpen) return;
+
+  state.commandPaletteReturnFocus = (typeof document !== 'undefined' && document.activeElement)
+    ? document.activeElement
+    : null;
+  closeSearchDropdown();
+  state.commandPaletteMru = readCmdMruSafe();
+  state.commandPaletteQuery = '';
+  state.commandPaletteActiveIndex = 0;
+  state.commandPaletteItems = collectCommandPaletteItems();
+  state.commandPaletteOpen = true;
+
+  modal.hidden = false;
+  if (document.body && document.body.classList) {
+    document.body.classList.add('modal-open');
+  }
+  const triggerBtn = els.commandPaletteBtn || $('open-command-palette-btn');
+  if (triggerBtn && typeof triggerBtn.setAttribute === 'function') {
+    triggerBtn.setAttribute('aria-expanded', 'true');
+  }
+  const inputEl = els.commandPaletteInput || $('command-palette-input');
+  if (inputEl) inputEl.value = '';
+  setCommandPaletteStatus('');
+  renderCommandPaletteResults();
+  if (inputEl && typeof inputEl.focus === 'function') {
+    inputEl.focus();
+  }
+
+  ensureCommandPaletteModule().then((mod) => {
+    if (!mod || !state.commandPaletteOpen) return;
+    state.commandPaletteMru = readCmdMruSafe();
+    renderCommandPaletteResults();
+  });
+
+  if (state.authenticated && (!Array.isArray(state.bookmarkFolders) || state.bookmarkFolders.length === 0)) {
+    refreshCommandPaletteFoldersSilently();
+  }
+}
+
+function closeCommandPalette({ restoreFocus = true } = {}) {
+  const modal = els.commandPaletteModal || $('command-palette-modal');
+  const prevFocus = state.commandPaletteReturnFocus;
+  state.commandPaletteReturnFocus = null;
+  commandPaletteFoldersSeq += 1;
+  state.commandPaletteLoading = false;
+  state.commandPaletteOpen = false;
+  state.commandPaletteQuery = '';
+  state.commandPaletteActiveIndex = 0;
+
+  if (modal) modal.hidden = true;
+  const triggerBtn = els.commandPaletteBtn || $('open-command-palette-btn');
+  if (triggerBtn && typeof triggerBtn.setAttribute === 'function') {
+    triggerBtn.setAttribute('aria-expanded', 'false');
+  }
+  const inputEl = els.commandPaletteInput || $('command-palette-input');
+  if (inputEl) {
+    inputEl.value = '';
+    if (typeof inputEl.setAttribute === 'function') {
+      inputEl.setAttribute('aria-activedescendant', '');
+    }
+  }
+  setCommandPaletteStatus('');
+
+  const anyOtherModalOpen = Boolean(
+    state.activeModal ||
+    state.profileModalOpen ||
+    state.bookmarkModalNoteId !== null ||
+    state.lightboxOpen ||
+    state.exportCardOpen
+  );
+  if (!anyOtherModalOpen && document.body && document.body.classList) {
+    document.body.classList.remove('modal-open');
+  }
+
+  if (restoreFocus) {
+    restoreFocusAfterCommandPalette(prevFocus);
+  }
+}
+
+function toggleCommandPalette() {
+  if (state.commandPaletteOpen) {
+    closeCommandPalette({ restoreFocus: true });
+  } else {
+    openCommandPalette();
+  }
+}
+
+function executeCommandPaletteResult(entry) {
+  if (!entry || !entry.item) return;
+  const item = entry.item;
+  recordCmdMruSafe(item.id);
+  const opensNewModal = Boolean(item.opensNewModal);
+  closeCommandPalette({ restoreFocus: !opensNewModal });
+
+  switch (item.actionType) {
+    case 'compose': {
+      state.pendingDetailNoteId = null;
+      if (!state.authenticated || !state.user) {
+        state.pendingCompose = true;
+        openAuthModal('请先登录后再发布笔记');
+      } else {
+        openComposeModal();
+      }
+      break;
+    }
+    case 'toggle-theme': {
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark', { persist: true });
+      break;
+    }
+    case 'notifications': {
+      if (!state.authenticated || !state.user) {
+        openAuthModal('请先登录后查看消息通知');
+      } else {
+        openNotificationsModal();
+      }
+      break;
+    }
+    case 'reset-filters': {
+      resetFilters();
+      break;
+    }
+    case 'note': {
+      if (item.noteId != null) {
+        openDetail(item.noteId);
+      }
+      break;
+    }
+    case 'tag': {
+      if (state.feed === 'bookmarks' || state.viewMode === 'bookmarks') {
+        state.feed = 'discover';
+        state.viewMode = 'feed';
+        state.activeFolderId = null;
+        hideFolderInlineForm();
+        updateViewModeUI();
+      }
+      state.activeTag = item.tag || '';
+      renderTagBar();
+      renderSearchDropdown();
+      loadNotes();
+      break;
+    }
+    case 'author': {
+      if (item.authorId != null) {
+        openProfileModal(item.authorId);
+      }
+      break;
+    }
+    case 'folder': {
+      if (!state.authenticated) {
+        state.pendingBookmarksView = true;
+        openAuthModal('请先登录后再查看我的收藏');
+        return;
+      }
+      state.feed = 'bookmarks';
+      state.viewMode = 'bookmarks';
+      state.activeFolderId = item.folderId;
+      hideFolderInlineForm();
+      updateViewModeUI();
+      renderBookmarkFolderBar();
+      loadNotes();
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 /* ---------- Static Event Bindings ---------- */
@@ -4989,6 +5748,101 @@ function bindStaticListeners() {
   if (themeToggleBtn) {
     themeToggleBtn.addEventListener('click', () => {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark', { persist: true });
+    });
+  }
+
+  const commandPaletteTriggerBtn = els.commandPaletteBtn || $('open-command-palette-btn');
+  if (commandPaletteTriggerBtn) {
+    commandPaletteTriggerBtn.addEventListener('click', () => {
+      toggleCommandPalette();
+    });
+  }
+  const commandPaletteModal = els.commandPaletteModal || $('command-palette-modal');
+  if (commandPaletteModal) {
+    commandPaletteModal.addEventListener('click', (e) => {
+      if (e.target === commandPaletteModal) {
+        closeCommandPalette({ restoreFocus: true });
+      }
+    });
+  }
+  const commandPaletteCloseBtn = $('command-palette-close-btn');
+  if (commandPaletteCloseBtn) {
+    commandPaletteCloseBtn.addEventListener('click', () => {
+      closeCommandPalette({ restoreFocus: true });
+    });
+  }
+  const commandPaletteInput = els.commandPaletteInput || $('command-palette-input');
+  if (commandPaletteInput) {
+    commandPaletteInput.addEventListener('input', (e) => {
+      if (isCommandPaletteImeComposingFallback(e)) return;
+      state.commandPaletteQuery = commandPaletteInput.value || '';
+      state.commandPaletteActiveIndex = 0;
+      renderCommandPaletteResults();
+    });
+    commandPaletteInput.addEventListener('compositionend', () => {
+      state.commandPaletteQuery = commandPaletteInput.value || '';
+      state.commandPaletteActiveIndex = 0;
+      renderCommandPaletteResults();
+    });
+    commandPaletteInput.addEventListener('keydown', (e) => {
+      if (isCommandPaletteImeComposingFallback(e)) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.commandPaletteActiveIndex = moveCmdIndex(
+          state.commandPaletteActiveIndex,
+          1,
+          state.commandPaletteResults.length
+        );
+        updateCommandPaletteActiveDom({ scroll: true });
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.commandPaletteActiveIndex = moveCmdIndex(
+          state.commandPaletteActiveIndex,
+          -1,
+          state.commandPaletteResults.length
+        );
+        updateCommandPaletteActiveDom({ scroll: true });
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const active = state.commandPaletteResults[state.commandPaletteActiveIndex];
+        if (active) executeCommandPaletteResult(active);
+      }
+    });
+  }
+  const commandPaletteList = els.commandPaletteList || $('command-palette-list');
+  if (commandPaletteList) {
+    commandPaletteList.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('[data-testid="cmd-palette-item"]')
+        : null;
+      if (!btn) return;
+      const idx = btn.dataset && btn.dataset.cmdIndex != null ? Number(btn.dataset.cmdIndex) : -1;
+      const entry = state.commandPaletteResults[idx];
+      if (entry) executeCommandPaletteResult(entry);
+    });
+    commandPaletteList.addEventListener('keydown', (e) => {
+      if (isCommandPaletteImeComposingFallback(e)) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.commandPaletteActiveIndex = moveCmdIndex(
+          state.commandPaletteActiveIndex,
+          1,
+          state.commandPaletteResults.length
+        );
+        updateCommandPaletteActiveDom({ scroll: true });
+        const activeBtn = $(`cmd-palette-option-${state.commandPaletteActiveIndex}`);
+        if (activeBtn && typeof activeBtn.focus === 'function') activeBtn.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.commandPaletteActiveIndex = moveCmdIndex(
+          state.commandPaletteActiveIndex,
+          -1,
+          state.commandPaletteResults.length
+        );
+        updateCommandPaletteActiveDom({ scroll: true });
+        const activeBtn = $(`cmd-palette-option-${state.commandPaletteActiveIndex}`);
+        if (activeBtn && typeof activeBtn.focus === 'function') activeBtn.focus();
+      }
     });
   }
 
@@ -5024,7 +5878,7 @@ function bindStaticListeners() {
       clearTimeout(searchTimer);
       closeSearchDropdown();
       applySearch(els.searchInput.value, { recordHistory: true });
-    } else if (e.key === 'Escape' && !state.activeModal && !state.profileModalOpen) {
+    } else if (e.key === 'Escape' && !state.commandPaletteOpen && !state.activeModal && !state.profileModalOpen) {
       if (state.searchDropdownOpen) {
         closeSearchDropdown();
       } else {
@@ -5657,7 +6511,11 @@ function bindStaticListeners() {
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.exportCardOpen && !state.lightboxOpen) {
+    if (state.commandPaletteOpen && e.key === 'Tab') {
+      handleCommandPaletteTabTrap(e);
+      return;
+    }
+    if (e.key === 'Escape' && state.exportCardOpen && !state.lightboxOpen && !state.commandPaletteOpen) {
       e.preventDefault();
       closeExportCardModal();
       return;
@@ -5671,9 +6529,19 @@ function bindStaticListeners() {
       state.detailImages.length,
       state.profileModalOpen,
       state.searchDropdownOpen,
-      state.exportCardOpen
+      state.exportCardOpen,
+      state.commandPaletteOpen,
+      isDeleteConfirmOpen()
     );
-    if (action === 'close-lightbox') {
+    if (action === 'toggle-command-palette') {
+      e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      toggleCommandPalette();
+    } else if (action === 'close-command-palette') {
+      e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      closeCommandPalette({ restoreFocus: true });
+    } else if (action === 'close-lightbox') {
       e.preventDefault();
       closeLightbox();
     } else if (action === 'close-export-card-modal') {
@@ -5706,6 +6574,7 @@ function bindStaticListeners() {
 
 async function init() {
   applyTheme(resolveInitialTheme(), { persist: false });
+  syncCommandPaletteShortcutHint();
   bindSystemThemeListener();
   bindStaticListeners();
   renderHeaderAuth();

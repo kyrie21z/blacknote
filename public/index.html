@@ -74,6 +74,22 @@
 
       <div class="header-actions">
         <button
+          class="btn btn-ghost cmd-trigger-btn"
+          type="button"
+          id="open-command-palette-btn"
+          data-testid="open-command-palette-btn"
+          aria-label="打开命令面板"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+        >
+          <svg class="cmd-trigger-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="16.5" y1="16.5" x2="21" y2="21"></line>
+          </svg>
+          <span class="cmd-trigger-label">命令</span>
+          <kbd class="cmd-trigger-kbd" id="cmd-trigger-kbd">Ctrl K</kbd>
+        </button>
+        <button
           class="btn btn-ghost theme-toggle-btn"
           type="button"
           id="theme-toggle-btn"
@@ -551,6 +567,62 @@
           <button class="btn btn-outline" type="button" id="export-card-copy-btn" data-testid="export-card-copy-btn">复制图片</button>
           <button class="btn btn-primary" type="button" id="export-card-download-btn" data-testid="export-card-download-btn">下载 PNG</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette Modal -->
+  <div
+    class="modal-overlay cmd-palette-overlay"
+    id="command-palette-modal"
+    data-testid="command-palette-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="命令面板"
+    hidden
+  >
+    <div class="modal-panel cmd-palette-panel" id="command-palette-panel">
+      <div class="cmd-palette-input-row">
+        <svg class="cmd-palette-search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="16.5" y1="16.5" x2="21" y2="21"></line>
+        </svg>
+        <input
+          class="cmd-palette-input"
+          id="command-palette-input"
+          data-testid="command-palette-input"
+          type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls="command-palette-list"
+          aria-activedescendant=""
+          aria-label="搜索命令、笔记、标签、作者或收藏夹"
+          placeholder="输入命令、笔记标题、标签、作者..."
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button
+          class="cmd-palette-esc-btn"
+          type="button"
+          id="command-palette-close-btn"
+          data-testid="command-palette-close-btn"
+          aria-label="关闭命令面板"
+        >ESC</button>
+      </div>
+      <div class="cmd-palette-status" id="command-palette-status" data-testid="command-palette-status" role="status" aria-live="polite" hidden></div>
+      <div
+        class="cmd-palette-list"
+        id="command-palette-list"
+        data-testid="command-palette-list"
+        role="listbox"
+        aria-label="命令结果"
+      ></div>
+      <div class="cmd-palette-footer" aria-hidden="true">
+        <span class="cmd-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+        <span class="cmd-hint"><kbd>Enter</kbd> 执行</span>
+        <span class="cmd-hint"><kbd>Tab</kbd> 切换焦点</span>
+        <span class="cmd-hint"><kbd>Esc</kbd> 关闭</span>
       </div>
     </div>
   </div>
