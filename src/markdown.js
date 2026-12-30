@@ -1351,3 +1351,1249 @@ export function formatReadingTime(minutes) {
   const normalized = Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 1;
   return `约 ${normalized} 分钟`;
 }
+
+/* ---------- F9: Code Syntax Highlighting & TOC Helpers (Pure, Browser-Safe) ---------- */
+
+const CODE_LANG_ALIASES = Object.freeze({
+  js: 'javascript',
+  javascript: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'javascript',
+  ts: 'typescript',
+  typescript: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  tsx: 'typescript',
+  py: 'python',
+  python: 'python',
+  python3: 'python',
+  sh: 'bash',
+  shell: 'bash',
+  bash: 'bash',
+  zsh: 'bash',
+  sql: 'sql',
+  json: 'json',
+  jsonc: 'json',
+  html: 'html',
+  htm: 'html',
+  xml: 'html',
+  svg: 'html',
+  css: 'css',
+  go: 'go',
+  golang: 'go',
+});
+
+export function normalizeCodeLanguage(lang) {
+  const key = String(lang ?? '').trim().toLowerCase();
+  if (!key) return '';
+  return Object.prototype.hasOwnProperty.call(CODE_LANG_ALIASES, key)
+    ? CODE_LANG_ALIASES[key]
+    : '';
+}
+
+const JS_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'debugger', 'default', 'delete', 'do', 'else', 'export', 'extends', 'false',
+  'finally', 'for', 'from', 'function', 'get', 'if', 'import', 'in',
+  'instanceof', 'let', 'new', 'null', 'of', 'return', 'set', 'static',
+  'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'undefined',
+  'var', 'void', 'while', 'with', 'yield', 'as',
+]);
+
+const TS_EXTRA_KEYWORDS = new Set([
+  'abstract', 'any', 'declare', 'enum', 'implements', 'infer', 'interface',
+  'is', 'keyof', 'module', 'namespace', 'never', 'override', 'private',
+  'protected', 'public', 'readonly', 'satisfies', 'type', 'unknown',
+]);
+
+const JS_TYPES = new Set([
+  'Array', 'BigInt', 'Boolean', 'Date', 'Error', 'Function', 'JSON', 'Map',
+  'Math', 'Number', 'Object', 'Promise', 'Proxy', 'Reflect', 'RegExp', 'Set',
+  'Symbol', 'WeakMap', 'WeakSet', 'Uint8Array', 'Int32Array', 'Float64Array',
+  'ArrayBuffer', 'DataView', 'URL', 'URLSearchParams', 'Headers', 'Request',
+  'Response', 'String', 'Buffer',
+]);
+
+const TS_PRIMITIVE_TYPES = new Set([
+  'boolean', 'bigint', 'number', 'object', 'string', 'symbol',
+  'Record', 'Partial', 'Required', 'Readonly', 'Pick', 'Omit', 'Exclude',
+  'Extract', 'NonNullable', 'ReturnType', 'Parameters', 'ConstructorParameters',
+  'InstanceType', 'Awaited', 'ReadonlyArray',
+]);
+
+const PY_KEYWORDS = new Set([
+  'and', 'as', 'assert', 'async', 'await', 'break', 'case', 'class',
+  'continue', 'def', 'del', 'elif', 'else', 'except', 'False', 'finally',
+  'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'match',
+  'None', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'True', 'try',
+  'while', 'with', 'yield',
+]);
+
+const PY_TYPES = new Set([
+  'Any', 'bool', 'bytes', 'Callable', 'cls', 'dict', 'Dict', 'float',
+  'frozenset', 'int', 'Iterable', 'list', 'List', 'Mapping', 'object',
+  'Optional', 'self', 'Sequence', 'set', 'Set', 'str', 'tuple', 'Tuple',
+  'type', 'Union', 'range', 'len', 'print', 'enumerate', 'zip', 'map',
+  'filter', 'sum', 'min', 'max', 'sorted', 'reversed', 'any', 'all',
+  'isinstance', 'issubclass', 'super',
+]);
+
+const BASH_KEYWORDS = new Set([
+  'if', 'then', 'elif', 'else', 'fi', 'for', 'in', 'do', 'done', 'while',
+  'until', 'case', 'esac', 'select', 'function', 'return', 'exit', 'local',
+  'export', 'unset', 'readonly', 'shift', 'trap', 'source', 'eval', 'exec',
+  'set', 'true', 'false', 'echo', 'printf', 'cd', 'pwd', 'ls', 'cp', 'mv',
+  'rm', 'mkdir', 'rmdir', 'cat', 'grep', 'sed', 'awk', 'find', 'xargs',
+  'curl', 'wget', 'git', 'node', 'npm', 'npx', 'python', 'python3', 'pip',
+  'docker', 'sudo', 'chmod', 'chown', 'test', 'read', 'kill', 'ps', 'tar',
+  'touch', 'head', 'tail', 'sort', 'uniq', 'wc', 'tee', 'mkdir', 'env',
+]);
+
+const SQL_KEYWORDS = new Set([
+  'ADD', 'ALL', 'ALTER', 'ANALYZE', 'AND', 'AS', 'ASC', 'AVG', 'BEGIN',
+  'BETWEEN', 'BY', 'CASE', 'CAST', 'CHECK', 'COALESCE', 'COLUMN', 'COMMIT',
+  'CONFLICT', 'CONSTRAINT', 'COUNT', 'CREATE', 'CROSS', 'DATABASE', 'DEFAULT',
+  'DELETE', 'DESC', 'DISTINCT', 'DO', 'DROP', 'ELSE', 'END', 'EXISTS',
+  'EXPLAIN', 'FALSE', 'FOREIGN', 'FROM', 'FULL', 'GROUP', 'HAVING', 'IF',
+  'ILIKE', 'IN', 'INDEX', 'INNER', 'INSERT', 'INTO', 'IS', 'JOIN', 'KEY',
+  'LEFT', 'LIKE', 'LIMIT', 'MAX', 'MIN', 'NOT', 'NOTHING', 'NULL', 'OFFSET',
+  'ON', 'OR', 'ORDER', 'OUTER', 'PRAGMA', 'PRIMARY', 'RECURSIVE',
+  'REFERENCES', 'RETURNING', 'RIGHT', 'ROLLBACK', 'SCHEMA', 'SELECT', 'SET',
+  'SUM', 'TABLE', 'THEN', 'TRANSACTION', 'TRIGGER', 'TRUE', 'UNION', 'UNIQUE',
+  'UPDATE', 'USING', 'VALUES', 'VIEW', 'WHEN', 'WHERE', 'WITH',
+]);
+
+const SQL_TYPES = new Set([
+  'BIGINT', 'BLOB', 'BOOL', 'BOOLEAN', 'CHAR', 'DATE', 'DATETIME', 'DECIMAL',
+  'DOUBLE', 'FLOAT', 'INT', 'INTEGER', 'JSON', 'JSONB', 'NUMERIC', 'REAL',
+  'SMALLINT', 'TEXT', 'TIME', 'TIMESTAMP', 'UUID', 'VARCHAR',
+]);
+
+const GO_KEYWORDS = new Set([
+  'break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else',
+  'fallthrough', 'false', 'for', 'func', 'go', 'goto', 'if', 'import',
+  'interface', 'iota', 'map', 'nil', 'package', 'range', 'return', 'select',
+  'struct', 'switch', 'true', 'type', 'var',
+]);
+
+const GO_TYPES = new Set([
+  'any', 'append', 'bool', 'byte', 'cap', 'clear', 'close', 'comparable',
+  'complex', 'complex64', 'complex128', 'copy', 'delete', 'error', 'float32',
+  'float64', 'imag', 'int', 'int8', 'int16', 'int32', 'int64', 'len', 'make',
+  'max', 'min', 'new', 'panic', 'print', 'println', 'real', 'recover', 'rune',
+  'string', 'uint', 'uint8', 'uint16', 'uint32', 'uint64', 'uintptr',
+]);
+
+const JSON_KEYWORDS = new Set(['true', 'false', 'null']);
+
+function isAsciiDigit(c) {
+  return c >= 48 && c <= 57;
+}
+
+function isHexDigit(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+function isAsciiAlpha(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isIdentStart(c) {
+  return isAsciiAlpha(c) || c === 95 || c === 36;
+}
+
+function isIdentPart(c) {
+  return isAsciiAlpha(c) || isAsciiDigit(c) || c === 95 || c === 36;
+}
+
+function isSimpleIdentStart(c) {
+  return isAsciiAlpha(c) || c === 95;
+}
+
+function isSimpleIdentPart(c) {
+  return isAsciiAlpha(c) || isAsciiDigit(c) || c === 95;
+}
+
+function isPascalCase(word) {
+  if (word.length < 2) return false;
+  const first = word.charCodeAt(0);
+  if (first < 65 || first > 90) return false;
+  for (let i = 1; i < word.length; i += 1) {
+    const c = word.charCodeAt(i);
+    if (c >= 97 && c <= 122) return true;
+  }
+  return false;
+}
+
+function pushToken(tokens, type, value) {
+  if (!value) return;
+  if (tokens.length > 0 && tokens[tokens.length - 1].type === type) {
+    tokens[tokens.length - 1].value += value;
+  } else {
+    tokens.push({ type, value });
+  }
+}
+
+function scanLineComment(src, i, len) {
+  const nl = src.indexOf('\n', i);
+  return nl === -1 ? len : nl;
+}
+
+function scanBlockComment(src, i, len) {
+  const close = src.indexOf('*/', i + 2);
+  return close === -1 ? len : close + 2;
+}
+
+function scanQuotedString(src, i, len, quoteCode, allowEscape) {
+  let k = i + 1;
+  while (k < len) {
+    const c = src.charCodeAt(k);
+    if (allowEscape && c === 92) {
+      k += k + 1 < len ? 2 : 1;
+      continue;
+    }
+    if (c === quoteCode) {
+      return k + 1;
+    }
+    k += 1;
+  }
+  return len;
+}
+
+function scanTripleString(src, i, len, quoteCode, allowEscape) {
+  let k = i + 3;
+  while (k < len) {
+    const c = src.charCodeAt(k);
+    if (allowEscape && c === 92) {
+      k += k + 1 < len ? 2 : 1;
+      continue;
+    }
+    if (
+      c === quoteCode &&
+      k + 2 < len &&
+      src.charCodeAt(k + 1) === quoteCode &&
+      src.charCodeAt(k + 2) === quoteCode
+    ) {
+      return k + 3;
+    }
+    k += 1;
+  }
+  return len;
+}
+
+function scanDoubledQuoteString(src, i, len, quoteCode) {
+  let k = i + 1;
+  while (k < len) {
+    if (src.charCodeAt(k) === quoteCode) {
+      if (k + 1 < len && src.charCodeAt(k + 1) === quoteCode) {
+        k += 2;
+        continue;
+      }
+      return k + 1;
+    }
+    k += 1;
+  }
+  return len;
+}
+
+function scanNumber(src, i, len, allowSuffix) {
+  let k = i;
+  if (src.charCodeAt(k) === 48 && k + 1 < len) {
+    const next = src.charCodeAt(k + 1);
+    if (next === 120 || next === 88) {
+      k += 2;
+      while (k < len && (isHexDigit(src.charCodeAt(k)) || src.charCodeAt(k) === 95)) k += 1;
+      if (allowSuffix && k < len && (src.charCodeAt(k) === 110 || src.charCodeAt(k) === 106 || src.charCodeAt(k) === 74)) k += 1;
+      return k;
+    }
+    if (next === 98 || next === 66) {
+      k += 2;
+      while (k < len && (src.charCodeAt(k) === 48 || src.charCodeAt(k) === 49 || src.charCodeAt(k) === 95)) k += 1;
+      if (allowSuffix && k < len && src.charCodeAt(k) === 110) k += 1;
+      return k;
+    }
+    if (next === 111 || next === 79) {
+      k += 2;
+      while (k < len && ((src.charCodeAt(k) >= 48 && src.charCodeAt(k) <= 55) || src.charCodeAt(k) === 95)) k += 1;
+      if (allowSuffix && k < len && src.charCodeAt(k) === 110) k += 1;
+      return k;
+    }
+  }
+  while (k < len && (isAsciiDigit(src.charCodeAt(k)) || src.charCodeAt(k) === 95)) k += 1;
+  if (k < len && src.charCodeAt(k) === 46 && k + 1 < len && isAsciiDigit(src.charCodeAt(k + 1))) {
+    k += 1;
+    while (k < len && (isAsciiDigit(src.charCodeAt(k)) || src.charCodeAt(k) === 95)) k += 1;
+  }
+  if (k < len && (src.charCodeAt(k) === 101 || src.charCodeAt(k) === 69)) {
+    let e = k + 1;
+    if (e < len && (src.charCodeAt(e) === 43 || src.charCodeAt(e) === 45)) e += 1;
+    if (e < len && isAsciiDigit(src.charCodeAt(e))) {
+      k = e + 1;
+      while (k < len && (isAsciiDigit(src.charCodeAt(k)) || src.charCodeAt(k) === 95)) k += 1;
+    }
+  }
+  if (allowSuffix && k < len) {
+    const s = src.charCodeAt(k);
+    if (s === 110 || s === 106 || s === 74 || s === 105) k += 1;
+  }
+  return k;
+}
+
+function isOperatorChar(c) {
+  return (
+    c === 43 || c === 45 || c === 42 || c === 47 || c === 37 ||
+    c === 61 || c === 33 || c === 60 || c === 62 || c === 38 ||
+    c === 124 || c === 94 || c === 126 || c === 63 || c === 58
+  );
+}
+
+function isPunctChar(c) {
+  return (
+    c === 40 || c === 41 || c === 123 || c === 125 ||
+    c === 91 || c === 93 || c === 44 || c === 59 || c === 46
+  );
+}
+
+function tokenizeJsTs(src, isTs) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 47 && i + 1 < len) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        const end = scanLineComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (next === 42) {
+        const end = scanBlockComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+    }
+    if (c === 39 || c === 34 || c === 96) {
+      const end = scanQuotedString(src, i, len, c, true);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isAsciiDigit(c) || (c === 46 && i + 1 < len && isAsciiDigit(src.charCodeAt(i + 1)))) {
+      let end;
+      if (c === 46) {
+        end = i + 1;
+        while (end < len && (isAsciiDigit(src.charCodeAt(end)) || src.charCodeAt(end) === 95)) end += 1;
+        if (end < len && (src.charCodeAt(end) === 101 || src.charCodeAt(end) === 69)) {
+          let e = end + 1;
+          if (e < len && (src.charCodeAt(e) === 43 || src.charCodeAt(e) === 45)) e += 1;
+          if (e < len && isAsciiDigit(src.charCodeAt(e))) {
+            end = e + 1;
+            while (end < len && (isAsciiDigit(src.charCodeAt(end)) || src.charCodeAt(end) === 95)) end += 1;
+          }
+        }
+      } else {
+        end = scanNumber(src, i, len, true);
+      }
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && isIdentPart(src.charCodeAt(k))) k += 1;
+      const word = src.slice(i, k);
+      let type = 'plain';
+      if (JS_KEYWORDS.has(word) || (isTs && TS_EXTRA_KEYWORDS.has(word))) {
+        type = 'keyword';
+      } else if (JS_TYPES.has(word) || (isTs && TS_PRIMITIVE_TYPES.has(word)) || isPascalCase(word)) {
+        type = 'type';
+      }
+      pushToken(tokens, type, word);
+      i = k;
+      continue;
+    }
+    if (c === 46 && i + 2 < len && src.charCodeAt(i + 1) === 46 && src.charCodeAt(i + 2) === 46) {
+      pushToken(tokens, 'operator', '...');
+      i += 3;
+      continue;
+    }
+    if (isOperatorChar(c)) {
+      pushToken(tokens, 'operator', src[i]);
+      i += 1;
+      continue;
+    }
+    if (isPunctChar(c)) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function isPythonStringPrefix(src, i, len) {
+  let k = i;
+  const c1 = src.charCodeAt(k);
+  const isP = (ch) =>
+    ch === 114 || ch === 82 || ch === 102 || ch === 70 ||
+    ch === 98 || ch === 66 || ch === 117 || ch === 85;
+  if (!isP(c1)) return -1;
+  k += 1;
+  if (k < len) {
+    const q = src.charCodeAt(k);
+    if (q === 39 || q === 34) return k;
+    if (isP(q) && k + 1 < len) {
+      const q2 = src.charCodeAt(k + 1);
+      if (q2 === 39 || q2 === 34) return k + 1;
+    }
+  }
+  return -1;
+}
+
+function tokenizePython(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 35) {
+      const end = scanLineComment(src, i, len);
+      pushToken(tokens, 'comment', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 64 && i + 1 < len && isSimpleIdentStart(src.charCodeAt(i + 1))) {
+      let k = i + 2;
+      while (k < len && (isSimpleIdentPart(src.charCodeAt(k)) || src.charCodeAt(k) === 46)) k += 1;
+      pushToken(tokens, 'attr', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    const prefixQuoteIdx = isPythonStringPrefix(src, i, len);
+    if (prefixQuoteIdx !== -1 || c === 39 || c === 34) {
+      const qIdx = prefixQuoteIdx !== -1 ? prefixQuoteIdx : i;
+      const q = src.charCodeAt(qIdx);
+      let end;
+      if (qIdx + 2 < len && src.charCodeAt(qIdx + 1) === q && src.charCodeAt(qIdx + 2) === q) {
+        end = scanTripleString(src, qIdx, len, q, true);
+      } else {
+        end = scanQuotedString(src, qIdx, len, q, true);
+      }
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isAsciiDigit(c)) {
+      const end = scanNumber(src, i, len, true);
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isSimpleIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && isSimpleIdentPart(src.charCodeAt(k))) k += 1;
+      const word = src.slice(i, k);
+      let type = 'plain';
+      if (PY_KEYWORDS.has(word)) {
+        type = 'keyword';
+      } else if (PY_TYPES.has(word) || isPascalCase(word)) {
+        type = 'type';
+      }
+      pushToken(tokens, type, word);
+      i = k;
+      continue;
+    }
+    if (isOperatorChar(c)) {
+      pushToken(tokens, 'operator', src[i]);
+      i += 1;
+      continue;
+    }
+    if (isPunctChar(c)) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function tokenizeBash(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 35) {
+      const prev = i > 0 ? src.charCodeAt(i - 1) : 10;
+      if (prev === 10 || prev === 13 || prev === 32 || prev === 9 || prev === 59 || prev === 124 || prev === 38) {
+        const end = scanLineComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+    }
+    if (c === 39) {
+      const end = scanQuotedString(src, i, len, 39, false);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 34) {
+      const end = scanQuotedString(src, i, len, 34, true);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 36) {
+      if (i + 1 < len && src.charCodeAt(i + 1) === 123) {
+        const close = src.indexOf('}', i + 2);
+        const end = close === -1 ? len : close + 1;
+        pushToken(tokens, 'attr', src.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (i + 1 < len) {
+        const next = src.charCodeAt(i + 1);
+        if (isSimpleIdentStart(next)) {
+          let k = i + 2;
+          while (k < len && isSimpleIdentPart(src.charCodeAt(k))) k += 1;
+          pushToken(tokens, 'attr', src.slice(i, k));
+          i = k;
+          continue;
+        }
+        if (isAsciiDigit(next) || next === 63 || next === 64 || next === 42 || next === 35 || next === 36 || next === 33) {
+          pushToken(tokens, 'attr', src.slice(i, i + 2));
+          i += 2;
+          continue;
+        }
+      }
+    }
+    if (isAsciiDigit(c)) {
+      const end = scanNumber(src, i, len, false);
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isSimpleIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && (isSimpleIdentPart(src.charCodeAt(k)) || src.charCodeAt(k) === 45)) k += 1;
+      const word = src.slice(i, k);
+      const prev = i > 0 ? src.charCodeAt(i - 1) : 10;
+      const afterFlag = prev === 45;
+      pushToken(tokens, !afterFlag && BASH_KEYWORDS.has(word) ? 'keyword' : 'plain', word);
+      i = k;
+      continue;
+    }
+    if (isOperatorChar(c)) {
+      pushToken(tokens, 'operator', src[i]);
+      i += 1;
+      continue;
+    }
+    if (isPunctChar(c)) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function tokenizeSql(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 45 && i + 1 < len && src.charCodeAt(i + 1) === 45) {
+      const end = scanLineComment(src, i, len);
+      pushToken(tokens, 'comment', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
+      const end = scanBlockComment(src, i, len);
+      pushToken(tokens, 'comment', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 39) {
+      const end = scanDoubledQuoteString(src, i, len, 39);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 34) {
+      const end = scanDoubledQuoteString(src, i, len, 34);
+      pushToken(tokens, 'attr', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isAsciiDigit(c)) {
+      const end = scanNumber(src, i, len, false);
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isSimpleIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && isSimpleIdentPart(src.charCodeAt(k))) k += 1;
+      const word = src.slice(i, k);
+      const upper = word.toUpperCase();
+      let type = 'plain';
+      if (SQL_KEYWORDS.has(upper)) type = 'keyword';
+      else if (SQL_TYPES.has(upper)) type = 'type';
+      pushToken(tokens, type, word);
+      i = k;
+      continue;
+    }
+    if (isOperatorChar(c)) {
+      pushToken(tokens, 'operator', src[i]);
+      i += 1;
+      continue;
+    }
+    if (isPunctChar(c)) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function tokenizeJson(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 47 && i + 1 < len) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        const end = scanLineComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (next === 42) {
+        const end = scanBlockComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+    }
+    if (c === 34) {
+      const end = scanQuotedString(src, i, len, 34, true);
+      let peek = end;
+      while (peek < len) {
+        const pc = src.charCodeAt(peek);
+        if (pc !== 32 && pc !== 9 && pc !== 10 && pc !== 13) break;
+        peek += 1;
+      }
+      const isKey = peek < len && src.charCodeAt(peek) === 58;
+      pushToken(tokens, isKey ? 'attr' : 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isAsciiDigit(c) || (c === 45 && i + 1 < len && isAsciiDigit(src.charCodeAt(i + 1)))) {
+      const numStart = c === 45 ? i + 1 : i;
+      const end = scanNumber(src, numStart, len, false);
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isSimpleIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && isSimpleIdentPart(src.charCodeAt(k))) k += 1;
+      const word = src.slice(i, k);
+      pushToken(tokens, JSON_KEYWORDS.has(word) ? 'keyword' : 'plain', word);
+      i = k;
+      continue;
+    }
+    if (c === 123 || c === 125 || c === 91 || c === 93 || c === 58 || c === 44) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function tokenizeHtml(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) {
+      pushToken(tokens, 'plain', src.slice(i, len));
+      break;
+    }
+    if (lt > i) {
+      pushToken(tokens, 'plain', src.slice(i, lt));
+      i = lt;
+    }
+    if (src.startsWith('<!--', i)) {
+      const close = src.indexOf('-->', i + 4);
+      const end = close === -1 ? len : close + 3;
+      pushToken(tokens, 'comment', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    let k = i + 1;
+    let isClosing = false;
+    if (k < len && src.charCodeAt(k) === 47) {
+      isClosing = true;
+      k += 1;
+    }
+    if (
+      k < len &&
+      (isAsciiAlpha(src.charCodeAt(k)) || src.charCodeAt(k) === 33 || src.charCodeAt(k) === 63)
+    ) {
+      pushToken(tokens, 'punct', isClosing ? '</' : '<');
+      let nameEnd = k + 1;
+      while (nameEnd < len) {
+        const nc = src.charCodeAt(nameEnd);
+        if (
+          nc === 32 || nc === 9 || nc === 10 || nc === 13 ||
+          nc === 62 || nc === 47 || nc === 61
+        ) {
+          break;
+        }
+        nameEnd += 1;
+      }
+      pushToken(tokens, 'keyword', src.slice(k, nameEnd));
+      i = nameEnd;
+
+      while (i < len) {
+        const c = src.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13) {
+          let w = i + 1;
+          while (w < len) {
+            const wc = src.charCodeAt(w);
+            if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+            w += 1;
+          }
+          pushToken(tokens, 'plain', src.slice(i, w));
+          i = w;
+          continue;
+        }
+        if (c === 62) {
+          pushToken(tokens, 'punct', '>');
+          i += 1;
+          break;
+        }
+        if (c === 47 && i + 1 < len && src.charCodeAt(i + 1) === 62) {
+          pushToken(tokens, 'punct', '/>');
+          i += 2;
+          break;
+        }
+        if (c === 61) {
+          pushToken(tokens, 'punct', '=');
+          i += 1;
+          continue;
+        }
+        if (c === 34 || c === 39) {
+          const end = scanQuotedString(src, i, len, c, false);
+          pushToken(tokens, 'string', src.slice(i, end));
+          i = end;
+          continue;
+        }
+        let aEnd = i + 1;
+        while (aEnd < len) {
+          const ac = src.charCodeAt(aEnd);
+          if (
+            ac === 32 || ac === 9 || ac === 10 || ac === 13 ||
+            ac === 61 || ac === 62 || ac === 47 || ac === 34 || ac === 39
+          ) {
+            break;
+          }
+          aEnd += 1;
+        }
+        pushToken(tokens, 'attr', src.slice(i, aEnd));
+        i = aEnd;
+      }
+      continue;
+    }
+
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function isCssIdentChar(c) {
+  return isAsciiAlpha(c) || isAsciiDigit(c) || c === 95 || c === 45;
+}
+
+function tokenizeCss(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+  let blockStack = [];
+  let pendingAtRule = false;
+
+  const isDeclBlock = () => blockStack.length > 0 && blockStack[blockStack.length - 1] === 'decl';
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
+      const end = scanBlockComment(src, i, len);
+      pushToken(tokens, 'comment', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 39 || c === 34) {
+      const end = scanQuotedString(src, i, len, c, true);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 123) {
+      blockStack.push(pendingAtRule ? 'at' : 'decl');
+      pendingAtRule = false;
+      pushToken(tokens, 'punct', '{');
+      i += 1;
+      continue;
+    }
+    if (c === 125) {
+      if (blockStack.length > 0) blockStack.pop();
+      pendingAtRule = false;
+      pushToken(tokens, 'punct', '}');
+      i += 1;
+      continue;
+    }
+    if (c === 59) {
+      pendingAtRule = false;
+      pushToken(tokens, 'punct', ';');
+      i += 1;
+      continue;
+    }
+    if (c === 35 && i + 1 < len && isCssIdentChar(src.charCodeAt(i + 1))) {
+      let k = i + 1;
+      let allHex = true;
+      while (k < len && isCssIdentChar(src.charCodeAt(k))) {
+        if (!isHexDigit(src.charCodeAt(k))) allHex = false;
+        k += 1;
+      }
+      const hexLen = k - i - 1;
+      const isHexColor = allHex && (hexLen === 3 || hexLen === 4 || hexLen === 6 || hexLen === 8);
+      pushToken(tokens, isHexColor && isDeclBlock() ? 'number' : 'keyword', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 64 && i + 1 < len && isCssIdentChar(src.charCodeAt(i + 1))) {
+      let k = i + 1;
+      while (k < len && isCssIdentChar(src.charCodeAt(k))) k += 1;
+      const atName = src.slice(i, k).toLowerCase();
+      if (
+        atName === '@media' || atName === '@supports' || atName === '@layer' ||
+        atName === '@container' || atName === '@scope' || atName === '@keyframes'
+      ) {
+        pendingAtRule = true;
+      }
+      pushToken(tokens, 'keyword', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (
+      isAsciiDigit(c) ||
+      (c === 46 && i + 1 < len && isAsciiDigit(src.charCodeAt(i + 1)) && isDeclBlock()) ||
+      (c === 45 && i + 1 < len && isAsciiDigit(src.charCodeAt(i + 1)) && isDeclBlock())
+    ) {
+      let k = c === 45 ? i + 1 : i;
+      if (src.charCodeAt(k) === 46) {
+        k += 1;
+        while (k < len && isAsciiDigit(src.charCodeAt(k))) k += 1;
+      } else {
+        k = scanNumber(src, k, len, false);
+      }
+      if (k < len && src.charCodeAt(k) === 37) {
+        k += 1;
+      } else {
+        let u = k;
+        while (u < len && isAsciiAlpha(src.charCodeAt(u))) u += 1;
+        k = u;
+      }
+      pushToken(tokens, 'number', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (isSimpleIdentStart(c) || (c === 45 && i + 1 < len && isCssIdentChar(src.charCodeAt(i + 1)))) {
+      let k = i + 1;
+      while (k < len && isCssIdentChar(src.charCodeAt(k))) k += 1;
+      if (isDeclBlock() || pendingAtRule) {
+        let peek = k;
+        while (peek < len && (src.charCodeAt(peek) === 32 || src.charCodeAt(peek) === 9)) peek += 1;
+        const isProp = peek < len && src.charCodeAt(peek) === 58;
+        pushToken(tokens, isProp ? 'attr' : 'plain', src.slice(i, k));
+      } else {
+        pushToken(tokens, 'keyword', src.slice(i, k));
+      }
+      i = k;
+      continue;
+    }
+    if (c === 46 && i + 1 < len && isCssIdentChar(src.charCodeAt(i + 1)) && !isDeclBlock()) {
+      let k = i + 1;
+      while (k < len && isCssIdentChar(src.charCodeAt(k))) k += 1;
+      pushToken(tokens, 'keyword', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (
+      c === 58 || c === 44 || c === 40 || c === 41 ||
+      c === 91 || c === 93 || c === 62 || c === 43 || c === 126 ||
+      c === 42 || c === 61 || c === 46
+    ) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function tokenizeGo(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      let k = i + 1;
+      while (k < len) {
+        const wc = src.charCodeAt(k);
+        if (wc !== 32 && wc !== 9 && wc !== 10 && wc !== 13) break;
+        k += 1;
+      }
+      pushToken(tokens, 'plain', src.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (c === 47 && i + 1 < len) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        const end = scanLineComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (next === 42) {
+        const end = scanBlockComment(src, i, len);
+        pushToken(tokens, 'comment', src.slice(i, end));
+        i = end;
+        continue;
+      }
+    }
+    if (c === 96) {
+      const end = scanQuotedString(src, i, len, 96, false);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (c === 34 || c === 39) {
+      const end = scanQuotedString(src, i, len, c, true);
+      pushToken(tokens, 'string', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isAsciiDigit(c)) {
+      const end = scanNumber(src, i, len, true);
+      pushToken(tokens, 'number', src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (isSimpleIdentStart(c)) {
+      let k = i + 1;
+      while (k < len && isSimpleIdentPart(src.charCodeAt(k))) k += 1;
+      const word = src.slice(i, k);
+      let type = 'plain';
+      if (GO_KEYWORDS.has(word)) type = 'keyword';
+      else if (GO_TYPES.has(word) || isPascalCase(word)) type = 'type';
+      pushToken(tokens, type, word);
+      i = k;
+      continue;
+    }
+    if (c === 58 && i + 1 < len && src.charCodeAt(i + 1) === 61) {
+      pushToken(tokens, 'operator', ':=');
+      i += 2;
+      continue;
+    }
+    if (c === 60 && i + 1 < len && src.charCodeAt(i + 1) === 45) {
+      pushToken(tokens, 'operator', '<-');
+      i += 2;
+      continue;
+    }
+    if (c === 46 && i + 2 < len && src.charCodeAt(i + 1) === 46 && src.charCodeAt(i + 2) === 46) {
+      pushToken(tokens, 'operator', '...');
+      i += 3;
+      continue;
+    }
+    if (isOperatorChar(c)) {
+      pushToken(tokens, 'operator', src[i]);
+      i += 1;
+      continue;
+    }
+    if (isPunctChar(c)) {
+      pushToken(tokens, 'punct', src[i]);
+      i += 1;
+      continue;
+    }
+    pushToken(tokens, 'plain', src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+export function tokenizeCode(code, lang) {
+  const source = String(code ?? '');
+  if (!source) return [];
+  const canonical = normalizeCodeLanguage(lang);
+  switch (canonical) {
+    case 'javascript':
+      return tokenizeJsTs(source, false);
+    case 'typescript':
+      return tokenizeJsTs(source, true);
+    case 'python':
+      return tokenizePython(source);
+    case 'bash':
+      return tokenizeBash(source);
+    case 'sql':
+      return tokenizeSql(source);
+    case 'json':
+      return tokenizeJson(source);
+    case 'html':
+      return tokenizeHtml(source);
+    case 'css':
+      return tokenizeCss(source);
+    case 'go':
+      return tokenizeGo(source);
+    default:
+      return [{ type: 'plain', value: source }];
+  }
+}
+
+export function highlightCodeHtml(code, lang) {
+  const source = String(code ?? '');
+  if (!source) return '';
+  const canonical = normalizeCodeLanguage(lang);
+  if (!canonical) return escapeHtml(source);
+  const tokens = tokenizeCode(source, canonical);
+  let out = '';
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type === 'plain') {
+      out += escapeHtml(tok.value);
+    } else {
+      out += `<span class="tok-${tok.type}">${escapeHtml(tok.value)}</span>`;
+    }
+  }
+  return out;
+}
+
+const SLUG_ALLOWED_RE = /[^\p{L}\p{N}-]+/gu;
+const SLUG_MULTI_DASH_RE = /-{2,}/g;
+const SLUG_EDGE_DASH_RE = /^-+|-+$/g;
+const TOC_HEADING_RE = /^ {0,3}(#{1,3})[ \t]+(.*)$/;
+const TOC_TRAILING_HASH_RE = /[ \t]+#+[ \t]*$/;
+
+export function createHeadingSlug(text, usedIds) {
+  const raw = String(text ?? '')
+    .toLowerCase()
+    .trim()
+    .replace(SLUG_ALLOWED_RE, '-')
+    .replace(SLUG_MULTI_DASH_RE, '-')
+    .replace(SLUG_EDGE_DASH_RE, '');
+  const base = `doc-heading-${raw || 'section'}`;
+  if (!(usedIds instanceof Set)) {
+    return base;
+  }
+  let candidate = base;
+  let suffix = 2;
+  while (usedIds.has(candidate)) {
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function stripHeadingInlineMarkdown(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (s.indexOf('`') === -1) {
+    return stripInlineMarkdown(s).replace(COLLAPSE_WS_RE, ' ').trim();
+  }
+  let sentinel = '\u0000';
+  while (s.indexOf(sentinel) !== -1) {
+    sentinel += '\u0000';
+  }
+  const protectedSegments = [];
+  const protect = (value) => {
+    const token = `${sentinel}${protectedSegments.length}${sentinel}`;
+    protectedSegments.push(value);
+    return token;
+  };
+  const working = protectInlineCodeOnLine(s, protect);
+  if (working === null) {
+    return markdownToPlainText(s, false);
+  }
+  let stripped = stripInlineMarkdown(working);
+  if (protectedSegments.length > 0) {
+    const tokenRe = new RegExp(`${sentinel}(\\d+)${sentinel}`, 'g');
+    stripped = stripped.replace(tokenRe, (_full, idx) => protectedSegments[Number(idx)]);
+  }
+  return stripped.replace(COLLAPSE_WS_RE, ' ').trim();
+}
+
+export function extractTocHeadings(markdown) {
+  let source = String(markdown ?? '');
+  if (!source) return [];
+  if (source.indexOf('\r') !== -1) source = source.replace(CRLF_RE, '\n');
+
+  const lines = source.split('\n');
+  const usedIds = new Set();
+  const headings = [];
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const p = firstNonSpaceOffset(line, 0, line.length);
+    if (
+      p + 2 < line.length &&
+      line.charCodeAt(p) === 96 &&
+      line.charCodeAt(p + 1) === 96 &&
+      line.charCodeAt(p + 2) === 96
+    ) {
+      if (!inFence) {
+        if (parseFenceOpenLang(line, p, line.length) !== null) {
+          inFence = true;
+          continue;
+        }
+      } else {
+        let ok = true;
+        for (let k = p + 3; k < line.length; k += 1) {
+          if (!isWsChar(line.charCodeAt(k))) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          inFence = false;
+          continue;
+        }
+      }
+    }
+    if (inFence) continue;
+
+    const match = TOC_HEADING_RE.exec(line);
+    if (!match) continue;
+    const level = match[1].length;
+    const rawTitle = match[2].replace(TOC_TRAILING_HASH_RE, '').trim();
+    const text = stripHeadingInlineMarkdown(rawTitle);
+    if (!text) continue;
+    headings.push({
+      level,
+      text,
+      id: createHeadingSlug(text, usedIds),
+    });
+  }
+
+  return headings;
+}

@@ -4,6 +4,23 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BLACKNOTE · CS · AI 技术笔记</title>
+  <script>
+    (function () {
+      var theme = 'light';
+      try {
+        var saved = window.localStorage && window.localStorage.getItem('blacknote_theme');
+        if (saved === 'light' || saved === 'dark') {
+          theme = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          theme = 'dark';
+        }
+      } catch (_) {}
+      try {
+        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.style.colorScheme = theme;
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -56,6 +73,30 @@
       </div>
 
       <div class="header-actions">
+        <button
+          class="btn btn-ghost theme-toggle-btn"
+          type="button"
+          id="theme-toggle-btn"
+          data-testid="theme-toggle-btn"
+          aria-label="切换到墨黑主题"
+          aria-pressed="false"
+        >
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="4"></circle>
+            <line x1="12" y1="2" x2="12" y2="5"></line>
+            <line x1="12" y1="19" x2="12" y2="22"></line>
+            <line x1="4.22" y1="4.22" x2="6.34" y2="6.34"></line>
+            <line x1="17.66" y1="17.66" x2="19.78" y2="19.78"></line>
+            <line x1="2" y1="12" x2="5" y2="12"></line>
+            <line x1="19" y1="12" x2="22" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="6.34" y2="17.66"></line>
+            <line x1="17.66" y1="6.34" x2="19.78" y2="4.22"></line>
+          </svg>
+          <span class="theme-toggle-label" id="theme-toggle-label">墨黑</span>
+        </button>
         <button
           class="btn btn-ghost notif-entry-btn"
           type="button"
@@ -177,6 +218,20 @@
               </div>
             </div>
             <div class="detail-tags" data-testid="detail-tags" id="detail-tags"></div>
+            <nav class="detail-toc" id="detail-toc" data-testid="detail-toc" aria-label="文章目录" hidden>
+              <div class="detail-toc-head">
+                <span class="detail-toc-title">目录</span>
+                <button
+                  class="detail-toc-toggle"
+                  type="button"
+                  id="detail-toc-toggle"
+                  data-testid="detail-toc-toggle"
+                  aria-expanded="true"
+                  aria-controls="detail-toc-list"
+                >收起</button>
+              </div>
+              <ol class="detail-toc-list" id="detail-toc-list" data-testid="detail-toc-list"></ol>
+            </nav>
             <div class="detail-body markdown-body" data-testid="detail-body" id="detail-body"></div>
           </article>
         </div>
