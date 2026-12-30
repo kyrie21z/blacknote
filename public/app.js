@@ -125,6 +125,12 @@ const state = {
   theme: 'light',
   detailTocExpanded: true,
   detailTocHeadings: [],
+  exportCardOpen: false,
+  exportCardTheme: 'light',
+  exportCardLayout: 'summary',
+  exportCardBusy: false,
+  exportCardSpec: null,
+  exportCardFilename: '',
 };
 
 const els = {
@@ -1650,6 +1656,7 @@ function closeModal() {
   }
   hideDeleteConfirm();
   clearDetailToc();
+  closeExportCardModal();
   clearReplyTarget();
   setCommentError('');
   const commentInput = $('comment-input');
@@ -2227,6 +2234,7 @@ function renderDetail(note, loading = false) {
   const editedBadgeEl = $('detail-edited-badge');
   const editBtn = $('detail-edit-btn');
   const deleteBtn = $('detail-delete-btn');
+  const exportBtn = $('open-export-card-btn');
   const readingTimeEl = $('detail-reading-time');
   const tagsEl = $('detail-tags');
   const bodyEl = $('detail-body');
@@ -2246,6 +2254,7 @@ function renderDetail(note, loading = false) {
     if (editedBadgeEl) editedBadgeEl.hidden = true;
     if (editBtn) editBtn.hidden = true;
     if (deleteBtn) deleteBtn.hidden = true;
+    if (exportBtn) exportBtn.hidden = true;
     hideDeleteConfirm();
     clearDetailToc();
     syncLikeButton(likeBtn, false, 0);
@@ -2272,6 +2281,7 @@ function renderDetail(note, loading = false) {
   const canDelete = canMutateNote(note, 'canDelete');
   if (editBtn) editBtn.hidden = !canEdit;
   if (deleteBtn) deleteBtn.hidden = !canDelete;
+  if (exportBtn) exportBtn.hidden = false;
   if (!canDelete) hideDeleteConfirm();
   readingTimeEl.textContent = getNoteReadingTimeText(note);
   const activeLower = state.activeTag.toLowerCase();
@@ -4679,10 +4689,276 @@ function isEditableTarget(target) {
   return false;
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false) {
+/* ---------- F8: Knowledge Card / Code Poster Export ---------- */
+let cardExportMod = null;
+let cardExportModPromise = null;
+
+function getInjectedCardExport() {
+  if (
+    typeof renderCardToCanvas === 'function' &&
+    typeof canvasToPngBlob === 'function' &&
+    typeof copyPngBlobToClipboard === 'function' &&
+    typeof isValidPngBytes === 'function'
+  ) {
+    return {
+      renderCardToCanvas,
+      canvasToPngBlob,
+      copyPngBlobToClipboard,
+      isValidPngBytes,
+      sanitizeExportFilename: typeof sanitizeExportFilename === 'function' ? sanitizeExportFilename : undefined,
+    };
+  }
+  if (typeof globalThis !== 'undefined' && globalThis.__blacknoteCardExport) {
+    return globalThis.__blacknoteCardExport;
+  }
+  return null;
+}
+
+function getCardExportSync() {
+  if (cardExportMod) return cardExportMod;
+  const injected = getInjectedCardExport();
+  if (injected) {
+    cardExportMod = injected;
+    return cardExportMod;
+  }
+  return null;
+}
+
+async function ensureCardExportModule() {
+  const cached = getCardExportSync();
+  if (cached) return cached;
+  if (!cardExportModPromise) {
+    cardExportModPromise = import('/shared/card-export.js')
+      .then((mod) => {
+        cardExportMod = mod;
+        return mod;
+      })
+      .catch((err) => {
+        cardExportModPromise = null;
+        throw err;
+      });
+  }
+  return cardExportModPromise;
+}
+
+function setExportCardStatus(message, isError = false) {
+  const statusEl = $('export-card-status');
+  if (!statusEl) return;
+  statusEl.textContent = message || '';
+  statusEl.hidden = !message;
+  if (statusEl.classList && typeof statusEl.classList.toggle === 'function') {
+    statusEl.classList.toggle('is-error', Boolean(isError && message));
+  }
+}
+
+function setExportCardHint(message) {
+  const hintEl = $('export-card-hint');
+  if (!hintEl) return;
+  hintEl.textContent = message || '';
+  hintEl.hidden = !message;
+}
+
+function setExportCardBusy(busy) {
+  state.exportCardBusy = Boolean(busy);
+  const copyBtn = $('export-card-copy-btn');
+  const downloadBtn = $('export-card-download-btn');
+  if (copyBtn) copyBtn.disabled = state.exportCardBusy;
+  if (downloadBtn) downloadBtn.disabled = state.exportCardBusy;
+}
+
+function syncExportCardControls() {
+  const themeLight = $('export-theme-light');
+  const themeDark = $('export-theme-dark');
+  const layoutSummary = $('export-layout-summary');
+  const layoutCode = $('export-layout-code');
+
+  const isDark = state.exportCardTheme === 'dark';
+  if (themeLight) {
+    themeLight.setAttribute('aria-pressed', String(!isDark));
+    if (themeLight.classList && typeof themeLight.classList.toggle === 'function') {
+      themeLight.classList.toggle('is-active', !isDark);
+    }
+  }
+  if (themeDark) {
+    themeDark.setAttribute('aria-pressed', String(isDark));
+    if (themeDark.classList && typeof themeDark.classList.toggle === 'function') {
+      themeDark.classList.toggle('is-active', isDark);
+    }
+  }
+
+  const isCode = state.exportCardLayout === 'code';
+  if (layoutSummary) {
+    layoutSummary.setAttribute('aria-pressed', String(!isCode));
+    if (layoutSummary.classList && typeof layoutSummary.classList.toggle === 'function') {
+      layoutSummary.classList.toggle('is-active', !isCode);
+    }
+  }
+  if (layoutCode) {
+    layoutCode.setAttribute('aria-pressed', String(isCode));
+    if (layoutCode.classList && typeof layoutCode.classList.toggle === 'function') {
+      layoutCode.classList.toggle('is-active', isCode);
+    }
+  }
+}
+
+function renderExportCardWithModule(mod) {
+  const canvas = $('export-card-canvas');
+  const note = state.detailNote;
+  if (!canvas || !note || !mod || typeof mod.renderCardToCanvas !== 'function') return;
+
+  try {
+    const result = mod.renderCardToCanvas(canvas, note, {
+      layout: state.exportCardLayout,
+      theme: state.exportCardTheme,
+      width: 640,
+      dpr: 2,
+    });
+    state.exportCardSpec = result && result.spec ? result.spec : null;
+    state.exportCardFilename = result && result.filename ? result.filename : 'blacknote-note-card.png';
+    if (state.exportCardSpec && state.exportCardSpec.fallbackReason) {
+      setExportCardHint(state.exportCardSpec.fallbackReason);
+    } else {
+      setExportCardHint('');
+    }
+  } catch (_) {
+    setExportCardHint('');
+    setExportCardStatus('卡片预览渲染失败，请重试', true);
+  }
+}
+
+function renderExportCard() {
+  if (!state.exportCardOpen || !state.detailNote) return;
+  syncExportCardControls();
+  const syncMod = getCardExportSync();
+  if (syncMod) {
+    renderExportCardWithModule(syncMod);
+    return;
+  }
+  ensureCardExportModule()
+    .then((mod) => {
+      if (!state.exportCardOpen || !state.detailNote) return;
+      renderExportCardWithModule(mod);
+    })
+    .catch(() => {
+      if (!state.exportCardOpen) return;
+      setExportCardStatus('加载卡片导出模块失败，请刷新重试', true);
+    });
+}
+
+function openExportCardModal() {
+  if (!state.detailNote) return;
+  const modal = $('export-card-modal');
+  if (!modal) return;
+
+  state.exportCardTheme = state.theme === 'dark' ? 'dark' : 'light';
+  state.exportCardLayout = 'summary';
+  state.exportCardOpen = true;
+  setExportCardBusy(false);
+  setExportCardHint('');
+  setExportCardStatus('');
+  modal.hidden = false;
+  syncExportCardControls();
+  renderExportCard();
+
+  const focusTarget = $('export-card-download-btn') || $('export-card-close-btn');
+  if (focusTarget && typeof focusTarget.focus === 'function') {
+    focusTarget.focus();
+  }
+}
+
+function closeExportCardModal() {
+  state.exportCardOpen = false;
+  state.exportCardSpec = null;
+  state.exportCardFilename = '';
+  setExportCardBusy(false);
+  setExportCardHint('');
+  setExportCardStatus('');
+  const modal = $('export-card-modal');
+  if (modal) modal.hidden = true;
+}
+
+async function handleExportCardDownload() {
+  if (state.exportCardBusy || !state.exportCardOpen || !state.detailNote) return;
+  const canvas = $('export-card-canvas');
+  if (!canvas) return;
+
+  setExportCardBusy(true);
+  setExportCardStatus('');
+  try {
+    const mod = await ensureCardExportModule();
+    if (!state.exportCardSpec || !state.exportCardFilename) {
+      renderExportCardWithModule(mod);
+    }
+    const { blob, bytes } = await mod.canvasToPngBlob(canvas);
+    const check = mod.isValidPngBytes(bytes);
+    if (!check.valid) {
+      throw new Error(check.reason || 'PNG 数据校验失败');
+    }
+    const filename = state.exportCardFilename || 'blacknote-note-card.png';
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      throw new Error('当前环境不支持触发文件下载');
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    if (link.setAttribute) {
+      link.setAttribute('href', objectUrl);
+      link.setAttribute('download', filename);
+    }
+    if (link.style) link.style.display = 'none';
+    if (document.body && typeof document.body.appendChild === 'function') {
+      document.body.appendChild(link);
+    }
+    if (typeof link.click === 'function') link.click();
+    if (typeof link.remove === 'function') link.remove();
+    setTimeout(() => {
+      try {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objectUrl);
+      } catch (_) {
+        // Ignore revoke errors.
+      }
+    }, 1000);
+    setExportCardStatus(`已导出 ${filename}`, false);
+  } catch (err) {
+    const detail = err && err.message ? err.message : '导出 PNG 失败，请重试';
+    setExportCardStatus(detail, true);
+  } finally {
+    setExportCardBusy(false);
+  }
+}
+
+async function handleExportCardCopy() {
+  if (state.exportCardBusy || !state.exportCardOpen || !state.detailNote) return;
+  const canvas = $('export-card-canvas');
+  if (!canvas) return;
+
+  setExportCardBusy(true);
+  setExportCardStatus('');
+  try {
+    const mod = await ensureCardExportModule();
+    if (!state.exportCardSpec) {
+      renderExportCardWithModule(mod);
+    }
+    const { blob } = await mod.canvasToPngBlob(canvas);
+    const result = await mod.copyPngBlobToClipboard(blob, {
+      clipboard: typeof navigator !== 'undefined' ? navigator.clipboard : undefined,
+      ClipboardItemCtor: typeof ClipboardItem !== 'undefined' ? ClipboardItem : undefined,
+    });
+    setExportCardStatus(result.message || (result.ok ? '已复制图片到剪贴板' : '复制图片失败'), !result.ok);
+  } catch (err) {
+    const detail = err && err.message ? err.message : '复制图片失败，请检查剪贴板权限或改用「下载 PNG」';
+    setExportCardStatus(detail, true);
+  } finally {
+    setExportCardBusy(false);
+  }
+}
+
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false) {
   if (!event) return null;
   if (event.key === 'Escape') {
     if (lightboxOpen) return 'close-lightbox';
+    if (exportCardOpen) return 'close-export-card-modal';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
     if (profileModalOpen) return 'close-profile-modal';
     if (activeModal) return 'close-modal';
@@ -4692,7 +4968,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
     if (isEditableTarget(event.target)) return null;
-    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen)) && Number(detailImageCount) > 1;
+    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen && !exportCardOpen)) && Number(detailImageCount) > 1;
     if (!canFlip) return null;
     return event.key === 'ArrowLeft' ? 'image-prev' : 'image-next';
   }
@@ -4700,7 +4976,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
       return null;
     }
-    if (activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen) return null;
+    if (activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen || exportCardOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
@@ -4983,6 +5259,68 @@ function bindStaticListeners() {
     }
   });
   $('detail-close-btn').addEventListener('click', closeModal);
+  const openExportCardBtn = $('open-export-card-btn');
+  if (openExportCardBtn) {
+    openExportCardBtn.addEventListener('click', openExportCardModal);
+  }
+  const exportCardModal = $('export-card-modal');
+  if (exportCardModal) {
+    exportCardModal.addEventListener('click', (e) => {
+      if (e.target === exportCardModal) closeExportCardModal();
+    });
+  }
+  const exportCardCloseBtn = $('export-card-close-btn');
+  if (exportCardCloseBtn) {
+    exportCardCloseBtn.addEventListener('click', closeExportCardModal);
+  }
+  const exportCardCancelBtn = $('export-card-cancel-btn');
+  if (exportCardCancelBtn) {
+    exportCardCancelBtn.addEventListener('click', closeExportCardModal);
+  }
+  const exportThemeLight = $('export-theme-light');
+  if (exportThemeLight) {
+    exportThemeLight.addEventListener('click', () => {
+      if (state.exportCardTheme === 'light') return;
+      state.exportCardTheme = 'light';
+      setExportCardStatus('');
+      renderExportCard();
+    });
+  }
+  const exportThemeDark = $('export-theme-dark');
+  if (exportThemeDark) {
+    exportThemeDark.addEventListener('click', () => {
+      if (state.exportCardTheme === 'dark') return;
+      state.exportCardTheme = 'dark';
+      setExportCardStatus('');
+      renderExportCard();
+    });
+  }
+  const exportLayoutSummary = $('export-layout-summary');
+  if (exportLayoutSummary) {
+    exportLayoutSummary.addEventListener('click', () => {
+      if (state.exportCardLayout === 'summary') return;
+      state.exportCardLayout = 'summary';
+      setExportCardStatus('');
+      renderExportCard();
+    });
+  }
+  const exportLayoutCode = $('export-layout-code');
+  if (exportLayoutCode) {
+    exportLayoutCode.addEventListener('click', () => {
+      if (state.exportCardLayout === 'code') return;
+      state.exportCardLayout = 'code';
+      setExportCardStatus('');
+      renderExportCard();
+    });
+  }
+  const exportCardCopyBtn = $('export-card-copy-btn');
+  if (exportCardCopyBtn) {
+    exportCardCopyBtn.addEventListener('click', handleExportCardCopy);
+  }
+  const exportCardDownloadBtn = $('export-card-download-btn');
+  if (exportCardDownloadBtn) {
+    exportCardDownloadBtn.addEventListener('click', handleExportCardDownload);
+  }
   const detailTocToggle = $('detail-toc-toggle');
   if (detailTocToggle) {
     detailTocToggle.addEventListener('click', () => {
@@ -5319,6 +5657,11 @@ function bindStaticListeners() {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.exportCardOpen && !state.lightboxOpen) {
+      e.preventDefault();
+      closeExportCardModal();
+      return;
+    }
     const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
     const action = resolveGlobalKeyAction(
       e,
@@ -5327,11 +5670,15 @@ function bindStaticListeners() {
       state.lightboxOpen,
       state.detailImages.length,
       state.profileModalOpen,
-      state.searchDropdownOpen
+      state.searchDropdownOpen,
+      state.exportCardOpen
     );
     if (action === 'close-lightbox') {
       e.preventDefault();
       closeLightbox();
+    } else if (action === 'close-export-card-modal') {
+      e.preventDefault();
+      closeExportCardModal();
     } else if (action === 'close-bookmark-modal') {
       e.preventDefault();
       closeBookmarkModal();

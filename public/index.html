@@ -178,7 +178,10 @@
     <div class="modal-panel detail-panel">
       <div class="modal-header">
         <span class="modal-kicker">NOTE / DETAIL</span>
-        <button class="modal-close" type="button" data-testid="detail-close-btn" id="detail-close-btn" aria-label="关闭详情">×</button>
+        <div class="modal-header-actions">
+          <button class="btn btn-ghost detail-export-btn" type="button" id="open-export-card-btn" data-testid="open-export-card-btn" aria-label="导出卡片" hidden>导出卡片</button>
+          <button class="modal-close" type="button" data-testid="detail-close-btn" id="detail-close-btn" aria-label="关闭详情">×</button>
+        </div>
       </div>
       <div class="detail-layout">
         <div class="detail-content-col" id="detail-scroll">
@@ -509,6 +512,44 @@
         <div class="notifications-pagination" id="notifications-pagination" data-testid="notifications-pagination" hidden>
           <button class="btn btn-outline load-more-btn" type="button" id="notif-load-more-btn" data-testid="notif-load-more-btn" hidden>加载更多</button>
           <span class="feed-end-hint" id="notif-end-hint" data-testid="notif-end-hint" hidden>已展示全部消息</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export Card Preview Modal -->
+  <div class="modal-overlay export-card-overlay" data-testid="export-card-modal" id="export-card-modal" role="dialog" aria-modal="true" aria-label="导出知识卡片" hidden>
+    <div class="modal-panel export-card-panel">
+      <div class="modal-header">
+        <span class="modal-kicker">NOTE / EXPORT CARD</span>
+        <button class="modal-close" type="button" data-testid="export-card-close-btn" id="export-card-close-btn" aria-label="关闭导出卡片">×</button>
+      </div>
+      <div class="export-card-inner">
+        <div class="export-card-toolbar" role="group" aria-label="卡片样式设置">
+          <div class="export-control-group">
+            <span class="export-control-label">卡片主题</span>
+            <div class="export-segmented" role="group" aria-label="卡片主题">
+              <button class="export-seg-btn is-active" type="button" id="export-theme-light" data-testid="export-theme-light" aria-pressed="true">纸白</button>
+              <button class="export-seg-btn" type="button" id="export-theme-dark" data-testid="export-theme-dark" aria-pressed="false">墨黑</button>
+            </div>
+          </div>
+          <div class="export-control-group">
+            <span class="export-control-label">版式</span>
+            <div class="export-segmented" role="group" aria-label="卡片版式">
+              <button class="export-seg-btn is-active" type="button" id="export-layout-summary" data-testid="export-layout-summary" aria-pressed="true">摘要卡片</button>
+              <button class="export-seg-btn" type="button" id="export-layout-code" data-testid="export-layout-code" aria-pressed="false">代码海报</button>
+            </div>
+          </div>
+        </div>
+        <div class="export-card-hint" id="export-card-hint" data-testid="export-card-hint" hidden></div>
+        <div class="export-card-stage">
+          <canvas class="export-card-canvas" id="export-card-canvas" data-testid="export-card-canvas"></canvas>
+        </div>
+        <div class="export-card-status" id="export-card-status" data-testid="export-card-status" role="status" aria-live="polite" hidden></div>
+        <div class="export-card-actions">
+          <button class="btn btn-outline" type="button" id="export-card-cancel-btn" data-testid="export-card-cancel-btn">关闭</button>
+          <button class="btn btn-outline" type="button" id="export-card-copy-btn" data-testid="export-card-copy-btn">复制图片</button>
+          <button class="btn btn-primary" type="button" id="export-card-download-btn" data-testid="export-card-download-btn">下载 PNG</button>
         </div>
       </div>
     </div>
