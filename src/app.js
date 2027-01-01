@@ -238,6 +238,47 @@ function formatImage(row) {
   };
 }
 
+export function computeReadingMeta(content) {
+  if (typeof content !== 'string' || !content.trim()) {
+    return { char_count: 0, word_count: 0, estimated_minutes: 1 };
+  }
+  let text = content.replace(/\r\n?/g, '\n');
+  // Strip fenced code delimiter lines (```lang / ~~~lang) while keeping readable code body
+  text = text.replace(/^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, '');
+  // Unwrap Markdown images and links, preserving readable alt/label text
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // Strip horizontal rules and table delimiter rows
+  text = text.replace(/^[ \t]{0,3}(?:[-*_][ \t]*){3,}$/gm, '');
+  text = text.replace(/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gm, '');
+  // Strip heading, blockquote, and list markers at line start
+  text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '');
+  text = text.replace(/^[ \t]{0,3}(?:>[ \t]?)+/gm, '');
+  text = text.replace(/^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+/gm, '');
+  // Strip inline formatting punctuation (backticks, bold/italic/strikethrough, table pipes)
+  text = text.replace(/`+/g, '');
+  text = text.replace(/(\*\*|__|~~|\*)/g, '');
+  text = text.replace(/(^|[^\w])_+|_+([^\w]|$)/g, '$1$2');
+  text = text.replace(/\|/g, ' ');
+
+  const charCount = text.replace(/\s+/g, '').length;
+  const cjkMatches = text.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjk = text.replace(/[\u3400-\u9FFF\uF900-\uFAFF]/g, ' ');
+  const latinMatches = nonCjk.match(/[A-Za-z0-9_+#.-]+/g);
+  const latinCount = latinMatches
+    ? latinMatches.reduce((acc, token) => acc + (/[A-Za-z0-9]/.test(token) ? 1 : 0), 0)
+    : 0;
+  const wordCount = cjkCount + latinCount;
+  const estimatedMinutes = Math.max(1, Math.ceil(wordCount / 300));
+
+  return {
+    char_count: charCount,
+    word_count: wordCount,
+    estimated_minutes: estimatedMinutes,
+  };
+}
+
 function formatNote(
   row,
   tagsForNote,
@@ -257,6 +298,7 @@ function formatNote(
     title: row.title,
     summary: row.summary,
     content: row.content,
+    reading_meta: computeReadingMeta(row.content),
     authorId: row.author_id,
     authorUsername: row.author_username,
     tags: tagsForNote,
