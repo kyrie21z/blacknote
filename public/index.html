@@ -228,6 +228,7 @@
       <div class="modal-header">
         <span class="modal-kicker">NOTE / DETAIL</span>
         <div class="modal-header-actions">
+          <button class="btn btn-ghost detail-revisions-btn" type="button" id="toggle-revisions-btn" data-testid="toggle-revisions-btn" aria-expanded="false" aria-controls="detail-revisions-panel" aria-label="查看历史版本" hidden>历史版本 <span id="detail-revision-count-badge" class="detail-revision-badge" data-testid="detail-revision-count-badge">1</span></button>
           <button class="btn btn-ghost detail-copy-link-btn" type="button" id="copy-note-link-btn" data-testid="copy-note-link-btn" aria-label="复制链接" hidden>复制链接</button>
           <button class="btn btn-ghost detail-export-btn" type="button" id="open-export-card-btn" data-testid="open-export-card-btn" aria-label="导出卡片" hidden>导出卡片</button>
           <button class="modal-close" type="button" data-testid="detail-close-btn" id="detail-close-btn" aria-label="关闭详情">×</button>
@@ -273,6 +274,26 @@
                 <button class="btn btn-primary" type="button" id="detail-delete-confirm-btn" data-testid="detail-delete-confirm-btn">确认删除</button>
               </div>
             </div>
+            <section class="detail-revisions-panel" id="detail-revisions-panel" data-testid="detail-revisions-panel" aria-label="版本历史与行级 Diff" hidden>
+              <div class="revisions-panel-header">
+                <div class="revisions-panel-title-wrap">
+                  <span class="revisions-panel-kicker">REVISION HISTORY</span>
+                  <h2 class="revisions-panel-title">版本历史与行级 Diff</h2>
+                </div>
+                <div class="revisions-panel-controls">
+                  <div class="revisions-compare-switch" role="group" aria-label="对比模式">
+                    <button type="button" class="revisions-compare-btn is-active" id="revisions-compare-prev-btn" data-testid="revisions-compare-prev-btn" data-compare-mode="prev" aria-pressed="true">对比上一版</button>
+                    <button type="button" class="revisions-compare-btn" id="revisions-compare-current-btn" data-testid="revisions-compare-current-btn" data-compare-mode="current" aria-pressed="false">对比当前版</button>
+                  </div>
+                  <button type="button" class="revisions-close-btn" id="close-revisions-panel-btn" data-testid="close-revisions-panel-btn" aria-label="关闭版本历史">×</button>
+                </div>
+              </div>
+              <div class="revisions-panel-error" id="revisions-panel-error" data-testid="revisions-panel-error" role="alert" hidden></div>
+              <div class="revisions-panel-body">
+                <div class="revisions-timeline" id="revisions-timeline" data-testid="revisions-timeline" role="list" aria-label="历史版本时间线"></div>
+                <div class="revisions-diff-view" id="revisions-diff-view" data-testid="revisions-diff-view" aria-live="polite"></div>
+              </div>
+            </section>
             <div class="detail-tags" data-testid="detail-tags" id="detail-tags"></div>
             <div class="detail-quote-card-wrap" id="detail-quote-card" data-testid="detail-quote-card" hidden></div>
             <section class="detail-poll-section" id="detail-poll-section" data-testid="detail-poll-section" aria-label="技术投票" hidden></section>

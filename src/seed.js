@@ -26,6 +26,7 @@ import {
   SEED_DM_CONVERSATIONS,
   SEED_POLLS,
   SEED_COMMUNITY_NOTES,
+  SEED_NOTE_REVISIONS,
 } from './seed-catalog.js';
 
 export {
@@ -40,6 +41,7 @@ export {
   SEED_DM_CONVERSATIONS,
   SEED_POLLS,
   SEED_COMMUNITY_NOTES,
+  SEED_NOTE_REVISIONS,
 };
 
 const DEFAULT_BOOKMARK_FOLDER_NAME = '默认收藏';
@@ -920,6 +922,8 @@ export function seedCommunityCatalog(db, options = {}) {
     });
 
     ensureNotesFtsSynced(db);
+    const revSeed = ensureSeedRevisions(db);
+    inserted.noteRevisions = revSeed.inserted;
   } catch (err) {
     for (const filePath of createdFiles) {
       try {
@@ -940,6 +944,77 @@ export function seedCommunityCatalog(db, options = {}) {
 
   const totalInserted = Object.values(inserted).reduce((sum, count) => sum + count, 0);
   return { seeded: totalInserted > 0, inserted };
+}
+
+export function ensureSeedRevisions(db, options = {}) {
+  const noteByKey = options?.noteByKey instanceof Map ? options.noteByKey : null;
+  const selectUserByLower = db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1');
+  const selectNoteById = db.prepare('SELECT * FROM notes WHERE id = ?');
+  const selectNoteByTitleAuthor = db.prepare(
+    'SELECT * FROM notes WHERE title = ? AND author_id = ? ORDER BY id ASC LIMIT 1'
+  );
+  const selectTagsByNoteId = db.prepare(
+    'SELECT tag FROM note_tags WHERE note_id = ? ORDER BY position ASC'
+  );
+  const countRevisionsByNote = db.prepare(
+    'SELECT COUNT(*) AS count FROM note_revisions WHERE note_id = ?'
+  );
+  const insertRevision = db.prepare(
+    `INSERT OR IGNORE INTO note_revisions
+       (note_id, revision_number, title, content, tags_json, summary, editor_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  let insertedCount = 0;
+
+  runInTransaction(db, () => {
+    for (const spec of SEED_NOTE_REVISIONS) {
+      let note = null;
+      const mapped = noteByKey ? noteByKey.get(spec.noteKey) : null;
+      if (mapped && mapped.id) {
+        note = selectNoteById.get(Number(mapped.id));
+      }
+      if (!note) {
+        const author = selectUserByLower.get(spec.authorUsername);
+        if (!author) continue;
+        note = selectNoteByTitleAuthor.get(spec.matchTitle, Number(author.id));
+      }
+      if (!note) continue;
+
+      const existingCount = Number(countRevisionsByNote.get(note.id)?.count || 0);
+      if (existingCount > 0) continue;
+
+      const liveTags = selectTagsByNoteId.all(note.id).map((r) => r.tag);
+
+      for (const rev of spec.revisions || []) {
+        const editorRow = rev.editorUsername ? selectUserByLower.get(rev.editorUsername) : null;
+        const editorUserId = editorRow ? Number(editorRow.id) : (note.author_id ?? null);
+        const title = rev.useLiveNote ? note.title : rev.title;
+        const content = rev.useLiveNote ? note.content : rev.content;
+        const tags = rev.useLiveNote ? liveTags : (rev.tags || []);
+        const summary = rev.useLiveNote
+          ? (note.summary || extractPlainSummary(note.content || ''))
+          : extractPlainSummary(content || '');
+        const createdAt = rev.useLiveNote
+          ? (rev.createdAt || note.created_at)
+          : (rev.createdAt || note.created_at);
+
+        const info = insertRevision.run(
+          note.id,
+          Number(rev.revisionNumber),
+          title,
+          content,
+          JSON.stringify(tags),
+          summary,
+          editorUserId,
+          createdAt
+        );
+        if (Number(info.changes) > 0) insertedCount += 1;
+      }
+    }
+  });
+
+  return { seeded: insertedCount > 0, inserted: insertedCount };
 }
 
 const COMMUNITY_TITLE_PLACEHOLDERS = COMMUNITY_SEED_NOTES.map(() => '?').join(', ');

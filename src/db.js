@@ -293,6 +293,22 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_note_poll_votes_poll_opt ON note_poll_votes(poll_id, option_id);
     CREATE INDEX IF NOT EXISTS idx_community_notes_note_status ON community_notes(note_id, status, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_community_note_votes_cn ON community_note_votes(community_note_id, helpful);
+
+    CREATE TABLE IF NOT EXISTS note_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      revision_number INTEGER NOT NULL CHECK (revision_number >= 1),
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      summary TEXT NOT NULL DEFAULT '',
+      editor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (note_id, revision_number)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_note_revisions_note_rev
+      ON note_revisions(note_id, revision_number DESC, id DESC);
   `);
 
   ensureNotesFtsSchema(db);

@@ -89,6 +89,22 @@ const state = {
   detailImageIndex: 0,
   lightboxOpen: false,
   detailSeq: 0,
+  revisionsOpen: false,
+  revisionsNoteId: null,
+  revisionsLoading: false,
+  revisionsError: '',
+  revisionsList: [],
+  revisionsCurrentNumber: 1,
+  revisionsTotal: 0,
+  revisionsCanRollback: false,
+  revisionsSelectedId: null,
+  revisionsCompareMode: 'prev',
+  revisionsDiffLoading: false,
+  revisionsDiffError: '',
+  revisionsDiffData: null,
+  revisionsRollbackInFlight: false,
+  revisionsSeq: 0,
+  revisionsDiffSeq: 0,
   loadSeq: 0,
   comments: [],
   commentsNoteId: null,
@@ -2387,6 +2403,7 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   state.detailImages = [];
   state.detailImageIndex = 0;
   resetCopyNoteLinkButton({ hide: true });
+  resetRevisionsPanel({ hideButton: true });
   if (wasDetail) {
     syncUrlNoteParam(null);
   }
@@ -2619,6 +2636,7 @@ function closeDetail(options = {}) {
     return;
   }
   resetCopyNoteLinkButton({ hide: true });
+  resetRevisionsPanel({ hideButton: true });
   syncUrlNoteParam(null);
 }
 
@@ -2630,6 +2648,7 @@ function closeModal(options) {
 
   if (isDetailOpen) {
     resetCopyNoteLinkButton({ hide: true });
+    resetRevisionsPanel({ hideButton: true });
     syncUrlNoteParam(null);
   }
 
@@ -4113,6 +4132,436 @@ async function deleteCommunityNote(cnId) {
   }
 }
 
+/* ---------- F14: Note Version History & Line-Level Diff ---------- */
+function syncRevisionToggleButton(note) {
+  const btn = $('toggle-revisions-btn');
+  const badge = $('detail-revision-count-badge');
+  if (!btn) return;
+  if (!note) {
+    btn.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+    btn.classList.remove('is-active');
+    if (badge) badge.textContent = '1';
+    return;
+  }
+  const count = Math.max(1, Number(note.revisionCount) || Number(state.revisionsTotal) || 1);
+  if (badge) badge.textContent = String(count);
+  btn.hidden = false;
+  btn.setAttribute('aria-expanded', state.revisionsOpen ? 'true' : 'false');
+  btn.classList.toggle('is-active', Boolean(state.revisionsOpen));
+}
+
+function syncRevisionsCompareButtons() {
+  const prevBtn = $('revisions-compare-prev-btn');
+  const curBtn = $('revisions-compare-current-btn');
+  const isCurrent = state.revisionsCompareMode === 'current';
+  if (prevBtn) {
+    prevBtn.classList.toggle('is-active', !isCurrent);
+    prevBtn.setAttribute('aria-pressed', isCurrent ? 'false' : 'true');
+  }
+  if (curBtn) {
+    curBtn.classList.toggle('is-active', isCurrent);
+    curBtn.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+  }
+}
+
+function setRevisionsPanelError(message) {
+  state.revisionsError = message || '';
+  const el = $('revisions-panel-error');
+  if (!el) return;
+  el.textContent = state.revisionsError;
+  el.hidden = !state.revisionsError;
+}
+
+function resetRevisionsPanel({ hideButton = false } = {}) {
+  state.revisionsOpen = false;
+  state.revisionsNoteId = null;
+  state.revisionsLoading = false;
+  state.revisionsError = '';
+  state.revisionsList = [];
+  state.revisionsCurrentNumber = 1;
+  state.revisionsTotal = 0;
+  state.revisionsCanRollback = false;
+  state.revisionsSelectedId = null;
+  state.revisionsCompareMode = 'prev';
+  state.revisionsDiffLoading = false;
+  state.revisionsDiffError = '';
+  state.revisionsDiffData = null;
+  state.revisionsRollbackInFlight = false;
+  state.revisionsSeq += 1;
+  state.revisionsDiffSeq += 1;
+
+  const panel = $('detail-revisions-panel');
+  if (panel) panel.hidden = true;
+  const errEl = $('revisions-panel-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.hidden = true;
+  }
+  const timelineEl = $('revisions-timeline');
+  if (timelineEl) timelineEl.innerHTML = '';
+  const diffEl = $('revisions-diff-view');
+  if (diffEl) diffEl.innerHTML = '';
+
+  const btn = $('toggle-revisions-btn');
+  if (btn) {
+    btn.setAttribute('aria-expanded', 'false');
+    btn.classList.remove('is-active');
+    if (hideButton) btn.hidden = true;
+  }
+  syncRevisionsCompareButtons();
+}
+
+function closeRevisionsPanel({ restoreFocus = false } = {}) {
+  if (!state.revisionsOpen) return;
+  state.revisionsOpen = false;
+  const panel = $('detail-revisions-panel');
+  if (panel) panel.hidden = true;
+  const btn = $('toggle-revisions-btn');
+  if (btn) {
+    btn.setAttribute('aria-expanded', 'false');
+    btn.classList.remove('is-active');
+    if (restoreFocus && typeof btn.focus === 'function') {
+      try {
+        btn.focus();
+      } catch (_) {
+        // Ignore focus errors in virtual DOMs
+      }
+    }
+  }
+}
+
+function openRevisionsPanel() {
+  if (!state.detailNote) return;
+  state.revisionsOpen = true;
+  const panel = $('detail-revisions-panel');
+  if (panel) panel.hidden = false;
+  syncRevisionToggleButton(state.detailNote);
+  syncRevisionsCompareButtons();
+  loadNoteRevisions(state.detailNote.id);
+}
+
+function toggleRevisionsPanel() {
+  if (state.revisionsOpen) {
+    closeRevisionsPanel();
+  } else {
+    openRevisionsPanel();
+  }
+}
+
+function renderRevisionsTimeline() {
+  const container = $('revisions-timeline');
+  if (!container) return;
+
+  if (state.revisionsLoading && state.revisionsList.length === 0) {
+    container.innerHTML = '<div class="revisions-diff-empty">正在加载版本历史...</div>';
+    return;
+  }
+  if (state.revisionsList.length === 0) {
+    container.innerHTML = '<div class="revisions-diff-empty">暂无历史版本记录</div>';
+    return;
+  }
+
+  const compareCurrent = state.revisionsCompareMode === 'current';
+  container.innerHTML = state.revisionsList
+    .map((rev) => {
+      const selected = String(rev.id) === String(state.revisionsSelectedId);
+      const isCurrent = Boolean(rev.isCurrent || rev.revisionNumber === state.revisionsCurrentNumber);
+      const added = compareCurrent
+        ? Math.max(0, Number(rev.vsCurrent?.added_lines ?? rev.vsCurrentAddedLines) || 0)
+        : Math.max(0, Number(rev.added_lines) || 0);
+      const removed = compareCurrent
+        ? Math.max(0, Number(rev.vsCurrent?.removed_lines ?? rev.vsCurrentRemovedLines) || 0)
+        : Math.max(0, Number(rev.removed_lines) || 0);
+      const editorLabel = rev.editorUsername ? `@${safeText(rev.editorUsername)}` : '@系统';
+      const timeLabel = safeText(formatTime(rev.createdAt));
+      return `
+        <button
+          type="button"
+          class="revision-item${selected ? ' is-selected' : ''}"
+          role="listitem"
+          data-revision-id="${safeText(rev.id)}"
+          data-revision-number="${safeText(rev.revisionNumber)}"
+          data-testid="revision-item-${safeText(rev.revisionNumber)}"
+          aria-current="${selected ? 'true' : 'false'}"
+        >
+          <span class="revision-item-top">
+            <span class="revision-item-ver">v${safeText(rev.revisionNumber)}${isCurrent ? '<span class="revision-current-pill">当前</span>' : ''}</span>
+            <span class="revision-item-stats">
+              <span class="revision-stat-add">+${added}</span>
+              <span class="revision-stat-remove">-${removed}</span>
+            </span>
+          </span>
+          <span class="revision-item-meta">
+            <span>${editorLabel}</span>
+            <span aria-hidden="true">·</span>
+            <span>${timeLabel}</span>
+          </span>
+          <span class="revision-item-title">${safeText(rev.title || '')}</span>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+function renderRevisionDiffView() {
+  const container = $('revisions-diff-view');
+  if (!container) return;
+
+  if (state.revisionsDiffLoading) {
+    container.innerHTML = '<div class="revisions-diff-empty">正在计算行级差异...</div>';
+    return;
+  }
+  if (state.revisionsDiffError) {
+    container.innerHTML = `<div class="revisions-diff-empty">${safeText(state.revisionsDiffError)}</div>`;
+    return;
+  }
+  const data = state.revisionsDiffData;
+  if (!data || !data.revision) {
+    container.innerHTML = '<div class="revisions-diff-empty">请选择左侧版本查看行级 Diff</div>';
+    return;
+  }
+
+  const rev = data.revision;
+  const baseRev = data.baseRevision;
+  const isCurrent = Number(rev.revisionNumber) === Number(state.revisionsCurrentNumber);
+  const compareTarget = data.compareTarget === 'current' ? 'current' : 'prev';
+
+  let headingLabel = `v${rev.revisionNumber}`;
+  if (compareTarget === 'current') {
+    headingLabel = isCurrent
+      ? `v${rev.revisionNumber}（当前版本）`
+      : `v${rev.revisionNumber} → 当前版 v${state.revisionsCurrentNumber}`;
+  } else if (baseRev && baseRev.revisionNumber != null) {
+    headingLabel = `v${baseRev.revisionNumber} → v${rev.revisionNumber}`;
+  } else {
+    headingLabel = `初始版本 v${rev.revisionNumber}`;
+  }
+
+  const added = Math.max(0, Number(data.added_lines) || 0);
+  const removed = Math.max(0, Number(data.removed_lines) || 0);
+  const editorText = rev.editorUsername ? `@${safeText(rev.editorUsername)}` : '@系统';
+  const timeText = safeText(formatTime(rev.createdAt));
+
+  const showRollback = Boolean(state.revisionsCanRollback && !isCurrent);
+  const rollbackBtnHtml = showRollback
+    ? `<button type="button" class="btn btn-primary revision-rollback-btn" id="revision-rollback-btn" data-testid="revision-rollback-btn" data-revision-id="${safeText(rev.id)}"${state.revisionsRollbackInFlight ? ' disabled' : ''}>${state.revisionsRollbackInFlight ? '回滚中...' : '回滚为此版本'}</button>`
+    : '';
+
+  const metaParts = [];
+  if (data.titleDiff && data.titleDiff.changed) {
+    const beforeTitleHtml = data.titleDiff.before
+      ? `<span class="revisions-meta-removed">${safeText(data.titleDiff.before)}</span><span aria-hidden="true">→</span>`
+      : '';
+    metaParts.push(`
+      <div class="revisions-meta-diff-row" data-testid="revision-title-diff">
+        <span class="revisions-meta-diff-key">TITLE</span>
+        ${beforeTitleHtml}
+        <span class="revisions-meta-added">${safeText(data.titleDiff.after || '')}</span>
+      </div>
+    `);
+  }
+  if (data.tagsDiff && data.tagsDiff.changed) {
+    const removedPills = (data.tagsDiff.removed || [])
+      .map((tag) => `<span class="revisions-tag-pill is-remove">-${safeText(tag)}</span>`)
+      .join('');
+    const addedPills = (data.tagsDiff.added || [])
+      .map((tag) => `<span class="revisions-tag-pill is-add">+${safeText(tag)}</span>`)
+      .join('');
+    metaParts.push(`
+      <div class="revisions-meta-diff-row" data-testid="revision-tags-diff">
+        <span class="revisions-meta-diff-key">TAGS</span>
+        ${removedPills}${addedPills}
+      </div>
+    `);
+  }
+  const metaHtml = metaParts.length > 0 ? `<div class="revisions-meta-diff">${metaParts.join('')}</div>` : '';
+
+  const diff = data.diff || { hunks: [], lines: [], unchanged_lines: 0, changed: false };
+  const hunks = Array.isArray(diff.hunks) ? diff.hunks : [];
+  let diffBodyHtml = '';
+  if (hunks.length === 0) {
+    diffBodyHtml = `<div class="revisions-diff-unchanged">当前对比下正文无行级变更（共 ${Number(diff.unchanged_lines) || 0} 行一致）</div>`;
+  } else {
+    const showHunkHeaders = hunks.length > 1 || (hunks[0] && (hunks[0].oldStart > 1 || hunks[0].newStart > 1));
+    const renderedHunks = hunks
+      .map((hunk) => {
+        const headerHtml = showHunkHeaders
+          ? `<div class="diff-hunk-header">@@ -${Number(hunk.oldStart) || 0},${Number(hunk.oldLines) || 0} +${Number(hunk.newStart) || 0},${Number(hunk.newLines) || 0} @@</div>`
+          : '';
+        const linesHtml = (hunk.lines || [])
+          .map((line) => {
+            const type = line.type === 'add' ? 'add' : (line.type === 'remove' ? 'remove' : 'equal');
+            const gutter = type === 'add' ? '+' : (type === 'remove' ? '-' : ' ');
+            const oldNo = line.oldLine != null ? String(line.oldLine) : '';
+            const newNo = line.newLine != null ? String(line.newLine) : '';
+            return `<div class="diff-line is-${type}" data-diff-type="${type}"><span class="diff-ln diff-ln-old">${safeText(oldNo)}</span><span class="diff-ln diff-ln-new">${safeText(newNo)}</span><span class="diff-gutter" aria-hidden="true">${gutter}</span><span class="diff-line-text">${safeText(line.text)}</span></div>`;
+          })
+          .join('');
+        return `${headerHtml}${linesHtml}`;
+      })
+      .join('');
+    diffBodyHtml = `<div class="revisions-diff-scroll"><div class="revisions-diff-lines">${renderedHunks}</div></div>`;
+  }
+
+  container.innerHTML = `
+    <div class="revisions-diff-head">
+      <div class="revisions-diff-head-meta">
+        <span class="revisions-diff-label">${safeText(headingLabel)}</span>
+        <span class="revisions-diff-submeta">${editorText} · ${timeText} · <span class="revision-stat-add">+${added}</span> / <span class="revision-stat-remove">-${removed}</span></span>
+      </div>
+      ${rollbackBtnHtml}
+    </div>
+    ${metaHtml}
+    ${diffBodyHtml}
+  `;
+}
+
+async function loadNoteRevisions(noteId, { selectRevisionId = null } = {}) {
+  const key = String(noteId);
+  const seq = ++state.revisionsSeq;
+  state.revisionsNoteId = key;
+  state.revisionsLoading = true;
+  setRevisionsPanelError('');
+  renderRevisionsTimeline();
+
+  let result;
+  try {
+    result = await api(`/api/notes/${encodeURIComponent(key)}/revisions`);
+  } catch (_) {
+    if (seq !== state.revisionsSeq || !state.detailNote || String(state.detailNote.id) !== key) return;
+    state.revisionsLoading = false;
+    setRevisionsPanelError('加载版本历史失败，请稍后重试');
+    renderRevisionsTimeline();
+    return;
+  }
+
+  if (seq !== state.revisionsSeq || !state.detailNote || String(state.detailNote.id) !== key) return;
+  state.revisionsLoading = false;
+
+  if (!result.ok || !result.data) {
+    setRevisionsPanelError((result.data && result.data.error) || '加载版本历史失败');
+    renderRevisionsTimeline();
+    return;
+  }
+
+  const list = Array.isArray(result.data.revisions) ? result.data.revisions : [];
+  state.revisionsList = list;
+  state.revisionsCurrentNumber = Number(result.data.currentRevisionNumber) || 1;
+  state.revisionsTotal = Number(result.data.totalRevisions) || list.length || 1;
+  state.revisionsCanRollback = Boolean(result.data.canRollback);
+
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    state.detailNote.revisionCount = state.revisionsTotal;
+    syncRevisionToggleButton(state.detailNote);
+  }
+
+  let nextSelected = null;
+  if (selectRevisionId != null && list.some((r) => String(r.id) === String(selectRevisionId))) {
+    nextSelected = String(selectRevisionId);
+  } else if (state.revisionsSelectedId != null && list.some((r) => String(r.id) === String(state.revisionsSelectedId))) {
+    nextSelected = String(state.revisionsSelectedId);
+  } else if (list.length > 0) {
+    nextSelected = String(list[0].id);
+  }
+  state.revisionsSelectedId = nextSelected;
+  renderRevisionsTimeline();
+
+  if (nextSelected) {
+    await loadRevisionDiff(key, nextSelected, state.revisionsCompareMode);
+  } else {
+    state.revisionsDiffData = null;
+    renderRevisionDiffView();
+  }
+}
+
+async function loadRevisionDiff(noteId, revId, compareMode = state.revisionsCompareMode) {
+  const key = String(noteId);
+  const seq = ++state.revisionsDiffSeq;
+  const mode = compareMode === 'current' ? 'current' : 'prev';
+  state.revisionsDiffLoading = true;
+  state.revisionsDiffError = '';
+  renderRevisionDiffView();
+
+  let result;
+  try {
+    result = await api(
+      `/api/notes/${encodeURIComponent(key)}/revisions/${encodeURIComponent(revId)}/diff?compare=${encodeURIComponent(mode)}`
+    );
+  } catch (_) {
+    if (seq !== state.revisionsDiffSeq || !state.detailNote || String(state.detailNote.id) !== key) return;
+    state.revisionsDiffLoading = false;
+    state.revisionsDiffError = '加载版本差异失败，请稍后重试';
+    renderRevisionDiffView();
+    return;
+  }
+
+  if (seq !== state.revisionsDiffSeq || !state.detailNote || String(state.detailNote.id) !== key) return;
+  state.revisionsDiffLoading = false;
+
+  if (!result.ok || !result.data) {
+    state.revisionsDiffError = (result.data && result.data.error) || '无法获取该版本差异';
+    state.revisionsDiffData = null;
+    renderRevisionDiffView();
+    return;
+  }
+
+  state.revisionsDiffData = result.data;
+  renderRevisionDiffView();
+}
+
+async function handleRollbackRevision(revId) {
+  if (!state.detailNote || state.revisionsRollbackInFlight) return;
+  const noteId = String(state.detailNote.id);
+  state.revisionsRollbackInFlight = true;
+  setRevisionsPanelError('');
+  renderRevisionDiffView();
+
+  let result;
+  try {
+    result = await api(
+      `/api/notes/${encodeURIComponent(noteId)}/revisions/${encodeURIComponent(revId)}/rollback`,
+      { method: 'POST' }
+    );
+  } catch (_) {
+    state.revisionsRollbackInFlight = false;
+    setRevisionsPanelError('回滚请求失败，请检查网络后重试');
+    renderRevisionDiffView();
+    return;
+  }
+
+  state.revisionsRollbackInFlight = false;
+
+  if (!result.ok || !result.data || !result.data.note) {
+    setRevisionsPanelError((result.data && result.data.error) || '回滚失败');
+    renderRevisionDiffView();
+    return;
+  }
+
+  const updatedNote = result.data.note;
+  const fromRev = Number(result.data.rolledBackFromRevisionNumber) || 1;
+  const totalRevs = Number(result.data.totalRevisions) || Number(updatedNote.revisionCount) || 1;
+  const merged = {
+    ...updatedNote,
+    revisionCount: totalRevs,
+  };
+
+  const idx = state.notes.findIndex((n) => String(n.id) === noteId);
+  if (idx !== -1) {
+    state.notes[idx] = { ...state.notes[idx], ...merged };
+    renderNotes();
+  }
+  if (state.detailNote && String(state.detailNote.id) === noteId) {
+    state.detailNote = { ...state.detailNote, ...merged };
+    renderDetail(state.detailNote, false);
+  }
+
+  await loadNoteRevisions(noteId, {
+    selectRevisionId: result.data.revision ? result.data.revision.id : null,
+  });
+  showBookmarkToast(`已回滚至 v${fromRev} 并生成 v${totalRevs}`);
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
@@ -4147,6 +4596,7 @@ function renderDetail(note, loading = false) {
     if (deleteBtn) deleteBtn.hidden = true;
     if (exportBtn) exportBtn.hidden = true;
     resetCopyNoteLinkButton({ hide: true });
+    resetRevisionsPanel({ hideButton: true });
     if (quoteCountEl) {
       quoteCountEl.textContent = '0';
       quoteCountEl.hidden = true;
@@ -4189,6 +4639,7 @@ function renderDetail(note, loading = false) {
     resetCopyNoteLinkButton();
   }
   if (copyLinkBtn) copyLinkBtn.hidden = false;
+  syncRevisionToggleButton(note);
   if (!canDelete) hideDeleteConfirm();
   const quoteCount = Math.max(0, Number(note.quoteCount) || 0);
   if (quoteCountEl) {
@@ -4249,6 +4700,9 @@ function openDetail(id, options = {}) {
   }
 
   const cached = state.notes.find((n) => String(n.id) === key);
+  if (state.revisionsNoteId !== key) {
+    resetRevisionsPanel();
+  }
   state.detailNote = cached ? { ...cached } : null;
   state.detailImages = cached ? normalizeNoteImages(cached) : [];
   state.detailImageIndex = 0;
@@ -8434,6 +8888,63 @@ function bindStaticListeners() {
     }
   });
   $('detail-close-btn').addEventListener('click', () => closeDetail());
+  const toggleRevisionsBtn = $('toggle-revisions-btn');
+  if (toggleRevisionsBtn) {
+    toggleRevisionsBtn.addEventListener('click', toggleRevisionsPanel);
+  }
+  const closeRevisionsPanelBtn = $('close-revisions-panel-btn');
+  if (closeRevisionsPanelBtn) {
+    closeRevisionsPanelBtn.addEventListener('click', () => closeRevisionsPanel({ restoreFocus: true }));
+  }
+  const revisionsComparePrevBtn = $('revisions-compare-prev-btn');
+  if (revisionsComparePrevBtn) {
+    revisionsComparePrevBtn.addEventListener('click', () => {
+      if (state.revisionsCompareMode === 'prev') return;
+      state.revisionsCompareMode = 'prev';
+      syncRevisionsCompareButtons();
+      renderRevisionsTimeline();
+      if (state.detailNote && state.revisionsSelectedId) {
+        loadRevisionDiff(state.detailNote.id, state.revisionsSelectedId, 'prev');
+      }
+    });
+  }
+  const revisionsCompareCurrentBtn = $('revisions-compare-current-btn');
+  if (revisionsCompareCurrentBtn) {
+    revisionsCompareCurrentBtn.addEventListener('click', () => {
+      if (state.revisionsCompareMode === 'current') return;
+      state.revisionsCompareMode = 'current';
+      syncRevisionsCompareButtons();
+      renderRevisionsTimeline();
+      if (state.detailNote && state.revisionsSelectedId) {
+        loadRevisionDiff(state.detailNote.id, state.revisionsSelectedId, 'current');
+      }
+    });
+  }
+  const revisionsTimelineEl = $('revisions-timeline');
+  if (revisionsTimelineEl) {
+    revisionsTimelineEl.addEventListener('click', (e) => {
+      const target = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.revision-item[data-revision-id]')
+        : null;
+      if (!target || !state.detailNote) return;
+      const revId = target.getAttribute('data-revision-id');
+      if (!revId || String(revId) === String(state.revisionsSelectedId)) return;
+      state.revisionsSelectedId = String(revId);
+      renderRevisionsTimeline();
+      loadRevisionDiff(state.detailNote.id, revId, state.revisionsCompareMode);
+    });
+  }
+  const revisionsDiffViewEl = $('revisions-diff-view');
+  if (revisionsDiffViewEl) {
+    revisionsDiffViewEl.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('#revision-rollback-btn')
+        : null;
+      if (!btn) return;
+      const revId = btn.getAttribute('data-revision-id');
+      if (revId) handleRollbackRevision(revId);
+    });
+  }
   const copyNoteLinkBtn = $('copy-note-link-btn');
   if (copyNoteLinkBtn) {
     copyNoteLinkBtn.addEventListener('click', handleCopyNoteLink);
@@ -9189,6 +9700,23 @@ function bindStaticListeners() {
     if (e.key === 'Escape' && state.exportCardOpen && !state.lightboxOpen && !state.commandPaletteOpen) {
       e.preventDefault();
       closeExportCardModal();
+      return;
+    }
+    if (
+      e.key === 'Escape' &&
+      state.activeModal === 'detail' &&
+      state.revisionsOpen &&
+      !state.lightboxOpen &&
+      !state.commandPaletteOpen &&
+      !state.exportCardOpen &&
+      state.bookmarkModalNoteId === null &&
+      !state.dmModalOpen &&
+      !state.profileModalOpen &&
+      !isCommandPaletteImeComposingFallback(e)
+    ) {
+      e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      closeRevisionsPanel({ restoreFocus: true });
       return;
     }
     const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
