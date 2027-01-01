@@ -1,5 +1,6 @@
 import { PRESET_TAGS } from './seed.js';
 import { MAX_IMAGES_PER_NOTE } from './images.js';
+import { validatePollInput } from './consensus.js';
 
 const USERNAME_RE = /^[A-Za-z0-9_.\-\u4e00-\u9fff]+$/;
 const PRESET_BY_NORM = new Map(PRESET_TAGS.map((tag) => [tag.toLowerCase(), tag]));
@@ -186,6 +187,11 @@ export function validateNoteInput(input) {
     errors.quoteOfNoteId = '引用笔记 ID 必须是正整数';
   }
 
+  const pollValidation = validatePollInput(body.poll, title);
+  if (!pollValidation.ok) {
+    errors.poll = pollValidation.error;
+  }
+
   const ok = Object.keys(errors).length === 0;
   return {
     ok,
@@ -197,6 +203,7 @@ export function validateNoteInput(input) {
       threadId: parsedThreadId.value,
       continueFromNoteId: parsedContinueFrom.value,
       quoteOfNoteId: parsedQuoteOf.value,
+      poll: pollValidation.ok ? pollValidation.poll : null,
     },
     errors,
     error: firstError(errors),

@@ -382,9 +382,9 @@ test('GET /api/notes pagination defaults, clamping, slicing, and 400 validation'
   const initial = await ctx.get('/api/notes');
   assert.equal(initial.status, 200);
   const baseTotal = initial.body.total;
-  assert.equal(baseTotal, 64);
+  assert.equal(baseTotal, 65);
 
-  // Add 25 more notes -> total baseTotal + 25 (89)
+  // Add 25 more notes -> total baseTotal + 25 (90)
   const expectedTotal = baseTotal + 25;
   for (let i = 1; i <= 25; i += 1) {
     const res = await ctx.post(

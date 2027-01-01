@@ -158,6 +158,17 @@ const state = {
   pendingDmOpen: false,
   pendingDmPeer: null,
   profileBlockInFlight: false,
+  composePollEnabled: false,
+  composePollQuestion: '',
+  composePollOptions: ['', ''],
+  composePollDuration: 7,
+  pollVoteInFlight: new Set(),
+  cnComposeOpen: false,
+  cnComposeSubmitting: false,
+  cnVoteInFlight: new Set(),
+  cnRespondOpenId: null,
+  cnRespondSubmitting: false,
+  cnDeleteInFlight: new Set(),
   dmModalOpen: false,
   dmUnreadCount: 0,
   dmUnreadSeq: 0,
@@ -626,6 +637,8 @@ async function handleLogout() {
   state.editingNoteId = null;
   state.editUploadedImageIds = new Set();
   state.composeImages = [];
+  state.cnComposeOpen = false;
+  state.cnRespondOpenId = null;
   state.notes = [];
   state.total = 0;
   resetUserScopedState();
@@ -1528,6 +1541,10 @@ function renderCard(note) {
   const recommendReasonRaw = String(note.recommendReason || note.recommend_reason || '').trim();
   const showRecommend = state.sort === 'for_you' && state.feed !== 'bookmarks' && Boolean(recommendReasonRaw);
   const threadCount = Math.max(0, Number(note.threadCount) || 0);
+  const publishedCnCount = Math.max(
+    0,
+    Number(note.communityNoteSummary && note.communityNoteSummary.publishedCount) || 0
+  );
   const metaBadges = [];
   if (showRecommend) {
     metaBadges.push(`<span class="note-meta-pill note-recommend-badge" data-testid="recommend-reason">${safeText(recommendReasonRaw)}</span>`);
@@ -1535,10 +1552,15 @@ function renderCard(note) {
   if (threadCount > 1) {
     metaBadges.push(`<span class="note-meta-pill note-thread-badge" data-testid="thread-badge">Thread · ${threadCount} 篇</span>`);
   }
+  if (publishedCnCount > 0) {
+    const cnLabel = publishedCnCount > 1 ? `社区勘误 · ${publishedCnCount}` : '社区勘误';
+    metaBadges.push(`<span class="note-meta-pill note-cn-badge" data-testid="community-note-badge">${safeText(cnLabel)}</span>`);
+  }
   const metaBadgesHtml = metaBadges.length > 0
     ? `<div class="note-card-meta-badges">${metaBadges.join('')}</div>`
     : '';
   const quotedHtml = note.quotedNote ? renderQuotedNoteCard(note.quotedNote) : '';
+  const pollHtml = renderPollCardHtml(note.id, note.poll, { compact: true });
 
   const images = normalizeNoteImages(note);
   const hasImages = images.length > 0;
@@ -1590,6 +1612,7 @@ function renderCard(note) {
     metaBadgesHtml +
     titleHtml +
     quotedHtml +
+    pollHtml +
     `<div class="note-card-tags">${tagsHtml}</div>` +
     '<div class="note-card-footer">' +
     '<div class="card-byline">' +
@@ -2172,6 +2195,8 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   clearDetailToc();
   closeExportCardModal();
   clearReplyTarget();
+  state.cnComposeOpen = false;
+  state.cnRespondOpenId = null;
   setCommentError('');
   const commentInput = $('comment-input');
   if (commentInput) commentInput.value = '';
@@ -2429,17 +2454,56 @@ function enhanceCodeBlocks(container) {
     const codeEl = pre ? (pre.querySelector('code') || pre) : null;
     if (!codeEl) return;
 
+    const rawCodeText = String(codeEl.textContent || '');
+
     if (canHighlight && (!codeEl.getAttribute || codeEl.getAttribute('data-highlighted') !== 'true')) {
       const langEl = block.querySelector('.code-lang');
       const rawLang = langEl ? String(langEl.textContent || '').trim() : '';
       const canonicalLang = normalizeCodeLanguage(rawLang);
       if (canonicalLang) {
-        const rawCode = codeEl.textContent || '';
-        codeEl.innerHTML = highlightCodeHtml(rawCode, canonicalLang);
+        codeEl.innerHTML = highlightCodeHtml(rawCodeText, canonicalLang);
         if (typeof codeEl.setAttribute === 'function') {
           codeEl.setAttribute('data-highlighted', 'true');
           codeEl.setAttribute('data-lang', canonicalLang);
         }
+      }
+    }
+
+    const normalizedForLines = rawCodeText.replace(/\r\n/g, '\n');
+    const strippedForLines = normalizedForLines.endsWith('\n')
+      ? normalizedForLines.slice(0, -1)
+      : normalizedForLines;
+    const codeLines = strippedForLines.length > 0 ? strippedForLines.split('\n') : [];
+    const hasLineNumbers = typeof block.querySelector === 'function' && Boolean(block.querySelector('.code-line-numbers'));
+    if (
+      codeLines.length >= 2 &&
+      !hasLineNumbers &&
+      pre &&
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' &&
+      pre.parentNode &&
+      typeof pre.parentNode.insertBefore === 'function'
+    ) {
+      let bodyWrap = typeof block.querySelector === 'function'
+        ? block.querySelector('.code-block-body')
+        : null;
+      if (!bodyWrap) {
+        bodyWrap = document.createElement('div');
+        bodyWrap.className = 'code-block-body';
+        pre.parentNode.insertBefore(bodyWrap, pre);
+        if (typeof bodyWrap.appendChild === 'function') {
+          bodyWrap.appendChild(pre);
+        }
+      }
+      const gutter = document.createElement('div');
+      gutter.className = 'code-line-numbers';
+      if (typeof gutter.setAttribute === 'function') {
+        gutter.setAttribute('aria-hidden', 'true');
+        gutter.setAttribute('data-testid', 'code-line-numbers');
+      }
+      gutter.innerHTML = codeLines.map((_, idx) => `<span>${idx + 1}</span>`).join('');
+      if (typeof bodyWrap.insertBefore === 'function') {
+        bodyWrap.insertBefore(gutter, pre);
       }
     }
 
@@ -3175,6 +3239,643 @@ async function handleWikiLinkClick(link) {
   showBookmarkToast('未找到对应引用笔记');
 }
 
+/* ---------- F21 Tech Poll & Community Notes ---------- */
+function normalizePollData(poll) {
+  if (!poll || typeof poll !== 'object') return null;
+  if (!Array.isArray(poll.options) || poll.options.length === 0) return null;
+  return poll;
+}
+
+function formatPollExpiryStatus(poll) {
+  if (!poll) return '';
+  if (poll.isExpired) return '已截止';
+  const expiresMs = Date.parse(String(poll.expiresAt || ''));
+  if (!Number.isFinite(expiresMs)) return '进行中';
+  const diffMs = expiresMs - Date.now();
+  if (diffMs <= 0) return '已截止';
+  const dayMs = 24 * 60 * 60 * 1000;
+  const hourMs = 60 * 60 * 1000;
+  if (diffMs >= dayMs) return `剩余 ${Math.ceil(diffMs / dayMs)} 天`;
+  if (diffMs >= hourMs) return `剩余 ${Math.ceil(diffMs / hourMs)} 小时`;
+  return '即将截止';
+}
+
+function renderPollCardHtml(noteId, rawPoll, options = {}) {
+  const poll = normalizePollData(rawPoll);
+  if (!poll) return '';
+  const compact = Boolean(options && options.compact);
+  const key = String(noteId);
+  const totalVotes = Math.max(0, Number(poll.totalVotes) || 0);
+  const expired = Boolean(poll.isExpired);
+  const hasVoted = Boolean(poll.hasVoted);
+  const showResults = hasVoted || expired;
+  const userVotedOptionId = poll.userVotedOptionId != null ? Number(poll.userVotedOptionId) : null;
+  const expiryText = formatPollExpiryStatus(poll);
+  const statusText = expired ? '已截止' : (hasVoted ? '已投票' : expiryText);
+  const statusClass = expired ? ' is-expired' : (hasVoted ? ' is-voted' : '');
+  const inFlight = state.pollVoteInFlight.has(key);
+
+  const optionsHtml = poll.options.map((opt) => {
+    const optId = opt && opt.id != null ? opt.id : '';
+    const label = safeText((opt && opt.label) || '');
+    if (!showResults) {
+      return (
+        `<button class="poll-option-btn${compact ? ' is-compact' : ''}" type="button" ` +
+        `data-testid="${compact ? 'card-poll-option-btn' : 'detail-poll-option-btn'}" ` +
+        `data-poll-note-id="${escapeAttr(key)}" data-poll-option-id="${escapeAttr(optId)}"` +
+        `${inFlight ? ' disabled' : ''}>` +
+        `<span class="poll-option-label">${label}</span>` +
+        '</button>'
+      );
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(Number(opt && opt.percentage) || 0)));
+    const votes = Math.max(0, Number(opt && opt.votes) || 0);
+    const isSelected = userVotedOptionId != null && Number(optId) === userVotedOptionId;
+    const checkHtml = isSelected ? '<span class="poll-option-check" aria-label="已选项">✓</span>' : '';
+    const statsHtml = compact
+      ? `<span class="poll-option-pct">${pct}%</span>`
+      : `<span class="poll-option-stats"><span class="poll-option-pct">${pct}%</span><span class="poll-option-votes">${votes} 票</span></span>`;
+    return (
+      `<div class="poll-option-result${compact ? ' is-compact' : ' is-detail'}${isSelected ? ' is-selected' : ''}" ` +
+      `data-testid="${compact ? 'card-poll-option-result' : 'detail-poll-option-result'}" ` +
+      `data-poll-option-id="${escapeAttr(optId)}">` +
+      `<div class="poll-option-result-head"><span class="poll-option-label">${checkHtml}${label}</span>${statsHtml}</div>` +
+      `<div class="poll-option-bar-track"><div class="poll-option-bar-fill" style="width: ${pct}%;"></div></div>` +
+      '</div>'
+    );
+  }).join('');
+
+  if (compact) {
+    return (
+      `<div class="note-poll-card is-compact note-poll-preview" data-testid="card-poll-preview" data-poll-note-id="${escapeAttr(key)}">` +
+      '<div class="note-poll-head">' +
+      '<span class="note-poll-kicker">投票</span>' +
+      `<span class="poll-status-badge${statusClass}">${safeText(statusText)}</span>` +
+      '</div>' +
+      `<p class="note-poll-question">${safeText(poll.question || '')}</p>` +
+      `<div class="note-poll-options">${optionsHtml}</div>` +
+      '<div class="note-poll-foot">' +
+      `<span class="note-poll-total">${totalVotes} 票</span>` +
+      (!expired && hasVoted ? `<span class="meta-dot" aria-hidden="true">·</span><span>${safeText(expiryText)}</span>` : '') +
+      '</div>' +
+      '</div>'
+    );
+  }
+
+  return (
+    `<div class="note-poll-card is-detail" data-testid="detail-poll-card" data-poll-note-id="${escapeAttr(key)}">` +
+    '<div class="note-poll-head">' +
+    '<span class="note-poll-kicker">TECH POLL / 技术投票</span>' +
+    '<div class="note-poll-head-meta">' +
+    `<span class="poll-status-badge${statusClass}" data-testid="detail-poll-status">${safeText(statusText)}</span>` +
+    `<span class="note-poll-total" data-testid="detail-poll-total">${totalVotes} 票</span>` +
+    '</div>' +
+    '</div>' +
+    `<h3 class="poll-question" data-testid="detail-poll-question">${safeText(poll.question || '')}</h3>` +
+    `<div class="note-poll-options">${optionsHtml}</div>` +
+    '<div class="note-poll-foot">' +
+    `<span>${safeText(expired ? '投票已截止' : (hasVoted ? `已参与投票 · ${expiryText}` : `点击选项参与投票 · ${expiryText}`))}</span>` +
+    '</div>' +
+    '</div>'
+  );
+}
+
+function renderDetailPoll(note) {
+  const section = $('detail-poll-section');
+  if (!section) return;
+  const poll = note ? normalizePollData(note.poll) : null;
+  if (!poll) {
+    section.hidden = true;
+    section.innerHTML = '';
+    return;
+  }
+  section.innerHTML = renderPollCardHtml(note.id, poll, { compact: false });
+  section.hidden = false;
+}
+
+function syncCardPollDom(noteId, poll) {
+  if (!els.notesGrid || typeof els.notesGrid.querySelectorAll !== 'function') return;
+  const key = String(noteId);
+  const cards = Array.from(els.notesGrid.querySelectorAll('[data-testid="note-card"][data-note-id]'))
+    .filter((card) => String(card.dataset && card.dataset.noteId) === key);
+  if (cards.length === 0) return;
+  const nextHtml = renderPollCardHtml(key, poll, { compact: true });
+  cards.forEach((card) => {
+    const existing = typeof card.querySelector === 'function' ? card.querySelector('.note-poll-card') : null;
+    if (!existing) return;
+    if (!nextHtml) {
+      if (typeof existing.remove === 'function') existing.remove();
+      return;
+    }
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function' && existing.parentNode && typeof existing.parentNode.replaceChild === 'function') {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = nextHtml;
+      const replacement = tmp.firstElementChild || (tmp.children && tmp.children[0]) || null;
+      if (replacement) {
+        existing.parentNode.replaceChild(replacement, existing);
+      }
+    }
+  });
+}
+
+function syncPollAcrossStateAndDom(noteId, poll) {
+  const key = String(noteId);
+  const idx = state.notes.findIndex((n) => String(n.id) === key);
+  if (idx !== -1) state.notes[idx] = { ...state.notes[idx], poll };
+  const pIdx = state.profileNotes.findIndex((n) => String(n.id) === key);
+  if (pIdx !== -1) state.profileNotes[pIdx] = { ...state.profileNotes[pIdx], poll };
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    state.detailNote = { ...state.detailNote, poll };
+    renderDetailPoll(state.detailNote);
+  }
+  syncCardPollDom(key, poll);
+}
+
+async function voteNotePoll(noteId, optionId) {
+  const key = String(noteId || '');
+  const numericOptionId = Number(optionId);
+  if (!key || !Number.isInteger(numericOptionId) || numericOptionId <= 0) return;
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再参与投票');
+    return;
+  }
+  if (state.pollVoteInFlight.has(key)) return;
+  state.pollVoteInFlight.add(key);
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    renderDetailPoll(state.detailNote);
+  }
+  try {
+    const result = await api(`/api/notes/${encodeURIComponent(key)}/poll/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ optionId: numericOptionId }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        openAuthModal('登录状态已失效，请重新登录');
+        return;
+      }
+      if (result.data && result.data.poll) {
+        syncPollAcrossStateAndDom(key, result.data.poll);
+      }
+      showBookmarkToast((result.data && result.data.error) || '投票失败，请稍后重试');
+      return;
+    }
+    if (result.data && result.data.poll) {
+      syncPollAcrossStateAndDom(key, result.data.poll);
+    }
+    showBookmarkToast('投票已提交');
+  } catch (_) {
+    showBookmarkToast('网络请求失败，请稍后重试');
+  } finally {
+    state.pollVoteInFlight.delete(key);
+    if (state.detailNote && String(state.detailNote.id) === key) {
+      renderDetailPoll(state.detailNote);
+    }
+    const existingNote = state.notes.find((n) => String(n.id) === key);
+    if (existingNote && existingNote.poll) {
+      syncCardPollDom(key, existingNote.poll);
+    }
+  }
+}
+
+function isSafeHttpUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return /^https?:\/\/\S+$/i.test(trimmed) ? trimmed : '';
+}
+
+function deriveCommunityNoteSummary(communityNotes) {
+  if (!communityNotes || typeof communityNotes !== 'object') {
+    return { publishedCount: 0, topPublishedNote: null };
+  }
+  const list = Array.isArray(communityNotes.notes) ? communityNotes.notes : [];
+  const published = list.filter((item) => item && item.status === 'published');
+  const top = published[0] || null;
+  return {
+    publishedCount: Number.isFinite(Number(communityNotes.publishedCount))
+      ? Math.max(0, Number(communityNotes.publishedCount))
+      : published.length,
+    topPublishedNote: top
+      ? {
+          id: top.id,
+          body: top.body || '',
+          sourceUrl: top.sourceUrl || null,
+          authorUsername: top.authorUsername || '',
+          authorResponse: top.authorResponse || null,
+          createdAt: top.createdAt || null,
+        }
+      : null,
+  };
+}
+
+function syncCardCommunityNoteBadgeDom(noteId, summary) {
+  if (!els.notesGrid || typeof els.notesGrid.querySelectorAll !== 'function') return;
+  const key = String(noteId);
+  const count = Math.max(0, Number(summary && summary.publishedCount) || 0);
+  const cards = Array.from(els.notesGrid.querySelectorAll('[data-testid="note-card"][data-note-id]'))
+    .filter((card) => String(card.dataset && card.dataset.noteId) === key);
+  cards.forEach((card) => {
+    const existingBadge = typeof card.querySelector === 'function' ? card.querySelector('.note-cn-badge') : null;
+    if (count <= 0) {
+      if (existingBadge && typeof existingBadge.remove === 'function') existingBadge.remove();
+      return;
+    }
+    const label = count > 1 ? `社区勘误 · ${count}` : '社区勘误';
+    if (existingBadge) {
+      existingBadge.textContent = label;
+      return;
+    }
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    let badgesRow = typeof card.querySelector === 'function' ? card.querySelector('.note-card-meta-badges') : null;
+    if (!badgesRow) {
+      const body = typeof card.querySelector === 'function' ? card.querySelector('.note-card-body') : null;
+      if (!body || typeof body.insertBefore !== 'function') return;
+      badgesRow = document.createElement('div');
+      badgesRow.className = 'note-card-meta-badges';
+      body.insertBefore(badgesRow, body.firstChild || null);
+    }
+    const pill = document.createElement('span');
+    pill.className = 'note-meta-pill note-cn-badge';
+    if (typeof pill.setAttribute === 'function') pill.setAttribute('data-testid', 'community-note-badge');
+    pill.textContent = label;
+    if (typeof badgesRow.appendChild === 'function') badgesRow.appendChild(pill);
+  });
+}
+
+function syncCommunityNotesAcrossStateAndDom(noteId, communityNotes) {
+  const key = String(noteId);
+  const summary = deriveCommunityNoteSummary(communityNotes);
+  const idx = state.notes.findIndex((n) => String(n.id) === key);
+  if (idx !== -1) state.notes[idx] = { ...state.notes[idx], communityNoteSummary: summary };
+  const pIdx = state.profileNotes.findIndex((n) => String(n.id) === key);
+  if (pIdx !== -1) state.profileNotes[pIdx] = { ...state.profileNotes[pIdx], communityNoteSummary: summary };
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    state.detailNote = {
+      ...state.detailNote,
+      communityNotes,
+      communityNoteSummary: summary,
+    };
+    renderDetailCommunityNotes(state.detailNote);
+  }
+  syncCardCommunityNoteBadgeDom(key, summary);
+}
+
+function renderCommunityNoteItemHtml(cn, options = {}) {
+  const pending = Boolean(options && options.pending);
+  const previewOnly = Boolean(options && options.previewOnly);
+  const cnId = String(cn.id);
+  const helpfulCount = Math.max(0, Number(cn.helpfulCount) || 0);
+  const notHelpfulCount = Math.max(0, Number(cn.notHelpfulCount) || 0);
+  const viewerVote = cn.viewerVote === 1 ? 1 : (cn.viewerVote === 0 ? 0 : null);
+  const safeUrl = isSafeHttpUrl(cn.sourceUrl);
+  const voteBusy = state.cnVoteInFlight.has(cnId);
+  const deleteBusy = state.cnDeleteInFlight.has(cnId);
+  const respondOpen = !previewOnly && Boolean(cn.canRespond) && String(state.cnRespondOpenId) === cnId;
+
+  const headerTitle = pending
+    ? '<span class="cn-card-title">待社区评议 · Pending Note</span><span class="cn-status-pill">需更多评议</span>'
+    : '<span class="cn-card-title">社区勘误附注 · Community Note</span><span class="cn-consensus-pill">跨视角共识</span>';
+  const authorMeta = cn.authorUsername
+    ? `<span class="cn-card-meta">@${safeText(cn.authorUsername)}${cn.createdAt ? ` · ${formatTime(cn.createdAt)}` : ''}</span>`
+    : '';
+  const sourceHtml = safeUrl
+    ? `<a class="cn-source-link" href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" data-testid="cn-source-link">参考来源：${safeText(safeUrl)}</a>`
+    : '';
+  const authorResponseHtml = cn.authorResponse
+    ? (
+      '<div class="cn-author-response" data-testid="cn-author-response">' +
+      '<span class="cn-author-response-label">作者回应</span>' +
+      `<p class="cn-author-response-text">${safeText(cn.authorResponse)}</p>` +
+      '</div>'
+    )
+    : '';
+
+  const actionsHtml = previewOnly
+    ? ''
+    : (
+      '<div class="cn-card-actions">' +
+      `<button class="cn-vote-btn${viewerVote === 1 ? ' is-active' : ''}" type="button" data-testid="cn-vote-helpful" data-cn-action="vote" data-cn-id="${escapeAttr(cnId)}" data-helpful="true" aria-pressed="${viewerVote === 1}"${voteBusy ? ' disabled' : ''}>有帮助 (${helpfulCount})</button>` +
+      `<button class="cn-vote-btn${viewerVote === 0 ? ' is-active' : ''}" type="button" data-testid="cn-vote-not-helpful" data-cn-action="vote" data-cn-id="${escapeAttr(cnId)}" data-helpful="false" aria-pressed="${viewerVote === 0}"${voteBusy ? ' disabled' : ''}>无帮助 (${notHelpfulCount})</button>` +
+      (cn.canRespond
+        ? `<button class="cn-inline-action" type="button" data-testid="cn-respond-toggle" data-cn-action="toggle-respond" data-cn-id="${escapeAttr(cnId)}">${cn.authorResponse ? '编辑作者回应' : '提交作者回应'}</button>`
+        : '') +
+      (cn.canDelete
+        ? `<button class="cn-inline-action is-danger" type="button" data-testid="cn-delete-btn" data-cn-action="delete" data-cn-id="${escapeAttr(cnId)}"${deleteBusy ? ' disabled' : ''}>删除</button>`
+        : '') +
+      '</div>'
+    );
+
+  const respondFormHtml = respondOpen
+    ? (
+      `<form class="cn-respond-form" data-testid="cn-respond-form" data-cn-respond-form="${escapeAttr(cnId)}" novalidate>` +
+      `<textarea class="field-textarea cn-respond-input" data-testid="cn-respond-input" maxlength="500" rows="2" placeholder="以原作者身份回应这条社区勘误（最多 500 字）...">${safeText(cn.authorResponse || '')}</textarea>` +
+      '<div class="field-error cn-respond-error" role="alert" hidden></div>' +
+      '<div class="cn-form-actions">' +
+      `<button class="btn btn-outline cn-form-btn" type="button" data-cn-action="cancel-respond" data-cn-id="${escapeAttr(cnId)}">取消</button>` +
+      `<button class="btn btn-primary cn-form-btn" type="submit" data-testid="cn-respond-submit"${state.cnRespondSubmitting ? ' disabled' : ''}>${state.cnRespondSubmitting ? '提交中...' : '保存回应'}</button>` +
+      '</div>' +
+      '</form>'
+    )
+    : '';
+
+  return (
+    `<div class="cn-card${pending ? ' is-pending' : ' is-published'}" data-testid="${pending ? 'community-note-pending-item' : 'community-note-item'}" data-cn-id="${escapeAttr(cnId)}">` +
+    '<div class="cn-card-head">' +
+    `<div class="cn-card-head-left">${headerTitle}</div>` +
+    authorMeta +
+    '</div>' +
+    `<p class="cn-card-body">${safeText(cn.body || '')}</p>` +
+    sourceHtml +
+    authorResponseHtml +
+    actionsHtml +
+    respondFormHtml +
+    '</div>'
+  );
+}
+
+function renderDetailCommunityNotes(note) {
+  const bannerEl = $('detail-community-notes-banner');
+  const panelEl = $('detail-community-notes-panel');
+
+  if (!note) {
+    if (bannerEl) {
+      bannerEl.hidden = true;
+      bannerEl.innerHTML = '';
+    }
+    if (panelEl) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+    }
+    return;
+  }
+
+  const cnBundle = note.communityNotes && typeof note.communityNotes === 'object' ? note.communityNotes : null;
+  const allNotes = cnBundle && Array.isArray(cnBundle.notes) ? cnBundle.notes : [];
+  const publishedNotes = allNotes.filter((item) => item && item.status === 'published');
+  const pendingNotes = allNotes.filter((item) => item && item.status === 'needs_more_ratings');
+
+  if (bannerEl) {
+    if (publishedNotes.length > 0) {
+      bannerEl.innerHTML = publishedNotes
+        .map((cn) => renderCommunityNoteItemHtml(cn, { pending: false, previewOnly: false }))
+        .join('');
+      bannerEl.hidden = false;
+    } else if (!cnBundle && note.communityNoteSummary && note.communityNoteSummary.topPublishedNote) {
+      bannerEl.innerHTML = renderCommunityNoteItemHtml(note.communityNoteSummary.topPublishedNote, {
+        pending: false,
+        previewOnly: true,
+      });
+      bannerEl.hidden = false;
+    } else {
+      bannerEl.hidden = true;
+      bannerEl.innerHTML = '';
+    }
+  }
+
+  if (panelEl) {
+    if (!state.authenticated || !state.user) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+      return;
+    }
+    const pubCount = cnBundle ? Math.max(0, Number(cnBundle.publishedCount) || publishedNotes.length) : 0;
+    const pendCount = cnBundle ? Math.max(0, Number(cnBundle.pendingCount) || pendingNotes.length) : 0;
+    const summaryText = (pubCount > 0 || pendCount > 0)
+      ? `已发布 ${pubCount} · 待评议 ${pendCount}`
+      : '尚无社区勘误附注';
+
+    const pendingListHtml = pendingNotes.length > 0
+      ? (
+        '<div class="cn-pending-section" data-testid="cn-pending-list">' +
+        `<div class="cn-pending-head">待社区评议（${pendingNotes.length}）· 跨视角多数认为有帮助后将置顶展示</div>` +
+        pendingNotes.map((cn) => renderCommunityNoteItemHtml(cn, { pending: true, previewOnly: false })).join('') +
+        '</div>'
+      )
+      : '';
+
+    const composeFormHtml =
+      `<form class="cn-compose-form" id="cn-compose-form" data-testid="cn-compose-form" novalidate${state.cnComposeOpen ? '' : ' hidden'}>` +
+      '<div class="cn-compose-field">' +
+      '<label class="field-label" for="cn-compose-body">补充事实勘误或上下文说明</label>' +
+      '<textarea class="field-textarea" id="cn-compose-body" data-testid="cn-compose-body" maxlength="500" rows="3" placeholder="请保持中立、客观，补充可核验的技术事实或版本勘误（最多 500 字）..."></textarea>' +
+      '</div>' +
+      '<div class="cn-compose-field">' +
+      '<label class="field-label" for="cn-compose-source-url">参考来源链接（可选）</label>' +
+      '<input class="field-input" id="cn-compose-source-url" data-testid="cn-compose-source-url" type="url" maxlength="400" placeholder="https://..."> ' +
+      '</div>' +
+      '<div class="field-error" id="cn-compose-error" data-testid="cn-compose-error" role="alert" hidden></div>' +
+      '<div class="cn-form-actions">' +
+      '<button class="btn btn-outline cn-form-btn" type="button" id="cn-compose-cancel" data-testid="cn-compose-cancel">取消</button>' +
+      `<button class="btn btn-primary cn-form-btn" type="submit" id="cn-compose-submit" data-testid="cn-compose-submit"${state.cnComposeSubmitting ? ' disabled' : ''}>${state.cnComposeSubmitting ? '提交中...' : '提交勘误附注'}</button>` +
+      '</div>' +
+      '</form>';
+
+    panelEl.innerHTML =
+      '<div class="cn-panel-head">' +
+      '<div class="cn-panel-title-wrap">' +
+      '<span class="cn-panel-kicker">COMMUNITY NOTES / 社区勘误附注</span>' +
+      `<span class="cn-panel-summary">${safeText(summaryText)}</span>` +
+      '</div>' +
+      `<button class="btn btn-outline cn-compose-toggle" type="button" id="cn-compose-toggle" data-testid="cn-compose-toggle" aria-expanded="${state.cnComposeOpen}">${state.cnComposeOpen ? '收起表单' : '+ 补充社区勘误附注'}</button>` +
+      '</div>' +
+      composeFormHtml +
+      pendingListHtml;
+    panelEl.hidden = false;
+  }
+}
+
+async function voteCommunityNote(cnId, helpful) {
+  const key = String(cnId || '');
+  if (!key) return;
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再评议社区勘误');
+    return;
+  }
+  if (state.cnVoteInFlight.has(key)) return;
+  state.cnVoteInFlight.add(key);
+  if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  try {
+    const result = await api(`/api/community-notes/${encodeURIComponent(key)}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ helpful: Boolean(helpful) }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        openAuthModal('登录状态已失效，请重新登录');
+        return;
+      }
+      showBookmarkToast((result.data && result.data.error) || '评议提交失败，请稍后重试');
+      return;
+    }
+    if (result.data && result.data.communityNotes && state.detailNote) {
+      syncCommunityNotesAcrossStateAndDom(state.detailNote.id, result.data.communityNotes);
+    }
+    showBookmarkToast('已记录评议');
+  } catch (_) {
+    showBookmarkToast('网络请求失败，请稍后重试');
+  } finally {
+    state.cnVoteInFlight.delete(key);
+    if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  }
+}
+
+async function submitCommunityNoteCreate(formEl) {
+  if (!state.detailNote || !formEl) return;
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再补充社区勘误');
+    return;
+  }
+  if (state.cnComposeSubmitting) return;
+  const bodyEl = formEl.querySelector('#cn-compose-body');
+  const urlEl = formEl.querySelector('#cn-compose-source-url');
+  const errEl = formEl.querySelector('#cn-compose-error');
+  const body = bodyEl ? bodyEl.value.trim() : '';
+  const sourceUrl = urlEl ? urlEl.value.trim() : '';
+  const showErr = (msg) => {
+    if (!errEl) return;
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  };
+  if (!body) {
+    showErr('请输入勘误附注内容');
+    return;
+  }
+  if (body.length > 500) {
+    showErr('勘误附注内容最多 500 个字符');
+    return;
+  }
+  if (sourceUrl && !/^https?:\/\/\S+$/i.test(sourceUrl)) {
+    showErr('参考来源链接必须以 http:// 或 https:// 开头');
+    return;
+  }
+  showErr('');
+  state.cnComposeSubmitting = true;
+  const submitBtn = formEl.querySelector('#cn-compose-submit');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '提交中...';
+  }
+  try {
+    const noteId = String(state.detailNote.id);
+    const payload = sourceUrl ? { body, sourceUrl } : { body };
+    const result = await api(`/api/notes/${encodeURIComponent(noteId)}/community-notes`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        openAuthModal('登录状态已失效，请重新登录');
+        return;
+      }
+      showErr((result.data && result.data.error) || '提交失败，请稍后重试');
+      return;
+    }
+    state.cnComposeOpen = false;
+    if (result.data && result.data.communityNotes) {
+      syncCommunityNotesAcrossStateAndDom(noteId, result.data.communityNotes);
+    }
+    showBookmarkToast('已提交社区勘误，等待社区评议');
+  } catch (_) {
+    showErr('网络请求失败，请稍后重试');
+  } finally {
+    state.cnComposeSubmitting = false;
+    if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  }
+}
+
+async function submitCommunityNoteResponse(cnId, formEl) {
+  const key = String(cnId || '');
+  if (!key || !formEl || !state.detailNote) return;
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再提交作者回应');
+    return;
+  }
+  if (state.cnRespondSubmitting) return;
+  const inputEl = formEl.querySelector('.cn-respond-input');
+  const errEl = formEl.querySelector('.cn-respond-error');
+  const response = inputEl ? inputEl.value.trim() : '';
+  const showErr = (msg) => {
+    if (!errEl) return;
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  };
+  if (!response) {
+    showErr('请输入作者回应内容');
+    return;
+  }
+  if (response.length > 500) {
+    showErr('作者回应最多 500 个字符');
+    return;
+  }
+  showErr('');
+  state.cnRespondSubmitting = true;
+  const submitBtn = formEl.querySelector('[type="submit"]');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '提交中...';
+  }
+  try {
+    const result = await api(`/api/community-notes/${encodeURIComponent(key)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify({ response }),
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        openAuthModal('登录状态已失效，请重新登录');
+        return;
+      }
+      showErr((result.data && result.data.error) || '回应提交失败，请稍后重试');
+      return;
+    }
+    state.cnRespondOpenId = null;
+    if (result.data && result.data.communityNotes && state.detailNote) {
+      syncCommunityNotesAcrossStateAndDom(state.detailNote.id, result.data.communityNotes);
+    }
+    showBookmarkToast('已保存作者回应');
+  } catch (_) {
+    showErr('网络请求失败，请稍后重试');
+  } finally {
+    state.cnRespondSubmitting = false;
+    if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  }
+}
+
+async function deleteCommunityNote(cnId) {
+  const key = String(cnId || '');
+  if (!key || !state.detailNote) return;
+  if (!state.authenticated || !state.user) {
+    openAuthModal('请先登录后再执行操作');
+    return;
+  }
+  if (state.cnDeleteInFlight.has(key)) return;
+  state.cnDeleteInFlight.add(key);
+  if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  try {
+    const result = await api(`/api/community-notes/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    });
+    if (!result.ok) {
+      if (result.status === 401) {
+        openAuthModal('登录状态已失效，请重新登录');
+        return;
+      }
+      showBookmarkToast((result.data && result.data.error) || '删除失败，请稍后重试');
+      return;
+    }
+    if (String(state.cnRespondOpenId) === key) state.cnRespondOpenId = null;
+    if (result.data && result.data.communityNotes && state.detailNote) {
+      syncCommunityNotesAcrossStateAndDom(state.detailNote.id, result.data.communityNotes);
+    }
+    showBookmarkToast('已删除社区勘误附注');
+  } catch (_) {
+    showBookmarkToast('网络请求失败，请稍后重试');
+  } finally {
+    state.cnDeleteInFlight.delete(key);
+    if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+  }
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
@@ -3214,6 +3915,8 @@ function renderDetail(note, loading = false) {
     if (quoteBtn) quoteBtn.setAttribute('aria-label', '引用转发');
     renderDetailThreadChain(null);
     renderDetailQuoteCard(null);
+    renderDetailPoll(null);
+    renderDetailCommunityNotes(null);
     renderDetailLinksSection(null);
     hideDeleteConfirm();
     clearDetailToc();
@@ -3261,6 +3964,8 @@ function renderDetail(note, loading = false) {
   }).join('');
   renderDetailThreadChain(note);
   renderDetailQuoteCard(note);
+  renderDetailPoll(note);
+  renderDetailCommunityNotes(note);
   bodyEl.innerHTML = renderMarkdown(note.content || '');
   enhanceCodeBlocks(bodyEl);
   buildDetailToc(bodyEl);
@@ -3303,6 +4008,8 @@ function openDetail(id, options = {}) {
   state.commentsNoteId = key;
   state.commentsError = '';
   state.commentSubmitting = false;
+  state.cnComposeOpen = false;
+  state.cnRespondOpenId = null;
   hideDeleteConfirm();
   clearReplyTarget();
   setCommentError('');
@@ -5512,12 +6219,144 @@ function renderComposeThreadSelect() {
   select.value = currentVal;
 }
 
+function setComposePollError(message) {
+  const errEl = $('compose-poll-error');
+  if (!errEl) return;
+  errEl.textContent = message || '';
+  errEl.hidden = !message;
+}
+
+function resetComposePoll() {
+  state.composePollEnabled = false;
+  state.composePollQuestion = '';
+  state.composePollOptions = ['', ''];
+  state.composePollDuration = 7;
+  setComposePollError('');
+  renderComposePoll();
+}
+
+function syncComposePollFromDom() {
+  const questionEl = $('compose-poll-question');
+  if (questionEl) state.composePollQuestion = String(questionEl.value || '');
+  const durationEl = $('compose-poll-duration');
+  if (durationEl) {
+    const parsed = Number(durationEl.value);
+    if ([1, 3, 7, 30].includes(parsed)) state.composePollDuration = parsed;
+  }
+  const optionsWrap = $('compose-poll-options');
+  if (optionsWrap && typeof optionsWrap.querySelectorAll === 'function') {
+    const inputs = Array.from(optionsWrap.querySelectorAll('.compose-poll-option-input'));
+    if (inputs.length >= 2) {
+      state.composePollOptions = inputs.slice(0, 4).map((el) => String(el.value || ''));
+    }
+  }
+}
+
+function renderComposePoll() {
+  const wrap = $('compose-poll-wrap');
+  const toggleBtn = $('compose-poll-toggle');
+  const section = $('compose-poll-section');
+  const questionEl = $('compose-poll-question');
+  const optionsWrap = $('compose-poll-options');
+  const addBtn = $('compose-poll-add-option');
+  const durationEl = $('compose-poll-duration');
+  const isEditing = state.editingNoteId != null;
+
+  if (wrap) wrap.hidden = isEditing;
+  const enabled = !isEditing && Boolean(state.composePollEnabled);
+  if (toggleBtn) {
+    toggleBtn.textContent = enabled ? '− 移除技术投票' : '+ 附带技术投票';
+    if (typeof toggleBtn.setAttribute === 'function') {
+      toggleBtn.setAttribute('aria-expanded', String(enabled));
+    }
+    if (toggleBtn.classList) toggleBtn.classList.toggle('is-active', enabled);
+  }
+  if (section) section.hidden = !enabled;
+  if (questionEl && questionEl.value !== state.composePollQuestion) {
+    questionEl.value = state.composePollQuestion || '';
+  }
+  if (durationEl) {
+    durationEl.value = String([1, 3, 7, 30].includes(Number(state.composePollDuration)) ? state.composePollDuration : 7);
+  }
+  if (optionsWrap) {
+    const opts = Array.isArray(state.composePollOptions) && state.composePollOptions.length >= 2
+      ? state.composePollOptions.slice(0, 4)
+      : ['', ''];
+    state.composePollOptions = opts;
+    const canRemove = opts.length > 2;
+    optionsWrap.innerHTML = opts.map((val, idx) => (
+      '<div class="compose-poll-option-row">' +
+      `<input class="field-input compose-poll-option-input" data-testid="compose-poll-option-input" data-poll-opt-index="${idx}" type="text" maxlength="60" placeholder="选项 ${idx + 1}" value="${escapeAttr(val)}">` +
+      (canRemove
+        ? `<button class="compose-poll-remove-opt" type="button" data-testid="compose-poll-remove-option" data-poll-remove-index="${idx}" aria-label="移除选项 ${idx + 1}">×</button>`
+        : '') +
+      '</div>'
+    )).join('');
+  }
+  if (addBtn) {
+    const count = Array.isArray(state.composePollOptions) ? state.composePollOptions.length : 2;
+    addBtn.disabled = count >= 4;
+    addBtn.hidden = count >= 4;
+  }
+}
+
+function validateComposePoll(fallbackTitle) {
+  if (!state.composePollEnabled || state.editingNoteId != null) {
+    setComposePollError('');
+    return { ok: true, poll: null };
+  }
+  syncComposePollFromDom();
+  const question = String(state.composePollQuestion || '').trim();
+  if (question.length > 140) {
+    setComposePollError('投票问题最多 140 个字符');
+    return { ok: false, poll: null };
+  }
+  const rawOptions = Array.isArray(state.composePollOptions) ? state.composePollOptions : [];
+  if (rawOptions.length < 2 || rawOptions.length > 4) {
+    setComposePollError('请填写 2–4 个投票选项');
+    return { ok: false, poll: null };
+  }
+  const cleanOptions = [];
+  const seenLower = new Set();
+  for (let i = 0; i < rawOptions.length; i += 1) {
+    const trimmed = String(rawOptions[i] || '').trim();
+    if (!trimmed) {
+      setComposePollError(`请填写第 ${i + 1} 个投票选项`);
+      return { ok: false, poll: null };
+    }
+    if (trimmed.length > 60) {
+      setComposePollError('每个投票选项最多 60 个字符');
+      return { ok: false, poll: null };
+    }
+    const lower = trimmed.toLowerCase();
+    if (seenLower.has(lower)) {
+      setComposePollError('投票选项不能重复');
+      return { ok: false, poll: null };
+    }
+    seenLower.add(lower);
+    cleanOptions.push(trimmed);
+  }
+  const durationDays = [1, 3, 7, 30].includes(Number(state.composePollDuration))
+    ? Number(state.composePollDuration)
+    : 7;
+  setComposePollError('');
+  return {
+    ok: true,
+    poll: {
+      question: question || String(fallbackTitle || '').trim().slice(0, 140) || '技术投票',
+      options: cleanOptions,
+      durationDays,
+    },
+  };
+}
+
 function resetComposeRelations() {
   state.composeQuoteNote = null;
   state.composeThreadValue = '';
   state.composeThreadFallbackLabel = '';
   renderComposeQuotePreview();
   renderComposeThreadSelect();
+  resetComposePoll();
 }
 
 async function loadComposeThreads(preferredValue = '') {
@@ -5733,6 +6572,7 @@ function openComposeModal(options = {}) {
 
   renderComposeQuotePreview();
   renderComposeThreadSelect();
+  renderComposePoll();
   renderRecommendedTags();
   renderComposeTags();
   renderComposeImages();
@@ -5758,7 +6598,10 @@ async function submitCompose(event) {
   else if (tags.some((t) => t.length > 24)) errors.tags = '单个标签最多 24 个字符';
   setComposeErrors(errors);
   setComposeFormError('');
-  if (Object.keys(errors).length) return;
+  const pollCheck = (!state.editingNoteId && state.composePollEnabled)
+    ? validateComposePoll(title)
+    : { ok: true, poll: null };
+  if (Object.keys(errors).length || !pollCheck.ok) return;
 
   const isEdit = state.editingNoteId != null;
   const targetNoteId = isEdit ? String(state.editingNoteId) : null;
@@ -5771,6 +6614,9 @@ async function submitCompose(event) {
       : '/api/notes';
     const payload = { title, content, tags, imageIds };
     if (!isEdit) {
+      if (pollCheck.poll) {
+        payload.poll = pollCheck.poll;
+      }
       if (state.composeQuoteNote && state.composeQuoteNote.id != null) {
         payload.quoteOfNoteId = Number(state.composeQuoteNote.id);
       }
@@ -5797,7 +6643,9 @@ async function submitCompose(event) {
         content: serverErrors.content,
         tags: serverErrors.tags,
       });
-      const fieldErrorsShown = Boolean(serverErrors.title || serverErrors.content || serverErrors.tags);
+      const pollServerError = serverErrors.poll || serverErrors.question || serverErrors.options || serverErrors.durationDays || '';
+      if (pollServerError) setComposePollError(pollServerError);
+      const fieldErrorsShown = Boolean(serverErrors.title || serverErrors.content || serverErrors.tags || pollServerError);
       if (!fieldErrorsShown) {
         const fallback = result.status === 401
           ? '登录状态已失效，请重新登录'
@@ -7201,6 +8049,16 @@ function bindStaticListeners() {
   });
 
   els.notesGrid.addEventListener('click', (e) => {
+    const pollOptBtn = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('.poll-option-btn')
+      : null;
+    if (pollOptBtn) {
+      e.stopPropagation();
+      const pollNoteId = pollOptBtn.dataset && pollOptBtn.dataset.pollNoteId;
+      const pollOptId = pollOptBtn.dataset && pollOptBtn.dataset.pollOptionId;
+      if (pollNoteId && pollOptId) voteNotePoll(pollNoteId, pollOptId);
+      return;
+    }
     const quotedCard = e.target && typeof e.target.closest === 'function'
       ? e.target.closest('.quoted-note-card')
       : null;
@@ -7250,7 +8108,7 @@ function bindStaticListeners() {
   });
   els.notesGrid.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (e.target.closest('.quoted-note-card') || e.target.closest('.card-author-btn') || e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
+    if (e.target.closest('.poll-option-btn') || e.target.closest('.quoted-note-card') || e.target.closest('.card-author-btn') || e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
     const card = e.target.closest('[data-testid="note-card"]');
     if (card && e.target === card) {
       e.preventDefault();
@@ -7568,6 +8426,147 @@ function bindStaticListeners() {
       state.composeThreadValue = String(composeThreadSelect.value || '');
     });
   }
+
+  const composePollToggle = $('compose-poll-toggle');
+  if (composePollToggle) {
+    composePollToggle.addEventListener('click', () => {
+      if (state.editingNoteId != null) return;
+      state.composePollEnabled = !state.composePollEnabled;
+      setComposePollError('');
+      renderComposePoll();
+      if (state.composePollEnabled) {
+        const qEl = $('compose-poll-question');
+        if (qEl && typeof qEl.focus === 'function') qEl.focus();
+      }
+    });
+  }
+  const composePollQuestion = $('compose-poll-question');
+  if (composePollQuestion) {
+    composePollQuestion.addEventListener('input', () => {
+      state.composePollQuestion = String(composePollQuestion.value || '');
+      setComposePollError('');
+    });
+  }
+  const composePollDuration = $('compose-poll-duration');
+  if (composePollDuration) {
+    composePollDuration.addEventListener('change', () => {
+      const parsed = Number(composePollDuration.value);
+      if ([1, 3, 7, 30].includes(parsed)) state.composePollDuration = parsed;
+    });
+  }
+  const composePollAddOption = $('compose-poll-add-option');
+  if (composePollAddOption) {
+    composePollAddOption.addEventListener('click', () => {
+      syncComposePollFromDom();
+      if (state.composePollOptions.length >= 4) return;
+      state.composePollOptions.push('');
+      setComposePollError('');
+      renderComposePoll();
+    });
+  }
+  const composePollOptionsEl = $('compose-poll-options');
+  if (composePollOptionsEl) {
+    composePollOptionsEl.addEventListener('input', (e) => {
+      const input = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.compose-poll-option-input')
+        : null;
+      if (!input) return;
+      const idx = Number(input.dataset && input.dataset.pollOptIndex);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.composePollOptions.length) {
+        state.composePollOptions[idx] = String(input.value || '');
+      }
+      setComposePollError('');
+    });
+    composePollOptionsEl.addEventListener('click', (e) => {
+      const removeBtn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.compose-poll-remove-opt')
+        : null;
+      if (!removeBtn) return;
+      syncComposePollFromDom();
+      const idx = Number(removeBtn.dataset && removeBtn.dataset.pollRemoveIndex);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.composePollOptions.length && state.composePollOptions.length > 2) {
+        state.composePollOptions.splice(idx, 1);
+        setComposePollError('');
+        renderComposePoll();
+      }
+    });
+  }
+
+  const detailPollSection = $('detail-poll-section');
+  if (detailPollSection) {
+    detailPollSection.addEventListener('click', (e) => {
+      const optBtn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.poll-option-btn')
+        : null;
+      if (!optBtn) return;
+      const pollNoteId = optBtn.dataset && optBtn.dataset.pollNoteId;
+      const pollOptId = optBtn.dataset && optBtn.dataset.pollOptionId;
+      if (pollNoteId && pollOptId) voteNotePoll(pollNoteId, pollOptId);
+    });
+  }
+
+  const handleCommunityNotesClick = (e) => {
+    const toggleBtn = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('#cn-compose-toggle')
+      : null;
+    if (toggleBtn) {
+      state.cnComposeOpen = !state.cnComposeOpen;
+      if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+      if (state.cnComposeOpen) {
+        const bodyInput = $('cn-compose-body');
+        if (bodyInput && typeof bodyInput.focus === 'function') bodyInput.focus();
+      }
+      return;
+    }
+    const cancelCreateBtn = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('#cn-compose-cancel')
+      : null;
+    if (cancelCreateBtn) {
+      state.cnComposeOpen = false;
+      if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+      return;
+    }
+    const actionBtn = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('[data-cn-action]')
+      : null;
+    if (!actionBtn) return;
+    const action = actionBtn.dataset && actionBtn.dataset.cnAction;
+    const cnId = actionBtn.dataset && actionBtn.dataset.cnId;
+    if (!cnId) return;
+    if (action === 'vote') {
+      const helpful = actionBtn.dataset.helpful === 'true';
+      voteCommunityNote(cnId, helpful);
+    } else if (action === 'toggle-respond') {
+      state.cnRespondOpenId = String(state.cnRespondOpenId) === String(cnId) ? null : String(cnId);
+      if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+    } else if (action === 'cancel-respond') {
+      state.cnRespondOpenId = null;
+      if (state.detailNote) renderDetailCommunityNotes(state.detailNote);
+    } else if (action === 'delete') {
+      deleteCommunityNote(cnId);
+    }
+  };
+
+  const handleCommunityNotesSubmit = (e) => {
+    const form = e.target;
+    if (!form) return;
+    if (form.id === 'cn-compose-form') {
+      e.preventDefault();
+      submitCommunityNoteCreate(form);
+      return;
+    }
+    const respondCnId = form.dataset && form.dataset.cnRespondForm;
+    if (respondCnId) {
+      e.preventDefault();
+      submitCommunityNoteResponse(respondCnId, form);
+    }
+  };
+
+  [$('detail-community-notes-banner'), $('detail-community-notes-panel')].forEach((container) => {
+    if (!container) return;
+    container.addEventListener('click', handleCommunityNotesClick);
+    container.addEventListener('submit', handleCommunityNotesSubmit);
+  });
 
   const carouselImgBtn = $('detail-carousel-img-btn');
   if (carouselImgBtn) {

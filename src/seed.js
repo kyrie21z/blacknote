@@ -4,6 +4,7 @@ import { hashPassword } from './auth.js';
 import { extractPlainSummary } from './markdown.js';
 import { runInTransaction } from './db.js';
 import { syncNoteLinks } from './links.js';
+import { recomputeCommunityNoteStatus } from './consensus.js';
 import { ensureNotesFtsSynced } from './search.js';
 import { ensureUploadsDir, generateEditorialPng } from './images.js';
 import { renderTechDiagramPng } from './seed-assets.js';
@@ -16,12 +17,15 @@ import {
   ORIGINAL_SEED_NOTE_IMAGES,
   COMMUNITY_SEED_NOTES,
   WAVE2_SEED_NOTES,
+  WAVE4_SEED_NOTES,
   SEED_FOLLOWS,
   SEED_BOOKMARK_FOLDERS,
   SEED_BOOKMARKS,
   SEED_COMMENTS,
   SEED_NOTIFICATIONS,
   SEED_DM_CONVERSATIONS,
+  SEED_POLLS,
+  SEED_COMMUNITY_NOTES,
 } from './seed-catalog.js';
 
 export {
@@ -32,7 +36,10 @@ export {
   ORIGINAL_SEED_NOTES,
   COMMUNITY_SEED_NOTES,
   WAVE2_SEED_NOTES,
+  WAVE4_SEED_NOTES,
   SEED_DM_CONVERSATIONS,
+  SEED_POLLS,
+  SEED_COMMUNITY_NOTES,
 };
 
 const DEFAULT_BOOKMARK_FOLDER_NAME = '默认收藏';
@@ -252,6 +259,41 @@ export function seedCommunityCatalog(db, options = {}) {
     `INSERT INTO dm_messages (sender_id, recipient_id, body, client_msg_id, read_at, created_at)
      VALUES (?, ?, ?, NULL, ?, ?)`
   );
+  const selectPollByNoteId = db.prepare(
+    'SELECT id FROM note_polls WHERE note_id = ? LIMIT 1'
+  );
+  const insertPoll = db.prepare(
+    `INSERT INTO note_polls (note_id, question, expires_at, created_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  const insertPollOption = db.prepare(
+    `INSERT INTO note_poll_options (poll_id, position, label)
+     VALUES (?, ?, ?)`
+  );
+  const selectPollOptionsByPollId = db.prepare(
+    'SELECT id, position, label FROM note_poll_options WHERE poll_id = ? ORDER BY position ASC, id ASC'
+  );
+  const insertPollVote = db.prepare(
+    `INSERT OR IGNORE INTO note_poll_votes (poll_id, option_id, user_id, created_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  const selectCommunityNoteByMatch = db.prepare(
+    `SELECT id, author_response
+     FROM community_notes
+     WHERE note_id = ? AND author_id = ? AND body = ?
+     LIMIT 1`
+  );
+  const insertCommunityNoteRow = db.prepare(
+    `INSERT INTO community_notes (note_id, author_id, body, source_url, status, author_response, created_at)
+     VALUES (?, ?, ?, ?, 'needs_more_ratings', ?, ?)`
+  );
+  const backfillCommunityNoteResponse = db.prepare(
+    'UPDATE community_notes SET author_response = ? WHERE id = ? AND author_response IS NULL'
+  );
+  const insertCommunityNoteVote = db.prepare(
+    `INSERT OR IGNORE INTO community_note_votes (community_note_id, user_id, helpful, created_at)
+     VALUES (?, ?, ?, ?)`
+  );
 
   const inserted = {
     users: 0,
@@ -264,6 +306,10 @@ export function seedCommunityCatalog(db, options = {}) {
     commentLikes: 0,
     notifications: 0,
     dmMessages: 0,
+    polls: 0,
+    pollVotes: 0,
+    communityNotes: 0,
+    communityNoteVotes: 0,
   };
 
   try {
@@ -542,6 +588,64 @@ export function seedCommunityCatalog(db, options = {}) {
         });
       });
 
+      // 3b2. Ensure Wave 4 flagship seed notes idempotently (preserving all 64 existing notes untouched)
+      WAVE4_SEED_NOTES.forEach((note, wave4Index) => {
+        const authorInfo = authorByLower.get(note.authorUsername.toLowerCase());
+        if (!authorInfo) return;
+        const existing = selectNoteByTitleAndAuthor.get(note.title, authorInfo.username);
+
+        let noteId;
+        let noteCreatedAt;
+
+        if (existing) {
+          noteId = Number(existing.id);
+          noteCreatedAt = existing.created_at;
+        } else {
+          const summary = extractPlainSummary(note.content);
+          const info = insertNote.run(
+            note.title,
+            note.content,
+            summary,
+            authorInfo.id,
+            authorInfo.username,
+            note.likeCount,
+            note.createdAt
+          );
+          noteId = Number(info.lastInsertRowid);
+          noteCreatedAt = note.createdAt;
+          inserted.notes += 1;
+
+          note.tags.forEach((tag, position) => {
+            insertTag.run(noteId, tag, tag.toLowerCase(), position);
+          });
+
+          const otherAuthorIds = allSeedAuthorIds.filter((id) => id !== authorInfo.id);
+          const userLikeCount = Math.min(
+            otherAuthorIds.length,
+            note.likeCount,
+            Math.max(1, Math.min(8, Math.floor(note.likeCount / 12) + 2))
+          );
+          const start =
+            otherAuthorIds.length > 0
+              ? ((COMMUNITY_SEED_NOTES.length + WAVE2_SEED_NOTES.length + wave4Index) * 3) %
+                otherAuthorIds.length
+              : 0;
+          for (let j = 0; j < userLikeCount; j += 1) {
+            const likerId = otherAuthorIds[(start + j) % otherAuthorIds.length];
+            insertLike.run(noteId, `user:${likerId}`, note.createdAt);
+          }
+          const seedLikeCount = note.likeCount - userLikeCount;
+          for (let k = 1; k <= seedLikeCount; k += 1) {
+            insertLike.run(noteId, `seed:${k}`, note.createdAt);
+          }
+        }
+
+        noteByKey.set(note.slug, {
+          id: noteId,
+          createdAt: noteCreatedAt,
+        });
+      });
+
       // 3c. Sync bidirectional [[...]] links for all seeded notes idempotently
       for (const rec of noteByKey.values()) {
         const noteRow = selectNoteContentForLinks.get(rec.id);
@@ -733,6 +837,86 @@ export function seedCommunityCatalog(db, options = {}) {
           if (Number(info.changes) > 0) inserted.dmMessages += 1;
         }
       }
+
+      // 10. Ensure SEED_POLLS and poll votes idempotently
+      for (const pollSpec of SEED_POLLS) {
+        const noteInfo = noteByKey.get(pollSpec.noteKey);
+        if (!noteInfo) continue;
+
+        let pollRow = selectPollByNoteId.get(noteInfo.id);
+        let pollId;
+        if (pollRow) {
+          pollId = Number(pollRow.id);
+        } else {
+          const info = insertPoll.run(
+            noteInfo.id,
+            pollSpec.question,
+            pollSpec.expiresAt,
+            pollSpec.createdAt || now
+          );
+          pollId = Number(info.lastInsertRowid);
+          inserted.polls += 1;
+          (pollSpec.options || []).forEach((label, position) => {
+            insertPollOption.run(pollId, position, String(label).trim());
+          });
+        }
+
+        const optionRows = selectPollOptionsByPollId.all(pollId);
+        for (const vote of pollSpec.votes || []) {
+          const voter = authorByLower.get(String(vote.username || '').toLowerCase());
+          const opt = optionRows[vote.optionIndex];
+          if (!voter || !opt) continue;
+          const info = insertPollVote.run(
+            pollId,
+            Number(opt.id),
+            voter.id,
+            vote.createdAt || pollSpec.createdAt || now
+          );
+          if (Number(info.changes) > 0) inserted.pollVotes += 1;
+        }
+      }
+
+      // 11. Ensure SEED_COMMUNITY_NOTES and cross-cluster votes idempotently,
+      //     computing status via the real Bridging algorithm (never hardcoded!)
+      for (const cnSpec of SEED_COMMUNITY_NOTES) {
+        const noteInfo = noteByKey.get(cnSpec.noteKey);
+        const author = authorByLower.get(String(cnSpec.authorUsername || '').toLowerCase());
+        if (!noteInfo || !author) continue;
+
+        const existing = selectCommunityNoteByMatch.get(noteInfo.id, author.id, cnSpec.body);
+        let cnId;
+        if (existing) {
+          cnId = Number(existing.id);
+          if (existing.author_response === null && cnSpec.authorResponse) {
+            backfillCommunityNoteResponse.run(cnSpec.authorResponse, cnId);
+          }
+        } else {
+          const info = insertCommunityNoteRow.run(
+            noteInfo.id,
+            author.id,
+            cnSpec.body,
+            cnSpec.sourceUrl ?? null,
+            cnSpec.authorResponse ?? null,
+            cnSpec.createdAt || now
+          );
+          cnId = Number(info.lastInsertRowid);
+          inserted.communityNotes += 1;
+        }
+
+        for (const vote of cnSpec.votes || []) {
+          const voter = authorByLower.get(String(vote.username || '').toLowerCase());
+          if (!voter) continue;
+          const info = insertCommunityNoteVote.run(
+            cnId,
+            voter.id,
+            vote.helpful ? 1 : 0,
+            vote.createdAt || cnSpec.createdAt || now
+          );
+          if (Number(info.changes) > 0) inserted.communityNoteVotes += 1;
+        }
+
+        recomputeCommunityNoteStatus(db, cnId);
+      }
     });
 
     ensureNotesFtsSynced(db);
@@ -762,7 +946,10 @@ const COMMUNITY_TITLE_PLACEHOLDERS = COMMUNITY_SEED_NOTES.map(() => '?').join(',
 const COMMUNITY_TITLES = COMMUNITY_SEED_NOTES.map((note) => note.title);
 const WAVE2_TITLE_PLACEHOLDERS = WAVE2_SEED_NOTES.map(() => '?').join(', ');
 const WAVE2_TITLES = WAVE2_SEED_NOTES.map((note) => note.title);
+const WAVE4_TITLE_PLACEHOLDERS = WAVE4_SEED_NOTES.map(() => '?').join(', ');
+const WAVE4_TITLES = WAVE4_SEED_NOTES.map((note) => note.title);
 const PRE_WAVE2_TOTAL_NOTES = ORIGINAL_SEED_NOTES.length + COMMUNITY_SEED_NOTES.length;
+const PRE_WAVE4_TOTAL_NOTES = PRE_WAVE2_TOTAL_NOTES + WAVE2_SEED_NOTES.length;
 
 export function seedIfEmpty(db, options = {}) {
   const row = db
@@ -776,9 +963,9 @@ export function seedIfEmpty(db, options = {}) {
     return { seeded: true };
   }
 
-  // Upgrade un-upgraded legacy 6-note seed DB or 54-note pre-Wave-2 DB losslessly
+  // Upgrade un-upgraded legacy 6-note, 54-note pre-Wave-2, or 64-note pre-Wave-4 seed DB losslessly
   const noteCount = Number(row.notes);
-  if (noteCount > 0 && noteCount <= PRE_WAVE2_TOTAL_NOTES) {
+  if (noteCount > 0 && noteCount <= PRE_WAVE4_TOTAL_NOTES) {
     const hasTensorWu = db
       .prepare("SELECT 1 FROM users WHERE LOWER(username) = 'tensor_wu' LIMIT 1")
       .get();
@@ -795,12 +982,29 @@ export function seedIfEmpty(db, options = {}) {
         }
       }
 
-      const wave2Matches = db
+      if (noteCount <= PRE_WAVE2_TOTAL_NOTES) {
+        const wave2Matches = db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM notes WHERE title IN (${WAVE2_TITLE_PLACEHOLDERS})`
+          )
+          .get(...WAVE2_TITLES);
+        if (Number(wave2Matches.count) === 0) {
+          seedCommunityCatalog(db, options);
+          return { seeded: true };
+        }
+      }
+
+      const wave4Matches = db
         .prepare(
-          `SELECT COUNT(*) AS count FROM notes WHERE title IN (${WAVE2_TITLE_PLACEHOLDERS})`
+          `SELECT COUNT(*) AS count FROM notes WHERE title IN (${WAVE4_TITLE_PLACEHOLDERS})`
         )
-        .get(...WAVE2_TITLES);
-      if (Number(wave2Matches.count) === 0) {
+        .get(...WAVE4_TITLES);
+      const wave4Artifacts = db
+        .prepare(
+          'SELECT (SELECT COUNT(*) FROM note_polls) + (SELECT COUNT(*) FROM community_notes) AS count'
+        )
+        .get();
+      if (Number(wave4Matches.count) === 0 && Number(wave4Artifacts.count) === 0) {
         seedCommunityCatalog(db, options);
         return { seeded: true };
       }

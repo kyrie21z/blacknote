@@ -246,6 +246,55 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_id, blocker_id);
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS note_polls (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note_id INTEGER NOT NULL UNIQUE REFERENCES notes(id) ON DELETE CASCADE,
+      question TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS note_poll_options (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      poll_id INTEGER NOT NULL REFERENCES note_polls(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      label TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS note_poll_votes (
+      poll_id INTEGER NOT NULL REFERENCES note_polls(id) ON DELETE CASCADE,
+      option_id INTEGER NOT NULL REFERENCES note_poll_options(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      UNIQUE (poll_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS community_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      body TEXT NOT NULL,
+      source_url TEXT,
+      status TEXT NOT NULL DEFAULT 'needs_more_ratings' CHECK (status IN ('needs_more_ratings', 'published')),
+      author_response TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS community_note_votes (
+      community_note_id INTEGER NOT NULL REFERENCES community_notes(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      helpful INTEGER NOT NULL CHECK (helpful IN (0, 1)),
+      created_at TEXT NOT NULL,
+      UNIQUE (community_note_id, user_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_note_poll_options_poll ON note_poll_options(poll_id, position ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_note_poll_votes_poll_opt ON note_poll_votes(poll_id, option_id);
+    CREATE INDEX IF NOT EXISTS idx_community_notes_note_status ON community_notes(note_id, status, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_community_note_votes_cn ON community_note_votes(community_note_id, helpful);
+  `);
+
   ensureNotesFtsSchema(db);
 
   return db;

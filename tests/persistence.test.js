@@ -50,7 +50,7 @@ function mergeCookies(...responses) {
     .join('; ');
 }
 
-test('cold-start seed populates 15 authors and 64 rich notes with distinct latest/popular order and preserves original notes 1..6', (t) => {
+test('cold-start seed populates 15 authors and 65 rich notes with distinct latest/popular order and preserves original notes 1..6', (t) => {
   const { dir, dbPath } = makeTempDb();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -66,7 +66,7 @@ test('cold-start seed populates 15 authors and 64 rich notes with distinct lates
   const notes = db.prepare('SELECT * FROM notes ORDER BY id ASC').all();
   const likes = db.prepare('SELECT COUNT(*) AS c FROM note_likes').get().c;
   assert.equal(users.length, 15);
-  assert.equal(notes.length, 64);
+  assert.equal(notes.length, 65);
   assert.equal(likes, notes.reduce((sum, n) => sum + n.like_count, 0));
 
   for (const user of users) {
@@ -77,7 +77,7 @@ test('cold-start seed populates 15 authors and 64 rich notes with distinct lates
   }
 
   const timestamps = new Set(notes.map((n) => n.created_at));
-  assert.equal(timestamps.size, 64);
+  assert.equal(timestamps.size, 65);
 
   const likeCountByNote = new Map(
     db
@@ -258,7 +258,7 @@ test('a database containing only one user does not trigger reseeding on restart'
   assert.deepEqual(seedIfEmpty(second.app.db), { seeded: false });
 });
 
-test('cold-start seed attaches deterministic monochrome PNGs to 24 of 64 notes and preserves original 7 images', async (t) => {
+test('cold-start seed attaches deterministic monochrome PNGs to 24 of 65 notes and preserves original 7 images', async (t) => {
   const { dir, dbPath } = makeTempDb();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -277,14 +277,14 @@ test('cold-start seed attaches deterministic monochrome PNGs to 24 of 64 notes a
     if (!body.hasMore) break;
     offset = body.nextOffset;
   }
-  assert.equal(notes.length, 64);
+  assert.equal(notes.length, 65);
 
   const byId = new Map(notes.map((n) => [n.id, n]));
   const withImages = notes.filter((n) => n.images.length > 0);
   const textOnly = notes.filter((n) => n.images.length === 0);
   const totalImages = notes.reduce((sum, n) => sum + n.images.length, 0);
   assert.equal(withImages.length, 24);
-  assert.equal(textOnly.length, 40);
+  assert.equal(textOnly.length, 41);
   assert.equal(totalImages, 39);
 
   // Verify exact counts & aspect orientations
@@ -396,7 +396,7 @@ test('server restart preserves uploaded images, bindings, order, direct links, a
     .get().c;
   const totalNotesAfter = second.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c;
   assert.equal(seedCountAfter, 39);
-  assert.equal(totalNotesAfter, 65);
+  assert.equal(totalNotesAfter, 66);
 
   const detail = await second.req('GET', `/api/notes/${noteId}`);
   assert.equal(detail.status, 200);
