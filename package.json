@@ -5,6 +5,6 @@
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test tests/*.test.js",
-    "check": "node --check src/server.js && node --check src/app.js && node --check src/db.js && node --check src/auth.js && node --check src/markdown.js && node --check src/seed.js && node --check src/seed-catalog.js && node --check src/seed-assets.js && node --check src/validation.js && node --check src/search.js && node --check src/images.js && node --check src/card-export.js && node --check src/command-palette.js && node --check src/motion.js && node --check src/recommend.js && node --check src/links.js && node --check src/realtime.js && node --check src/dm.js"
+    "check": "node --check src/server.js && node --check src/app.js && node --check src/db.js && node --check src/auth.js && node --check src/markdown.js && node --check src/seed.js && node --check src/seed-catalog.js && node --check src/seed-assets.js && node --check src/validation.js && node --check src/search.js && node --check src/images.js && node --check src/card-export.js && node --check src/command-palette.js && node --check src/motion.js && node --check src/recommend.js && node --check src/links.js && node --check src/realtime.js && node --check src/dm.js && node --check src/consensus.js"
   }
 }

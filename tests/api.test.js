@@ -340,11 +340,11 @@ test('GET /api/notes orders latest and popular/hot with deterministic tie-breake
   const latestDefault = await ctx.get('/api/notes');
   assert.equal(latestDefault.status, 200);
   assert.equal(latestDefault.body.sort, 'latest');
-  assert.equal(latestDefault.body.total, 64);
+  assert.equal(latestDefault.body.total, 65);
   assert.equal(latestDefault.body.notes.length, 20);
 
   const latestAll = await fetchAll('sort=latest');
-  assert.equal(latestAll.notes.length, 64);
+  assert.equal(latestAll.notes.length, 65);
   for (let i = 1; i < latestAll.notes.length; i += 1) {
     const prev = latestAll.notes[i - 1];
     const curr = latestAll.notes[i];
@@ -363,7 +363,7 @@ test('GET /api/notes orders latest and popular/hot with deterministic tie-breake
 
   const popularAll = await fetchAll('sort=popular');
   const hotAll = await fetchAll('sort=hot');
-  assert.equal(popularAll.notes.length, 64);
+  assert.equal(popularAll.notes.length, 65);
   assert.deepEqual(
     hotAll.notes.map((n) => n.id),
     popularAll.notes.map((n) => n.id)
@@ -460,7 +460,7 @@ test('GET /api/notes normalizes internal and edge whitespace in tag filters', as
   const whitespaceOnly = await auth.get('/api/notes?tag=%20%09%20%20');
   assert.equal(whitespaceOnly.status, 200);
   assert.equal(whitespaceOnly.body.tag, '');
-  assert.equal(whitespaceOnly.body.total, 65);
+  assert.equal(whitespaceOnly.body.total, 66);
 });
 
 test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest and popular sorts', async (t) => {
@@ -592,7 +592,7 @@ test('GET /api/notes searches title, content and tags case-insensitively', async
 
   const blank = await ctx.get('/api/notes?q=%20%20%20');
   assert.equal(blank.body.q, '');
-  assert.equal(blank.body.total, 64);
+  assert.equal(blank.body.total, 65);
 
   const none = await ctx.get('/api/notes?q=这个关键词一定不存在');
   assert.equal(none.body.total, 0);
@@ -623,9 +623,10 @@ test('GET /api/notes intersects tag, q and sort', async (t) => {
   assert.ok(idx1 >= 0 && idx2 > idx1);
 
   const narrow = await ctx.get('/api/notes?tag=llm&q=缩放点积&sort=popular');
-  assert.equal(narrow.body.total, 2);
-  assert.equal(narrow.body.notes[0].id, 1);
-  assert.equal(narrow.body.notes[1].id, 63);
+  assert.equal(narrow.body.total, 3);
+  assert.equal(narrow.body.notes[0].id, 65);
+  assert.equal(narrow.body.notes[1].id, 1);
+  assert.equal(narrow.body.notes[2].id, 63);
 
   const empty = await ctx.get('/api/notes?tag=Algorithms&q=epoll');
   assert.equal(empty.body.total, 0);

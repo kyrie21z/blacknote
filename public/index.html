@@ -247,6 +247,7 @@
           </div>
           <article class="detail-article" id="detail-article">
             <section class="detail-thread-chain" id="detail-thread-chain" data-testid="detail-thread-chain" aria-label="Thread 串联列表" hidden></section>
+            <section class="detail-cn-banner" id="detail-community-notes-banner" data-testid="detail-community-notes-banner" aria-label="社区勘误附注" hidden></section>
             <h1 class="detail-title" id="detail-title"></h1>
             <div class="detail-meta-row">
               <div class="detail-meta">
@@ -273,6 +274,7 @@
             </div>
             <div class="detail-tags" data-testid="detail-tags" id="detail-tags"></div>
             <div class="detail-quote-card-wrap" id="detail-quote-card" data-testid="detail-quote-card" hidden></div>
+            <section class="detail-poll-section" id="detail-poll-section" data-testid="detail-poll-section" aria-label="技术投票" hidden></section>
             <nav class="detail-toc" id="detail-toc" data-testid="detail-toc" aria-label="文章目录" hidden>
               <div class="detail-toc-head">
                 <span class="detail-toc-title">目录</span>
@@ -288,6 +290,7 @@
               <ol class="detail-toc-list" id="detail-toc-list" data-testid="detail-toc-list"></ol>
             </nav>
             <div class="detail-body markdown-body" data-testid="detail-body" id="detail-body"></div>
+            <section class="detail-cn-panel" id="detail-community-notes-panel" data-testid="detail-community-notes-panel" aria-label="社区勘误附注与评议" hidden></section>
             <section class="detail-links-section" id="detail-links-section" data-testid="detail-links-section" aria-label="正向引用与反向链接" hidden></section>
           </article>
         </div>
@@ -480,6 +483,62 @@
             <select class="field-input compose-thread-select" id="compose-thread-select" data-testid="compose-thread-select">
               <option value="">独立笔记（不串联）</option>
             </select>
+          </div>
+
+          <div class="field compose-poll-wrap" id="compose-poll-wrap" data-testid="compose-poll-wrap">
+            <div class="compose-poll-toggle-row">
+              <button
+                class="btn btn-outline compose-poll-toggle"
+                type="button"
+                id="compose-poll-toggle"
+                data-testid="compose-poll-toggle"
+                aria-expanded="false"
+                aria-controls="compose-poll-section"
+              >+ 附带技术投票</button>
+            </div>
+            <div class="compose-poll-section" id="compose-poll-section" data-testid="compose-poll-section" hidden>
+              <div class="compose-poll-header">
+                <span class="compose-poll-kicker">TECH POLL / 技术投票</span>
+                <span class="char-counter" id="compose-poll-count-hint">2–4 个选项</span>
+              </div>
+              <div class="compose-poll-field">
+                <label class="field-label" for="compose-poll-question">投票问题（可选，留空默认使用笔记标题）</label>
+                <input
+                  class="field-input"
+                  id="compose-poll-question"
+                  data-testid="compose-poll-question"
+                  type="text"
+                  maxlength="140"
+                  placeholder="例如：生产环境更偏好哪种异步队列方案？"
+                >
+              </div>
+              <div class="compose-poll-options" id="compose-poll-options" data-testid="compose-poll-options">
+                <div class="compose-poll-option-row">
+                  <input class="field-input compose-poll-option-input" data-testid="compose-poll-option-input" data-poll-opt-index="0" type="text" maxlength="60" placeholder="选项 1">
+                </div>
+                <div class="compose-poll-option-row">
+                  <input class="field-input compose-poll-option-input" data-testid="compose-poll-option-input" data-poll-opt-index="1" type="text" maxlength="60" placeholder="选项 2">
+                </div>
+              </div>
+              <div class="compose-poll-controls">
+                <button
+                  class="btn btn-outline compose-poll-add-opt"
+                  type="button"
+                  id="compose-poll-add-option"
+                  data-testid="compose-poll-add-option"
+                >+ 添加选项</button>
+                <div class="compose-poll-duration-wrap">
+                  <label class="field-label" for="compose-poll-duration">有效期</label>
+                  <select class="field-input compose-poll-duration" id="compose-poll-duration" data-testid="compose-poll-duration">
+                    <option value="1">1天</option>
+                    <option value="3">3天</option>
+                    <option value="7" selected>7天</option>
+                    <option value="30">30天</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field-error" id="compose-poll-error" data-testid="compose-poll-error" role="alert" hidden></div>
+            </div>
           </div>
 
           <div class="form-error" data-testid="compose-error" id="compose-error" role="alert" hidden></div>

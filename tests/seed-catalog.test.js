@@ -230,7 +230,7 @@ test('cold-start seeding meets scale, tag coverage, social density, and content 
 
   // Scale bounds + exact catalog assertions
   assert.ok(notes.length >= 62 && notes.length <= 66);
-  assert.equal(notes.length, 64);
+  assert.equal(notes.length, 65);
   assert.ok(users.length >= 14);
   assert.equal(users.length, 15);
   for (const user of users) {
@@ -384,7 +384,7 @@ test('lossless legacy 6-note DB upgrade preserves original notes, user data, and
   assert.equal(firstUpgrade.seeded, true);
 
   const countsAfterFirst = getTableCounts(db);
-  assert.equal(countsAfterFirst.notes, 64);
+  assert.equal(countsAfterFirst.notes, 65);
   assert.equal(countsAfterFirst.users, 16); // 15 seeded authors + legacy user kyrie
   assert.equal(countsAfterFirst.comments, 104);
   assert.equal(countsAfterFirst.follows, 54);
@@ -430,7 +430,7 @@ test('lossless legacy 6-note DB upgrade preserves original notes, user data, and
   assert.deepEqual(seedIfEmpty(db, { uploadsDir }), { seeded: false });
 });
 
-test('HTTP end-to-end verification at 64-note scale (assets, pagination, tags, search, profiles, following, threads)', async (t) => {
+test('HTTP end-to-end verification at 65-note scale (assets, pagination, tags, search, profiles, following, threads)', async (t) => {
   const dir = makeTempDir('bn-seed-http-');
   const dbPath = path.join(dir, 'data', 'blacknote.db');
   const uploadsDir = path.join(dir, 'data', 'uploads');
@@ -457,12 +457,12 @@ test('HTTP end-to-end verification at 64-note scale (assets, pagination, tags, s
     assert.deepEqual(buf.subarray(0, 4), PNG_MAGIC, `invalid PNG magic for ${img.url}`);
   }
 
-  // 2. Pagination across offset=0, 20, 40, 60 walks all 64 unique notes with accurate hasMore/nextOffset
+  // 2. Pagination across offset=0, 20, 40, 60 walks all 65 unique notes with accurate hasMore/nextOffset
   const p1 = await (await fetch(`${base}/api/notes?limit=20&offset=0`)).json();
   const p2 = await (await fetch(`${base}/api/notes?limit=20&offset=20`)).json();
   const p3 = await (await fetch(`${base}/api/notes?limit=20&offset=40`)).json();
   const p4 = await (await fetch(`${base}/api/notes?limit=20&offset=60`)).json();
-  assert.equal(p1.total, 64);
+  assert.equal(p1.total, 65);
   assert.equal(p1.notes.length, 20);
   assert.equal(p1.hasMore, true);
   assert.equal(p1.nextOffset, 20);
@@ -475,7 +475,7 @@ test('HTTP end-to-end verification at 64-note scale (assets, pagination, tags, s
   assert.equal(p3.hasMore, true);
   assert.equal(p3.nextOffset, 60);
 
-  assert.equal(p4.notes.length, 4);
+  assert.equal(p4.notes.length, 5);
   assert.equal(p4.hasMore, false);
   assert.equal(p4.nextOffset, null);
 
@@ -485,7 +485,7 @@ test('HTTP end-to-end verification at 64-note scale (assets, pagination, tags, s
     ...p3.notes.map((n) => n.id),
     ...p4.notes.map((n) => n.id),
   ]);
-  assert.equal(allPagedIds.size, 64);
+  assert.equal(allPagedIds.size, 65);
 
   // 3. Tag filtering across all 13 main CS·AI tags returns non-empty matching notes
   for (const tag of MAIN_CS_TAGS) {

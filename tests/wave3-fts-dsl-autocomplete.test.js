@@ -94,19 +94,19 @@ async function startTestApp(t, options = {}) {
 // 1. SQLite FTS5 + BM25 Hybrid Search Tests
 // ============================================================================
 
-test('F20 FTS5: startup ensureNotesFtsSynced indexes all 64 notes and CRUD keeps notes_fts strictly in sync with zero ghost hits', async (t) => {
+test('F20 FTS5: startup ensureNotesFtsSynced indexes all 65 notes and CRUD keeps notes_fts strictly in sync with zero ghost hits', async (t) => {
   const ctx = await startTestApp(t, { memory: true });
 
-  // Startup already seeded 64 notes and synced notes_fts
+  // Startup already seeded 65 notes and synced notes_fts
   const notesCount = ctx.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c;
   const ftsCount = ctx.db.prepare('SELECT COUNT(*) AS c FROM notes_fts').get().c;
-  assert.equal(notesCount, 64);
-  assert.equal(ftsCount, 64);
+  assert.equal(notesCount, 65);
+  assert.equal(ftsCount, 65);
 
   // Calling ensureNotesFtsSynced again is a no-op
   const resync = ensureNotesFtsSynced(ctx.db);
   assert.equal(resync.rebuilt, false);
-  assert.equal(resync.count, 64);
+  assert.equal(resync.count, 65);
 
   // Create note -> indexed in notes_fts immediately
   const author = await ctx.registerUser('fts_crud_author');
@@ -120,7 +120,7 @@ test('F20 FTS5: startup ensureNotesFtsSynced indexes all 64 notes and CRUD keeps
   assert.equal(created.status, 201);
   const noteId = created.body.note.id;
 
-  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS c FROM notes_fts').get().c, 65);
+  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS c FROM notes_fts').get().c, 66);
   const hitAfterCreate = await ctx.get(`/api/notes?q=${encodeURIComponent(tokenCreate)}&sort=relevant`);
   assert.equal(hitAfterCreate.status, 200);
   assert.deepEqual(hitAfterCreate.body.notes.map((n) => n.id), [noteId]);
@@ -146,7 +146,7 @@ test('F20 FTS5: startup ensureNotesFtsSynced indexes all 64 notes and CRUD keeps
   const deleted = await ctx.del(`/api/notes/${noteId}`, { headers: author.headers });
   assert.equal(deleted.status, 200);
 
-  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS c FROM notes_fts').get().c, 64);
+  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS c FROM notes_fts').get().c, 65);
   assert.equal(queryFts5Candidates(ctx.db, tokenUpdated).size, 0, 'notes_fts must not retain deleted note');
   const hitAfterDelete = await ctx.get(`/api/notes?q=${encodeURIComponent(tokenUpdated)}&sort=relevant`);
   assert.equal(hitAfterDelete.status, 200);

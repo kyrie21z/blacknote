@@ -371,19 +371,19 @@ test('F18: diversifyWithMmr prevents consecutive author clustering, caps top-win
   );
 });
 
-test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 64 unique notes with zero duplicates and personalized reasons', async (t) => {
+test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 65 unique notes with zero duplicates and personalized reasons', async (t) => {
   const ctx = await startTestApp(t, { memory: true });
 
   // 1. Guest pagination across offset=0, 20, 40, 60
   const offsets = [0, 20, 40, 60];
-  const expectedLengths = [20, 20, 20, 4];
+  const expectedLengths = [20, 20, 20, 5];
   const seenGuestIds = new Set();
 
   for (let i = 0; i < offsets.length; i += 1) {
     const res = await ctx.get(`/api/notes?sort=for_you&limit=20&offset=${offsets[i]}`);
     assert.equal(res.status, 200);
     assert.equal(res.body.sort, 'for_you');
-    assert.equal(res.body.total, 64);
+    assert.equal(res.body.total, 65);
     assert.equal(res.body.offset, offsets[i]);
     assert.equal(res.body.notes.length, expectedLengths[i]);
     assert.equal(res.body.hasMore, i < offsets.length - 1);
@@ -396,7 +396,7 @@ test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 64
       assert.ok(note.recommendReason.length > 0);
     }
   }
-  assert.equal(seenGuestIds.size, 64);
+  assert.equal(seenGuestIds.size, 65);
 
   // 2. Logged-in user with follow gets 关注作者 reason & still paginates cleanly with 0 duplicates
   const viewer = await ctx.registerUser('rec_viewer');
@@ -413,7 +413,7 @@ test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 64
       headers: viewer.headers,
     });
     assert.equal(res.status, 200);
-    assert.equal(res.body.total, 64);
+    assert.equal(res.body.total, 65);
     for (const note of res.body.notes) {
       assert.equal(seenAuthIds.has(note.id), false, `duplicate auth note ${note.id}`);
       seenAuthIds.add(note.id);
@@ -423,7 +423,7 @@ test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 64
       }
     }
   }
-  assert.equal(seenAuthIds.size, 64);
+  assert.equal(seenAuthIds.size, 65);
   assert.equal(sawFollowedReason, true);
 });
 
@@ -431,7 +431,7 @@ test('F18: GET /api/notes?sort=for_you paginates offset=0,20,40,60 across all 64
 // F17: Schema Migration, Threads, Quote Notes, [[note]] Links, Backlinks & Graph
 // ============================================================================
 
-test('F17: pre-Wave-2 54-note DB migrates cleanly to 64 notes, preserves all 54 notes byte-for-byte, and is idempotent', (t) => {
+test('F17: pre-Wave-2 54-note DB migrates cleanly to 65 notes, preserves all 54 notes byte-for-byte, and is idempotent', (t) => {
   const dir = makeTempDir('bn-wave2-mig-');
   const dbPath = path.join(dir, 'blacknote.db');
   const uploadsDir = path.join(dir, 'uploads');
@@ -512,10 +512,10 @@ test('F17: pre-Wave-2 54-note DB migrates cleanly to 64 notes, preserves all 54 
 
   const firstRun = seedCommunityCatalog(db, { uploadsDir });
   assert.equal(firstRun.seeded, true);
-  assert.equal(firstRun.inserted.notes, 10);
+  assert.equal(firstRun.inserted.notes, 11);
 
-  // Verify 64 notes total and ALL 54 original notes preserved byte-for-byte
-  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 64);
+  // Verify 65 notes total and ALL 54 original notes preserved byte-for-byte
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 65);
   const postSnapshot = db
     .prepare(
       'SELECT id, author_id, author_username, title, content, summary, like_count, created_at, updated_at FROM notes WHERE id <= 54 ORDER BY id ASC'
@@ -546,7 +546,7 @@ test('F17: pre-Wave-2 54-note DB migrates cleanly to 64 notes, preserves all 54 
   assert.equal(secondRun.seeded, false);
   assert.equal(secondRun.inserted.notes, 0);
   assert.equal(secondRun.inserted.links || 0, 0);
-  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 64);
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 65);
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM note_links').get().c, linksCount);
   assert.deepEqual(seedIfEmpty(db, { uploadsDir }), { seeded: false });
 });

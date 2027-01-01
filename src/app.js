@@ -63,6 +63,17 @@ import {
   getNoteGraphContext,
   QUOTE_TOMBSTONE_TEXT,
 } from './links.js';
+import {
+  createPollForNote,
+  hydratePollsByNoteIds,
+  voteOnNotePoll,
+  createCommunityNote,
+  voteCommunityNote,
+  respondToCommunityNote,
+  deleteCommunityNote,
+  hydrateCommunityNoteSummaryByNoteIds,
+  getCommunityNotesForDetail,
+} from './consensus.js';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SHARED_MARKDOWN_PATH = fileURLToPath(new URL('./markdown.js', import.meta.url));
@@ -267,6 +278,11 @@ function formatNote(
     quoteOfNoteId: row.quote_of_note_id ?? null,
     quoteCount: linkMeta ? linkMeta.quoteCount : 0,
     quotedNote: linkMeta ? linkMeta.quotedNote : null,
+    poll: linkMeta ? (linkMeta.poll ?? null) : null,
+    communityNoteSummary: linkMeta?.communityNoteSummary ?? {
+      publishedCount: 0,
+      topPublishedNote: null,
+    },
   };
 }
 
@@ -997,6 +1013,9 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
       }
     }
 
+    const pollsByNoteId = hydratePollsByNoteIds(db, noteIds, sessionUser?.id ?? null);
+    const cnSummaryByNoteId = hydrateCommunityNoteSummaryByNoteIds(db, noteIds);
+
     return rows.map((row) => {
       const threadCount =
         row.thread_id !== null && row.thread_id !== undefined
@@ -1035,7 +1054,16 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
         sessionUser,
         imagesByNote.get(row.id) || [],
-        { threadCount, quoteCount, quotedNote }
+        {
+          threadCount,
+          quoteCount,
+          quotedNote,
+          poll: pollsByNoteId.get(row.id) ?? null,
+          communityNoteSummary: cnSummaryByNoteId.get(row.id) ?? {
+            publishedCount: 0,
+            topPublishedNote: null,
+          },
+        }
       );
     });
   }
@@ -1052,12 +1080,18 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         }))
       : [];
     const graphContext = getNoteGraphContext(db, hydrated.id);
+    const communityNotes = getCommunityNotesForDetail(
+      db,
+      hydrated.id,
+      sessionUser?.id ?? null
+    );
     return {
       ...hydrated,
       threadNotes,
       references: graphContext.references,
       backlinks: graphContext.backlinks,
       linkGraph: graphContext.graph,
+      communityNotes,
     };
   }
 
@@ -3064,8 +3098,16 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
           return;
         }
-        const { title, content, tags, imageIds, threadId, continueFromNoteId, quoteOfNoteId } =
-          validation.data;
+        const {
+          title,
+          content,
+          tags,
+          imageIds,
+          threadId,
+          continueFromNoteId,
+          quoteOfNoteId,
+          poll,
+        } = validation.data;
         const summary = extractPlainSummary(content);
         const createdAt = new Date().toISOString();
 
@@ -3132,6 +3174,9 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             imageIds.forEach((imageId, position) => {
               bindImageToNote.run(id, position, imageId);
             });
+          }
+          if (poll) {
+            createPollForNote(db, id, poll, createdAt);
           }
           syncNoteLinks(db, id, content, createdAt);
           syncNoteFts(db, id);
@@ -3317,6 +3362,217 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         }
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
+        return;
+      }
+
+      const notePollVoteMatch = /^\/api\/notes\/([^/]+)\/poll\/vote$/.exec(pathname);
+      if (method === 'POST' && notePollVoteMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再投票' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(notePollVoteMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '该笔记未附带投票' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const result = voteOnNotePoll(db, {
+          noteId,
+          optionId: body.data?.optionId,
+          userId: sessionUser.id,
+        });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(res, 200, { poll: result.poll }, newCookies);
+        return;
+      }
+
+      const noteCommunityNotesMatch = /^\/api\/notes\/([^/]+)\/community-notes$/.exec(pathname);
+      if (method === 'GET' && noteCommunityNotesMatch) {
+        const noteId = parsePositiveId(noteCommunityNotesMatch[1]);
+        if (!noteId || !selectNoteById.get(noteId)) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          getCommunityNotesForDetail(db, noteId, sessionUser?.id ?? null),
+          newCookies
+        );
+        return;
+      }
+
+      if (method === 'POST' && noteCommunityNotesMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再提交社区勘误附注' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(noteCommunityNotesMatch[1]);
+        if (!noteId) {
+          req.resume();
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const result = createCommunityNote(db, {
+          noteId,
+          authorId: sessionUser.id,
+          body: body.data?.body,
+          sourceUrl: body.data?.sourceUrl,
+        });
+        if (!result.ok) {
+          const payload = result.fieldErrors
+            ? { error: result.error, errors: result.fieldErrors }
+            : { error: result.error };
+          sendJson(res, result.status, payload, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          201,
+          {
+            communityNote: result.communityNote,
+            communityNotes: getCommunityNotesForDetail(db, noteId, sessionUser.id),
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const communityNoteVoteMatch = /^\/api\/community-notes\/([^/]+)\/vote$/.exec(pathname);
+      if (method === 'POST' && communityNoteVoteMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再参与评分' }, newCookies);
+          return;
+        }
+        const communityNoteId = parsePositiveId(communityNoteVoteMatch[1]);
+        if (!communityNoteId) {
+          req.resume();
+          sendJson(res, 404, { error: '社区勘误附注不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const result = voteCommunityNote(db, {
+          communityNoteId,
+          userId: sessionUser.id,
+          helpful: body.data?.helpful,
+        });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            communityNote: result.communityNote,
+            communityNotes: getCommunityNotesForDetail(
+              db,
+              result.communityNote.noteId,
+              sessionUser.id
+            ),
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const communityNoteRespondMatch = /^\/api\/community-notes\/([^/]+)\/respond$/.exec(pathname);
+      if (method === 'POST' && communityNoteRespondMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再提交作者回应' }, newCookies);
+          return;
+        }
+        const communityNoteId = parsePositiveId(communityNoteRespondMatch[1]);
+        if (!communityNoteId) {
+          req.resume();
+          sendJson(res, 404, { error: '社区勘误附注不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const result = respondToCommunityNote(db, {
+          communityNoteId,
+          userId: sessionUser.id,
+          response: body.data?.response,
+        });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            communityNote: result.communityNote,
+            communityNotes: getCommunityNotesForDetail(
+              db,
+              result.communityNote.noteId,
+              sessionUser.id
+            ),
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const communityNoteIdMatch = /^\/api\/community-notes\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && communityNoteIdMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再操作' }, newCookies);
+          return;
+        }
+        const communityNoteId = parsePositiveId(communityNoteIdMatch[1]);
+        if (!communityNoteId) {
+          req.resume();
+          sendJson(res, 404, { error: '社区勘误附注不存在' }, newCookies);
+          return;
+        }
+        const result = deleteCommunityNote(db, {
+          communityNoteId,
+          userId: sessionUser.id,
+        });
+        req.resume();
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            id: result.id,
+            noteId: result.noteId,
+            communityNotes: getCommunityNotesForDetail(db, result.noteId, sessionUser.id),
+          },
+          newCookies
+        );
         return;
       }
 
