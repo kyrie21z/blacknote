@@ -40,7 +40,19 @@ export function openDatabase(dbPath) {
       author_username TEXT NOT NULL,
       like_count INTEGER NOT NULL DEFAULT 0 CHECK (like_count >= 0),
       created_at TEXT NOT NULL,
-      updated_at TEXT
+      updated_at TEXT,
+      thread_id INTEGER,
+      thread_position INTEGER,
+      quote_of_note_id INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS note_links (
+      source_note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      target_note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      raw_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (source_note_id, target_note_id),
+      CHECK (source_note_id != target_note_id)
     );
 
     CREATE TABLE IF NOT EXISTS note_tags (
@@ -70,7 +82,19 @@ export function openDatabase(dbPath) {
       content TEXT NOT NULL,
       like_count INTEGER NOT NULL DEFAULT 0 CHECK (like_count >= 0),
       created_at TEXT NOT NULL,
-      updated_at TEXT
+      updated_at TEXT,
+      thread_id INTEGER,
+      thread_position INTEGER,
+      quote_of_note_id INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS note_links (
+      source_note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      target_note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      raw_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (source_note_id, target_note_id),
+      CHECK (source_note_id != target_note_id)
     );
 
     CREATE TABLE IF NOT EXISTS comment_likes (
@@ -169,6 +193,21 @@ export function openDatabase(dbPath) {
   if (!noteColumns.some((col) => col.name === 'updated_at')) {
     db.exec('ALTER TABLE notes ADD COLUMN updated_at TEXT');
   }
+  if (!noteColumns.some((col) => col.name === 'thread_id')) {
+    db.exec('ALTER TABLE notes ADD COLUMN thread_id INTEGER');
+  }
+  if (!noteColumns.some((col) => col.name === 'thread_position')) {
+    db.exec('ALTER TABLE notes ADD COLUMN thread_position INTEGER');
+  }
+  if (!noteColumns.some((col) => col.name === 'quote_of_note_id')) {
+    db.exec('ALTER TABLE notes ADD COLUMN quote_of_note_id INTEGER');
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_notes_thread ON notes(thread_id, thread_position ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_notes_quote_of ON notes(quote_of_note_id);
+    CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_note_id, source_note_id);
+  `);
 
   const userColumns = db.prepare('PRAGMA table_info(users)').all();
   if (!userColumns.some((col) => col.name === 'bio')) {

@@ -340,11 +340,11 @@ test('GET /api/notes orders latest and popular/hot with deterministic tie-breake
   const latestDefault = await ctx.get('/api/notes');
   assert.equal(latestDefault.status, 200);
   assert.equal(latestDefault.body.sort, 'latest');
-  assert.equal(latestDefault.body.total, 54);
+  assert.equal(latestDefault.body.total, 64);
   assert.equal(latestDefault.body.notes.length, 20);
 
   const latestAll = await fetchAll('sort=latest');
-  assert.equal(latestAll.notes.length, 54);
+  assert.equal(latestAll.notes.length, 64);
   for (let i = 1; i < latestAll.notes.length; i += 1) {
     const prev = latestAll.notes[i - 1];
     const curr = latestAll.notes[i];
@@ -363,7 +363,7 @@ test('GET /api/notes orders latest and popular/hot with deterministic tie-breake
 
   const popularAll = await fetchAll('sort=popular');
   const hotAll = await fetchAll('sort=hot');
-  assert.equal(popularAll.notes.length, 54);
+  assert.equal(popularAll.notes.length, 64);
   assert.deepEqual(
     hotAll.notes.map((n) => n.id),
     popularAll.notes.map((n) => n.id)
@@ -460,7 +460,7 @@ test('GET /api/notes normalizes internal and edge whitespace in tag filters', as
   const whitespaceOnly = await auth.get('/api/notes?tag=%20%09%20%20');
   assert.equal(whitespaceOnly.status, 200);
   assert.equal(whitespaceOnly.body.tag, '');
-  assert.equal(whitespaceOnly.body.total, 55);
+  assert.equal(whitespaceOnly.body.total, 65);
 });
 
 test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest and popular sorts', async (t) => {
@@ -592,7 +592,7 @@ test('GET /api/notes searches title, content and tags case-insensitively', async
 
   const blank = await ctx.get('/api/notes?q=%20%20%20');
   assert.equal(blank.body.q, '');
-  assert.equal(blank.body.total, 54);
+  assert.equal(blank.body.total, 64);
 
   const none = await ctx.get('/api/notes?q=这个关键词一定不存在');
   assert.equal(none.body.total, 0);
@@ -623,8 +623,9 @@ test('GET /api/notes intersects tag, q and sort', async (t) => {
   assert.ok(idx1 >= 0 && idx2 > idx1);
 
   const narrow = await ctx.get('/api/notes?tag=llm&q=缩放点积&sort=popular');
-  assert.equal(narrow.body.total, 1);
+  assert.equal(narrow.body.total, 2);
   assert.equal(narrow.body.notes[0].id, 1);
+  assert.equal(narrow.body.notes[1].id, 63);
 
   const empty = await ctx.get('/api/notes?tag=Algorithms&q=epoll');
   assert.equal(empty.body.total, 0);
@@ -665,8 +666,14 @@ test('GET /api/tags returns presets first then custom tags by count and name', a
     { name: 'Papers', count: dbCountByNorm.get('papers'), isPreset: true },
   ]);
   const custom = res.body.tags.slice(4);
-  assert.equal(custom.length, RECOMMENDED_TAGS.length - 4);
-  assert.ok(custom.every((x) => x.isPreset === false && x.count >= 5));
+  assert.equal(custom.length, dbCountByNorm.size - 4);
+  assert.ok(custom.length >= RECOMMENDED_TAGS.length - 4);
+  assert.ok(custom.every((x) => x.isPreset === false && x.count >= 1));
+  const customByNorm = new Map(custom.map((x) => [x.name.toLowerCase(), x]));
+  for (const recTag of RECOMMENDED_TAGS.slice(4)) {
+    const entry = customByNorm.get(recTag.toLowerCase());
+    assert.ok(entry && entry.count >= 5, `recommended custom tag ${recTag} expected >= 5 notes`);
+  }
   for (let i = 1; i < custom.length; i += 1) {
     const prev = custom[i - 1];
     const curr = custom[i];

@@ -393,7 +393,7 @@ test('Escape without open modal preserves #search-input clearSearch behavior', a
 
     assert.equal(searchInput.value, '');
     assert.equal(searchClear.hidden, true);
-    assert.ok(h.fetchCalls.some((u) => u.startsWith('/api/notes?sort=latest')));
+    assert.ok(h.fetchCalls.some((u) => u.startsWith('/api/notes?sort=for_you')));
     assert.equal(h.unhandledErrors.length, 0);
   } finally {
     h.cleanup();

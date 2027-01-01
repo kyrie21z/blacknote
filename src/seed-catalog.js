@@ -4250,3 +4250,295 @@ export const SEED_NOTIFICATIONS = [
   { recipientUsername: 'graph_qi', type: 'follow', actorUsername: 'ada_chen', actorCount: 1, noteKey: null, commentKey: null, isRead: 1, createdAt: '2026-11-28T16:40:00.000Z', updatedAt: '2026-11-28T16:40:00.000Z' },
   { recipientUsername: 'sys_han', type: 'follow', actorUsername: 'kernel_zhou', actorCount: 1, noteKey: null, commentKey: null, isRead: 1, createdAt: '2026-11-18T11:05:00.000Z', updatedAt: '2026-11-18T11:05:00.000Z' },
 ];
+
+// ============================================================================
+// Wave 2 Demo Catalog (10 notes: 2 Threads + 3 Quote Notes + 2 Synthesis Notes)
+// Appended idempotently without modifying ORIGINAL_SEED_NOTES or COMMUNITY_SEED_NOTES
+// ============================================================================
+export const WAVE2_SEED_NOTES = [
+  // ---- Flagship 3-part Thread (vllm_xu) ----
+  {
+    slug: 'wave2-transformer-infer-part-1',
+    title: 'Transformer 推理优化长线程（1/3）：Prefill 与 Decode 的算力与带宽临界点',
+    authorUsername: 'vllm_xu',
+    tags: ['LLM', 'GPU', 'Systems'],
+    likeCount: 34,
+    createdAt: '2026-12-30T10:00:00.000Z',
+    threadKey: 'thread-transformer-inference-opt',
+    threadPosition: 1,
+    content: `在工程里做 LLM 推理优化，第一件事不是盲目改 Kernel，而是先用 Roofline 把 **Prefill（Compute-Bound）** 和 **Decode（Memory-Bandwidth-Bound）** 拆开算账。基础公式与 KV 显存推导可先对照 [[1]] 和 [[2]]。
+
+## 1. 算术强度（Arithmetic Intensity）的硬件临界线
+
+以 H100 SXM（FP16 Tensor Core 峰值约 $989\\text{ TFLOPS}$，HBM3 带宽约 $3.35\\text{ TB/s}$）为例，硬件拐点（Ridge Point）约为：
+
+$$
+I_{\\text{ridge}} = \\frac{989\\times 10^{12}}{3.35\\times 10^{12}} \\approx 295\\text{ FLOPs/Byte}
+$$
+
+- **Prefill 阶段**：一次并行处理 $B \\times S$ 个 token，矩阵乘 $W \\in \\mathbb{R}^{d \\times d}$ 的权重只需搬运一次，算术强度约为 $2BS$ 级别，很快超过 $I_{\\text{ridge}}$，核心瓶颈是 Tensor Core 利用率与 FlashAttention 流水线。
+- **Decode 阶段**：每步每个请求仅生成 1 个 token，Linear 层相当于 GEMV；在 batch size $B=1$ 时算术强度接近 $1\\text{ FLOP/Byte}$（FP16 权重每 2 字节做 2 次 MAC），哪怕把批大小拉到 $B=64$，依然远低于 $295$，完全受制于 HBM3 带宽。
+
+## 2. 生产观测的最小诊断清单
+
+\`\`\`python
+# 估算单卡 Decode 理论上限 (tokens/s)
+def decode_bandwidth_ceiling(weight_gb: float, kv_gb: float, hbm_bw_gb_s: float, batch_size: int) -> float:
+    bytes_per_step = (weight_gb + kv_gb)  # GB
+    step_time_s = bytes_per_step / hbm_bw_gb_s
+    return batch_size / step_time_s
+\`\`\`
+
+| 阶段 | 主导瓶颈 | 有效杠杆 | 无效折腾 |
+| --- | --- | --- | --- |
+| Prefill | 算力 + Attention IO | Chunked Prefill / FA3 / FP8 GEMM | 盲目缩小 batch |
+| Decode | HBM 带宽 + KV 读取 | GQA / KV 量化 / 增大有效 Batch | 只做小幅算子融合 |
+
+下一篇我们将顺着 [[2]] 的显存账本，拆解 KV-Cache 量化与 PagedAttention 碎片治理如何直接抬高 Decode 有效并发。`,
+  },
+  {
+    slug: 'wave2-transformer-infer-part-2',
+    title: 'Transformer 推理优化长线程（2/3）：KV-Cache 量化与 PagedAttention 碎片治理',
+    authorUsername: 'vllm_xu',
+    tags: ['LLM', 'Quantization', 'Systems'],
+    likeCount: 31,
+    createdAt: '2026-12-30T12:00:00.000Z',
+    threadKey: 'thread-transformer-inference-opt',
+    threadPosition: 2,
+    content: `承接上一篇 [[Transformer 推理优化长线程（1/3）：Prefill 与 Decode 的算力与带宽临界点]]，Decode 阶段想把算术强度推向 Ridge Point，唯一的硬前提是 **单卡能塞下足够大的并发 Batch**。而真正卡住并发上限的，往往不是模型权重，而是 [[2]] 里拆解过的 KV-Cache 显存与分配碎片。
+
+## 1. 为什么传统连续分配会浪费 60%+ 显存
+
+按最大长度 \`max_model_len\` 预分配连续显存，会同时引入三类损耗：
+
+1. **内部碎片**：实际生成长度服从长尾分布，短请求白占大段尾部空间；
+2. **预留碎片**：为未来 token 预留的槽位在请求未结束前不可复借；
+3. **外部碎片**：不同长度请求频繁进出导致空闲块无法拼成连续区间。
+
+PagedAttention 把 KV 切分为固定 \`block_size=16\` 的物理页，并通过逻辑块表映射，将浪费压缩到每条序列平均半个 Block（< 4%），同时允许共享系统提示词前缀（参考 [[PagedAttention 块表设计与 Copy-on-Write 前缀共享实现拆解]]）。
+
+## 2. KV-Cache FP8 / INT4 量化的精度护栏
+
+- **Key 按 Channel 量化，Value 按 Token 量化**：Key 存在显著通道离群值（Outlier Channels），按 token 量化会导致注意力打分漂移；Value 则更敏感于局部语义 token 尖峰。
+- **残差窗口（Residual Window）**：保留最近 $R=32$ 或 $64$ 个 token 为 FP16，既避开每步动态重算 scale，又把长文 Needle-in-a-Haystack 精度掉点控制在 0.5% 以内。
+
+\`\`\`text
+Block Table (block_size=16)
+  Logical [0, 1, 2] -> Physical [42, 17, 88] (FP8 E4M3 KV + per-head scale)
+  Residual Tail     -> Physical [91]         (FP16, len < 32)
+\`\`\`
+
+下一篇将继续讨论：当显存水位稳住后，如何用投机解码与 Continuous Batching 把 GPU 空泡压到极致。`,
+  },
+  {
+    slug: 'wave2-transformer-infer-part-3',
+    title: 'Transformer 推理优化长线程（3/3）：投机解码与 Continuous Batching 联合调度',
+    authorUsername: 'vllm_xu',
+    tags: ['LLM', 'Systems', 'GPU'],
+    likeCount: 29,
+    createdAt: '2026-12-30T14:00:00.000Z',
+    threadKey: 'thread-transformer-inference-opt',
+    threadPosition: 3,
+    content: `在 [[Transformer 推理优化长线程（2/3）：KV-Cache 量化与 PagedAttention 碎片治理]] 解决“能放多少请求”之后，本篇是系列的收官篇：解决 **低并发低延迟** 与 **高并发高吞吐** 之间的调度冲突。
+
+## 1. 投机解码（Speculative Decoding）的本质是“用多余算力换带宽”
+
+当在线流量处于低峰（例如并发 $B \\le 8$）时，Decode 阶段有大量空闲 Tensor Core。投机解码用轻量 Draft 模型（或 Eagle / Medusa 头）一次猜测 $K$ 个 token，再交由 Target 模型一次前向并行验证：
+
+- 目标模型验证 $K+1$ 个 token 时，**权重依然只从 HBM 读一次**；
+- 只要平均接受长度 $\\tau > 1 + c_{\\text{draft}}$，单请求的 TPOT（Time Per Output Token）就能获得 $1.8\\times \\sim 2.6\\times$ 无损加速；
+- 但当并发打满接近算力饱和区时，必须动态降级 $K \\to 0$，否则验证分支会挤占正常请求的算力预算。
+
+## 2. Chunked Prefill + Continuous Batching 的预算闭环
+
+把长 Prompt 切成固定 token 预算（例如 \`max_num_batched_tokens = 2048\`）的 Chunk，与当前 Decode 队列混批执行：
+
+1. **隔离长尾阻塞**：不再出现一条 32K Prefill 把同卡所有 Decode 卡住 800ms 的“队头阻塞”；
+2. **动态调度水位**：根据运行队列长度动态开关投机步长 $K$；
+3. **显存抢占退避**：KV 使用率超过 92% 时优先 recompute 短前缀请求，而非整批 swap 到 Host 内存造成 PCIe 抖动。
+
+至此，三条线索（算术强度 -> KV 空间治理 -> 混批与投机调度）构成完整的单机推理优化闭环。`,
+  },
+
+  // ---- 2-part Systems Thread (raft_gao) ----
+  {
+    slug: 'wave2-raft-pitfalls-part-1',
+    title: 'Raft 生产排障长线程（1/2）：Lease Read 时钟漂移与线性一致性边界',
+    authorUsername: 'raft_gao',
+    tags: ['Systems', 'Distributed'],
+    likeCount: 24,
+    createdAt: '2026-12-30T15:30:00.000Z',
+    threadKey: 'thread-raft-production-pitfalls',
+    threadPosition: 1,
+    content: `很多团队在 Raft 集群上线后，为了压低读延迟，会把 \`ReadIndex\` 升级成 \`Lease Read\`（租约读）——省略一轮心跳 quorum 确认。但如果没把时钟边界和网络事件循环算清楚，就会在灰度压测中偶发 **陈旧读（Stale Read）**。选举稳定性前提可先看 [[Raft 生产必开 Pre-Vote：防止孤立节点 Term 暴涨打断健康 Leader]]。
+
+## 1. 为什么单靠 NTP 救不了 Lease Read
+
+Lease Read 的安全不等式依赖单调时钟上界漂移率 $\\epsilon$：
+
+$$
+\\text{lease\\_duration} < \\frac{\\text{election\\_timeout}}{1 + \\epsilon}
+$$
+
+问题在于虚拟机热迁移、宿主机 CPU 过载或 GC STW 会让进程出现秒级停顿——此时本地 \`CLOCK_MONOTONIC\` 刚走完，远端多数派其实早已完成新一轮选主。
+
+## 2. 事件循环阻塞与网络队列积压
+
+在结合 [[3]] 的 \`epoll\` 网络层实现心跳调度时，如果把日志刷盘或大包序列化放在同一个 I/O 线程里，心跳回包会被误判延迟：
+
+- **必须用独立 monotonic 计时点**：在发包前（而非收到多数派回包后）记录 \`lease_start\`；
+- **把 \`CLOCK_MONOTONIC_RAW\` 与最大漂移因子显式写进配置**；
+- **读路径降级开关**：一旦检测到最近 3 个心跳周期 RTT P99 超过 \`election_timeout / 4\`，自动回退到 \`ReadIndex\`。
+
+下一篇我们继续拆解另一个高频故障源：大快照传输与磁盘 \`fsync\` 抢占导致的假死选主。`,
+  },
+  {
+    slug: 'wave2-raft-pitfalls-part-2',
+    title: 'Raft 生产排障长线程（2/2）：InstallSnapshot 尾延迟与磁盘 fsync 隔离',
+    authorUsername: 'raft_gao',
+    tags: ['Systems', 'Distributed', 'Linux'],
+    likeCount: 22,
+    createdAt: '2026-12-30T16:30:00.000Z',
+    threadKey: 'thread-raft-production-pitfalls',
+    threadPosition: 2,
+    content: `接上一篇 [[Raft 生产排障长线程（1/2）：Lease Read 时钟漂移与线性一致性边界]]。线上最容易把健康集群拖入连锁切主的，往往不是网络彻底断开，而是 **Follower 追赶日志触发 \`InstallSnapshot\` 时打爆磁盘与网卡**（协议边界详见 [[Raft 日志压实（Log Compaction）与 InstallSnapshot RPC 边界处理]]）。
+
+## 1. 一次大快照如何把 Leader 的 P99 拖垮
+
+当落后节点触发全量快照同步时，常见连锁反应是：
+
+1. Leader 从本地 NVMe 顺序读出数 GB 快照文件，污染 OS Page Cache；
+2. 快照流以全速打满千兆/万兆网卡，挤占心跳包与 \`AppendEntries\`；
+3. Follower 落盘快照并调用 \`fsync\` 时，内核脏页回写阻塞了同一块盘上的 Raft WAL 追加，导致 Follower 误以为心跳超时而发起新一轮选举。
+
+## 2. 生产可用的四条隔离红线
+
+| 维度 | 具体配置 | 目标 |
+| --- | --- | --- |
+| 磁盘 I/O | 快照读写使用 \`O_DIRECT\` + 限速 100MB/s | 不污染 WAL Page Cache |
+| 网络带宽 | Snapshot 流走独立连接池并设令牌桶上限 | 保底心跳与 AppendEntries 延迟 |
+| 线程模型 | 快照构建/应用与 Raft 状态机线程完全解耦 | 避免阻塞 \`Ready\` 处理循环 |
+| 调度保障 | WAL 写线程配置更高 I/O 优先级（搭配 [[Linux 6.6 从 CFS 切换到 EEVDF：虚拟截止时间如何救活交互任务尾延迟]] 思路） | 压住 fsync 尾部毛刺 |
+
+把心跳通道、WAL 落盘与快照流在资源层彻底隔离，Raft 集群的 P99 才能真正稳在毫秒级。`,
+  },
+
+  // ---- 3 Technical Quote Notes ----
+  {
+    slug: 'wave2-quote-attention-benchmark',
+    title: '引用复盘：从标准自注意力推导到 Hopper FP8 在线 Softmax 误差预算',
+    authorUsername: 'tensor_wu',
+    tags: ['LLM', 'Papers', 'GPU'],
+    likeCount: 27,
+    createdAt: '2026-12-30T18:00:00.000Z',
+    quoteNoteKey: 'orig:1',
+    content: `重新回看我之前写的 [[1]]，标准公式里一句轻描淡写的 $\\text{softmax}(QK^T/\\sqrt{d_k})V$，到了 Hopper FP8 硬件上其实藏着最棘手的数值稳定性账本。
+
+## 为什么直接上 FP8 E4M3 会炸长上下文精度
+
+结合 [[FlashAttention-3 分块内存层级与 Hopper TMA/WGMMA 异步流水线]] 的实测，FP8 E4M3 只有 3 位尾数，当 $Q, K$ 中出现局部尖峰通道时，单纯按张量做单一缩放（per-tensor scaling）会导致大量小注意力权重下溢成 0。
+
+- **Block Quantization + Incoherent Processing**：对 $Q, K$ 在 tile 粒度做随机正交旋转（Hadamard 变换）打散离群值，再量化到 FP8，能把 RMSE 从 ` + '`0.018`' + ` 压到 ` + '`0.006`' + `；
+- **在线 Softmax 的累加器必须留在 FP32**：每次 rescale 统计量 $(m_i, l_i)$ 如果降到 BF16，在 64K 序列上会出现明显困惑度漂移；
+- **结论**：标准自注意力推导给出的是代数等价性，而生产级注意力算子比拼的是 **有限字长下的误差分配策略**。`,
+  },
+  {
+    slug: 'wave2-quote-kv-cache-budget',
+    title: '引用补充：H100 上 GQA + INT4 KV-Cache 的实际带宽利用率拆解',
+    authorUsername: 'cuda_he',
+    tags: ['LLM', 'GPU', 'Quantization'],
+    likeCount: 25,
+    createdAt: '2026-12-30T19:00:00.000Z',
+    quoteNoteKey: 'orig:2',
+    content: `在 [[2]] 的显存容量公式之外，补一组我们在 H100 SXM 上用 Nsight Compute 实测的 **Decode 阶段真实 HBM3 有效带宽利用率** 数据。
+
+## 容量减半不等于速度翻倍
+
+很多方案把 KV 从 FP16 压到 INT4（参考 [[KV-Cache K 按 Channel、V 按 Token 量化：KIVI 论文的工程落地]]），理论读取字节数降为 $1/4$，但实测端到端 Decode 往往只有 $1.7\\times \\sim 2.2\\times$ 提速，核心损耗来自三处：
+
+1. **反量化指令开销**：如果解包 4-bit + 乘 scale 没和 Warp 内点积完全交错隐藏，ALU 会反客为主；
+2. **非对齐访存与短序列开销**：当 \`seq_len < 1024\` 且 batch 较小时，权重读取仍占大头，KV 压缩收益会被稀释；
+3. **Group Scale 元数据放大**：\`group_size=32\` 时 FP16 scale+zero 带来约 12.5% 额外带宽。
+
+| 配置（Llama-3-70B, GQA 8 KV-Heads, 16K ctx, B=32） | KV 显存 | 实测 HBM 有效利用率 | Decode 吞吐相对倍率 |
+| --- | --- | --- | --- |
+| FP16 KV Baseline | 160 GB (需 4 卡 TP) | 78% | 1.00x |
+| FP8 E4M3 KV | 80 GB | 74% | 1.48x |
+| INT4 KIVI (g=64, R=32) | 46 GB | 66% | 1.94x |
+
+做 Kernel 选型时，务必同时看 **显存水位** 和 **Nsight DRAM Throughput**，别只看理论压缩比。`,
+  },
+  {
+    slug: 'wave2-quote-flashattention3-agent',
+    title: '引用实战：多轮 Agent 长上下文场景下 FlashAttention-3 Prefill 收益实测',
+    authorUsername: 'agent_lu',
+    tags: ['LLM', 'AI Agents', 'GPU'],
+    likeCount: 23,
+    createdAt: '2026-12-30T20:00:00.000Z',
+    quoteNoteKey: 'flashattention-3-tma',
+    content: `把 @cuda_he 的底层拆解搬到我们线上多轮代码 Agent 链路里压测了一周，结论很直接：**在工具调用轨迹超过 16K tokens 的场景下，FA3 搭配 Prefix Caching 能把首字延迟（TTFT）砍掉一半以上**。
+
+## 真实 Agent 请求的分布特征
+
+不同于单轮问答，多轮 Agent 具备两个极端特征：
+- **前缀高度重合**：System Prompt + 工具 Schema + 前 $k-1$ 轮对话完全复用，配合 [[PagedAttention 块表设计与 Copy-on-Write 前缀共享实现拆解]] 命中率可达 78%~86%；
+- **增量 Prefill 突发**：一次代码仓检索或长日志返回往往一次性注入 4K~12K 新 token，此时刚好落入 [[Transformer 推理优化长线程（1/3）：Prefill 与 Decode 的算力与带宽临界点]] 所说的 Compute-Bound 区间。
+
+## 压测对比（H100 80GB, 24K 上下文，增量 4K）
+
+- FlashAttention-2 (BF16)：Prefill TTFT P95 = **412 ms**
+- FlashAttention-3 (BF16 + TMA 异步流水)：Prefill TTFT P95 = **278 ms**（-32.5%）
+- FlashAttention-3 (FP8 + Prefix Cache 命中 80%)：增量 TTFT P95 = **116 ms**
+
+对交互式 Coding Agent 而言，把每步思考前的等待从 400ms 压到 120ms 左右，用户体感差距非常明显。`,
+  },
+
+  // ---- 2 Bidirectional-Linked Synthesis Notes ----
+  {
+    slug: 'wave2-synth-attention-kv-map',
+    title: 'LLM 长上下文注意力与 KV-Cache 演进知识图谱',
+    authorUsername: 'rope_tang',
+    tags: ['LLM', 'Papers'],
+    likeCount: 33,
+    createdAt: '2026-12-30T21:00:00.000Z',
+    content: `把社区里关于长上下文注意力机制与 KV-Cache 压缩的核心笔记串成一张可跳转的知识地图，方便按“算法推导 -> 架构压缩 -> 硬件落盘”三条主线系统复习。
+
+## 1. 数学基础与显存瓶颈
+- 起点仍是 [[1]]：从 $O(N^2)$ 注意力矩阵到缩放点积的方差稳定；
+- 显存瓶颈账本看 [[note-2]]：GQA 如何把 KV Head 数量从 64 压到 8，以及 PagedAttention 解决碎片问题；
+- 架构侧的下一步是低秩潜在投影，见 [[DeepSeek MLA（Multi-Head Latent Attention）低秩 KV 压缩推导]]，通过矩阵吸收把解码阶段的 KV 缓存压到单潜在向量 $c_t^{KV}$。
+
+## 2. 系统与量化协同
+- 推理长线程第二篇 [[Transformer 推理优化长线程（2/3）：KV-Cache 量化与 PagedAttention 碎片治理]] 讲清了残差窗口与分块页表的配合；
+- 至于这些算法改动最终如何通过编译器与融合算子落到 GPU 上，可与 @mlir_shen 的全景图对照阅读：[[编译栈与推理引擎协同：从 TorchDynamo 到 GPU Kernel 融合全景]]。
+
+## 3. 选型速查表
+
+| 优化方向 | 代表机制 | 显存降幅 | 是否需重训模型 |
+| --- | --- | --- | --- |
+| 注意力头共享 | GQA / MQA | 4x ~ 8x | 是（或 uptraining） |
+| 低秩潜在压缩 | DeepSeek MLA | 10x+ | 是 |
+| 后训练量化 | FP8 / KIVI INT4 | 2x ~ 4x | 否 |
+| 页式内存治理 | PagedAttention | 消除 60% 碎片 | 否 |`,
+  },
+  {
+    slug: 'wave2-synth-compiler-inference-map',
+    title: '编译栈与推理引擎协同：从 TorchDynamo 到 GPU Kernel 融合全景',
+    authorUsername: 'mlir_shen',
+    tags: ['Systems', 'Compilers', 'LLM'],
+    likeCount: 30,
+    createdAt: '2026-12-30T22:00:00.000Z',
+    content: `前端写完注意力与调度算法后，真正决定线上延迟上限的，往往是 **图捕获 -> 算子融合 -> CUDA Graph 发射** 这一段编译器流水线。本篇与 @rope_tang 的 [[LLM 长上下文注意力与 KV-Cache 演进知识图谱]] 互为上下游对照。
+
+## 1. 从 Python 动态图到静态计算图
+- 入口机制可回看 [[5]]：TorchDynamo 借助 PEP 523 Frame Evaluation 拦截字节码生成 FX Graph，再交由 Inductor 生成 Triton Kernel；
+- 当模型结构涉及 [[1]] 中的标准自注意力与 [[note-2]] 的 paged KV 索引时，最大的痛点是 **动态 Shape 与变长序列** 导致的频繁 Recompile。
+
+## 2. 推理引擎中的三层融合边界
+1. **Pointwise / Epilogue 融合**：把 RMSNorm、RoPE、Residual Add 与量化 Scale 写回合并到一次 HBM 读写；
+2. **自定义注意力内核**：Prefill 走 FlashAttention-3，Decode 走 Paged FlashDecoding，绕开通用编译器的局部次优排布；
+3. **调度与发射解耦**：配合 [[Transformer 推理优化长线程（3/3）：投机解码与 Continuous Batching 联合调度]]，按离散 batch bucket（1, 2, 4, 8, 16, 32, 64）预捕获 CUDA Graph，把 Host 端 Python 发射开销从 2.5ms 压到 80us 以下。
+
+把算法层的 KV 压缩和系统层的编译调度放在同一张图里审视，很多看似矛盾的指标就会立刻对齐。`,
+  },
+];

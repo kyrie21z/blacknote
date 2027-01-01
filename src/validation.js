@@ -52,6 +52,30 @@ function normalizeTagsValue(rawTags) {
   return null;
 }
 
+function parseOptionalPositiveInt(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return { valid: true, value: null };
+  }
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw > 0) {
+      return { valid: true, value: raw };
+    }
+    return { valid: false, value: null };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { valid: true, value: null };
+    if (/^[1-9]\d*$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        return { valid: true, value: parsed };
+      }
+    }
+    return { valid: false, value: null };
+  }
+  return { valid: false, value: null };
+}
+
 export function validateNoteInput(input) {
   const errors = {};
   const body = input && typeof input === 'object' ? input : {};
@@ -147,10 +171,33 @@ export function validateNoteInput(input) {
     }
   }
 
+  const parsedThreadId = parseOptionalPositiveInt(body.threadId);
+  if (!parsedThreadId.valid) {
+    errors.threadId = '线程 ID 必须是正整数';
+  }
+
+  const parsedContinueFrom = parseOptionalPositiveInt(body.continueFromNoteId);
+  if (!parsedContinueFrom.valid) {
+    errors.continueFromNoteId = '续写源笔记 ID 必须是正整数';
+  }
+
+  const parsedQuoteOf = parseOptionalPositiveInt(body.quoteOfNoteId);
+  if (!parsedQuoteOf.valid) {
+    errors.quoteOfNoteId = '引用笔记 ID 必须是正整数';
+  }
+
   const ok = Object.keys(errors).length === 0;
   return {
     ok,
-    data: { title, content, tags, imageIds },
+    data: {
+      title,
+      content,
+      tags,
+      imageIds,
+      threadId: parsedThreadId.value,
+      continueFromNoteId: parsedContinueFrom.value,
+      quoteOfNoteId: parsedQuoteOf.value,
+    },
     errors,
     error: firstError(errors),
   };

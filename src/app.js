@@ -35,6 +35,14 @@ import {
 } from './validation.js';
 import { extractPlainSummary } from './markdown.js';
 import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.js';
+import { rankForYouNotes } from './recommend.js';
+import {
+  syncNoteLinks,
+  wouldCreateQuoteCycle,
+  resolveThreadAssignment,
+  getNoteGraphContext,
+  QUOTE_TOMBSTONE_TEXT,
+} from './links.js';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SHARED_MARKDOWN_PATH = fileURLToPath(new URL('./markdown.js', import.meta.url));
@@ -199,7 +207,16 @@ function formatImage(row) {
   };
 }
 
-function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = null, sessionUser = null, images = []) {
+function formatNote(
+  row,
+  tagsForNote,
+  liked,
+  commentCount = 0,
+  bookmarkInfo = null,
+  sessionUser = null,
+  images = [],
+  linkMeta = null
+) {
   const bookmarkCount = bookmarkInfo ? bookmarkInfo.count : 0;
   const bookmarkedFolderIds = bookmarkInfo ? bookmarkInfo.folderIds : [];
   const bookmarked = bookmarkInfo ? Boolean(bookmarkInfo.bookmarked) : false;
@@ -224,6 +241,12 @@ function formatNote(row, tagsForNote, liked, commentCount = 0, bookmarkInfo = nu
     updatedAt: row.updated_at || null,
     canEdit: canManage,
     canDelete: canManage,
+    threadId: row.thread_id ?? null,
+    threadPosition: row.thread_position ?? null,
+    threadCount: linkMeta ? linkMeta.threadCount : 0,
+    quoteOfNoteId: row.quote_of_note_id ?? null,
+    quoteCount: linkMeta ? linkMeta.quoteCount : 0,
+    quotedNote: linkMeta ? linkMeta.quotedNote : null,
   };
 }
 
@@ -374,11 +397,38 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     'SELECT 1 FROM note_likes WHERE note_id = ? AND actor_key = ?'
   );
   const insertNote = db.prepare(
-    `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?)`
+    `INSERT INTO notes (
+       title, content, summary, author_id, author_username, like_count,
+       created_at, thread_id, thread_position, quote_of_note_id
+     ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
   );
   const updateNote = db.prepare(
-    'UPDATE notes SET title = ?, content = ?, summary = ?, updated_at = ? WHERE id = ?'
+    'UPDATE notes SET title = ?, content = ?, summary = ?, updated_at = ?, quote_of_note_id = ? WHERE id = ?'
+  );
+  const selectThreadNotesByThreadId = db.prepare(
+    `SELECT id, title, thread_position, created_at, author_username
+     FROM notes
+     WHERE thread_id = ?
+     ORDER BY thread_position ASC, id ASC`
+  );
+  const selectNoteRefById = db.prepare(
+    'SELECT id, title, author_username FROM notes WHERE id = ? LIMIT 1'
+  );
+  const selectNoteRefByTitle = db.prepare(
+    'SELECT id, title, author_username FROM notes WHERE LOWER(TRIM(title)) = LOWER(?) ORDER BY id ASC LIMIT 1'
+  );
+  const selectUserThreadNotes = db.prepare(
+    `SELECT id, title, thread_id, thread_position, created_at
+     FROM notes
+     WHERE author_id = ? AND thread_id IS NOT NULL
+     ORDER BY thread_id ASC, thread_position ASC, id ASC`
+  );
+  const selectUserRecentNotes = db.prepare(
+    `SELECT id, title, thread_id, thread_position, created_at
+     FROM notes
+     WHERE author_id = ?
+     ORDER BY created_at DESC, id DESC
+     LIMIT 20`
   );
   const deleteNoteById = db.prepare('DELETE FROM notes WHERE id = ?');
   const deleteTagsByNote = db.prepare('DELETE FROM note_tags WHERE note_id = ?');
@@ -684,6 +734,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     const bookmarkCountsByNote = new Map();
     const userFoldersByNote = new Map();
     const likedSet = new Set();
+    const quoteCountsByNote = new Map();
+    const threadCountsByThread = new Map();
+    const quotedRowById = new Map();
+    const quotedTagsByNote = new Map();
 
     for (let i = 0; i < noteIds.length; i += CHUNK_SIZE) {
       const chunk = noteIds.slice(i, i + CHUNK_SIZE);
@@ -741,19 +795,126 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         .all(actorKey, ...chunk)) {
         likedSet.add(row.note_id);
       }
+
+      for (const row of db
+        .prepare(
+          `SELECT quote_of_note_id, COUNT(*) AS count FROM notes WHERE quote_of_note_id IN (${placeholders}) GROUP BY quote_of_note_id`
+        )
+        .all(...chunk)) {
+        quoteCountsByNote.set(row.quote_of_note_id, Number(row.count));
+      }
     }
 
-    return rows.map((row) =>
-      formatNote(
+    const threadIds = [
+      ...new Set(
+        rows
+          .map((r) => r.thread_id)
+          .filter((id) => id !== null && id !== undefined)
+      ),
+    ];
+    for (let i = 0; i < threadIds.length; i += CHUNK_SIZE) {
+      const chunk = threadIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      for (const row of db
+        .prepare(
+          `SELECT thread_id, COUNT(*) AS count FROM notes WHERE thread_id IN (${placeholders}) GROUP BY thread_id`
+        )
+        .all(...chunk)) {
+        threadCountsByThread.set(row.thread_id, Number(row.count));
+      }
+    }
+
+    const quotedIds = [
+      ...new Set(
+        rows
+          .map((r) => r.quote_of_note_id)
+          .filter((id) => id !== null && id !== undefined)
+      ),
+    ];
+    for (let i = 0; i < quotedIds.length; i += CHUNK_SIZE) {
+      const chunk = quotedIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      for (const row of db
+        .prepare(
+          `SELECT id, title, summary, author_id, author_username, created_at, quote_of_note_id
+           FROM notes
+           WHERE id IN (${placeholders})`
+        )
+        .all(...chunk)) {
+        quotedRowById.set(row.id, row);
+      }
+      for (const row of db
+        .prepare(
+          `SELECT note_id, tag FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY note_id, position ASC`
+        )
+        .all(...chunk)) {
+        if (!quotedTagsByNote.has(row.note_id)) quotedTagsByNote.set(row.note_id, []);
+        quotedTagsByNote.get(row.note_id).push(row.tag);
+      }
+    }
+
+    return rows.map((row) => {
+      const threadCount =
+        row.thread_id !== null && row.thread_id !== undefined
+          ? threadCountsByThread.get(row.thread_id) || 0
+          : 0;
+      const quoteCount = quoteCountsByNote.get(row.id) || 0;
+      let quotedNote = null;
+      if (row.quote_of_note_id !== null && row.quote_of_note_id !== undefined) {
+        const target = quotedRowById.get(row.quote_of_note_id);
+        if (!target) {
+          quotedNote = {
+            id: Number(row.quote_of_note_id),
+            deleted: true,
+            tombstoneText: QUOTE_TOMBSTONE_TEXT,
+          };
+        } else {
+          quotedNote = {
+            id: Number(target.id),
+            title: target.title,
+            summary: target.summary,
+            authorId: target.author_id,
+            authorUsername: target.author_username,
+            createdAt: target.created_at,
+            tags: quotedTagsByNote.get(target.id) || [],
+            deleted: false,
+            hasNestedQuote: Boolean(target.quote_of_note_id),
+          };
+        }
+      }
+
+      return formatNote(
         row,
         tagsByNote.get(row.id) || [],
         likedSet.has(row.id),
         commentCountsByNote.get(row.id) || 0,
         buildBookmarkInfo(row.id, bookmarkCountsByNote, userFoldersByNote),
         sessionUser,
-        imagesByNote.get(row.id) || []
-      )
-    );
+        imagesByNote.get(row.id) || [],
+        { threadCount, quoteCount, quotedNote }
+      );
+    });
+  }
+
+  function hydrateSingleNoteDetail(row, sessionUser, actorKey) {
+    const hydrated = hydrateNotes([row], sessionUser, actorKey)[0];
+    const threadNotes = hydrated.threadId
+      ? selectThreadNotesByThreadId.all(hydrated.threadId).map((r) => ({
+          id: Number(r.id),
+          title: r.title,
+          threadPosition: r.thread_position,
+          createdAt: r.created_at,
+          authorUsername: r.author_username,
+        }))
+      : [];
+    const graphContext = getNoteGraphContext(db, hydrated.id);
+    return {
+      ...hydrated,
+      threadNotes,
+      references: graphContext.references,
+      backlinks: graphContext.backlinks,
+      linkGraph: graphContext.graph,
+    };
   }
 
   function getImagesForNote(noteId) {
@@ -976,6 +1137,53 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/users/me/threads') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录' }, newCookies);
+          return;
+        }
+        const threadRows = selectUserThreadNotes.all(sessionUser.id);
+        const byThread = new Map();
+        for (const row of threadRows) {
+          const tid = Number(row.thread_id);
+          if (!byThread.has(tid)) byThread.set(tid, []);
+          byThread.get(tid).push(row);
+        }
+        const threads = [];
+        for (const [threadId, items] of byThread.entries()) {
+          if (items.length < 2) continue;
+          const root = items[0];
+          let latestCreatedAt = root.created_at;
+          for (const item of items) {
+            if (item.created_at > latestCreatedAt) latestCreatedAt = item.created_at;
+          }
+          threads.push({
+            threadId,
+            rootNoteId: Number(root.id),
+            rootTitle: root.title,
+            count: items.length,
+            latestCreatedAt,
+          });
+        }
+        threads.sort((a, b) => {
+          if (b.latestCreatedAt !== a.latestCreatedAt) {
+            return b.latestCreatedAt.localeCompare(a.latestCreatedAt);
+          }
+          return b.threadId - a.threadId;
+        });
+
+        const recentNotes = selectUserRecentNotes.all(sessionUser.id).map((r) => ({
+          id: Number(r.id),
+          title: r.title,
+          threadId: r.thread_id ?? null,
+          threadPosition: r.thread_position ?? null,
+          createdAt: r.created_at,
+        }));
+
+        sendJson(res, 200, { threads, recentNotes }, newCookies);
+        return;
+      }
+
       const userFollowMatch = /^\/api\/users\/([^/]+)\/follow$/.exec(pathname);
       if ((method === 'POST' || method === 'DELETE') && userFollowMatch) {
         req.resume();
@@ -1160,7 +1368,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
 
         const rawSort = String(url.searchParams.get('sort') || 'latest').trim().toLowerCase();
         const sort =
-          rawSort === 'popular' || rawSort === 'hot' || rawSort === 'relevant'
+          rawSort === 'popular' ||
+          rawSort === 'hot' ||
+          rawSort === 'relevant' ||
+          rawSort === 'for_you'
             ? rawSort
             : 'latest';
         const tag = String(url.searchParams.get('tag') || '').trim().replace(/\s+/g, ' ');
@@ -1235,7 +1446,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
           const rows = db
             .prepare(
-              `SELECT n.id, n.title, n.content, n.summary, n.author_id, n.author_username, n.like_count, n.created_at, n.updated_at FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC`
+              `SELECT n.* FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC`
             )
             .all(...params);
           if (rows.length === 0) {
@@ -1263,6 +1474,31 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           );
           params.push(needle, needle, needle);
         }
+
+        if (sort === 'for_you') {
+          const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+          const candidateRows = db
+            .prepare(`SELECT n.* FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC`)
+            .all(...params);
+          const ranked = rankForYouNotes(db, {
+            candidateRows,
+            userId: sessionUser?.id ?? null,
+            limit,
+            offset,
+          });
+          const hydrated = hydrateNotes(ranked.rows, sessionUser, actorKey);
+          const notes = hydrated.map((n) => {
+            const reason = ranked.reasonByNoteId.get(n.id) || '精选推荐';
+            return {
+              ...n,
+              recommendReason: reason,
+              recommend_reason: reason,
+            };
+          });
+          sendNotesResponse(notes, ranked.total);
+          return;
+        }
+
         const orderBy =
           sort === 'popular' || sort === 'hot'
             ? 'n.like_count DESC, n.created_at DESC, n.id DESC'
@@ -1946,6 +2182,59 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/notes/resolve-ref') {
+        const ref = String(url.searchParams.get('ref') || '').trim();
+        const kind = String(url.searchParams.get('kind') || '').trim().toLowerCase();
+        if (!ref) {
+          sendJson(res, 400, { error: '请提供有效的引用参数 ref' }, newCookies);
+          return;
+        }
+
+        const parseRefId = (rawRef) => {
+          const m = /^(?:note-|#)?([1-9]\d*)$/i.exec(rawRef);
+          if (!m) return null;
+          const num = Number(m[1]);
+          return Number.isSafeInteger(num) && num > 0 ? num : null;
+        };
+
+        let found = null;
+        if (kind === 'id') {
+          const targetId = parseRefId(ref);
+          if (targetId !== null) {
+            found = selectNoteRefById.get(targetId) || null;
+          }
+        } else if (kind === 'title') {
+          found = selectNoteRefByTitle.get(ref) || null;
+        } else {
+          const targetId = parseRefId(ref);
+          if (targetId !== null) {
+            found = selectNoteRefById.get(targetId) || null;
+          }
+          if (!found) {
+            found = selectNoteRefByTitle.get(ref) || null;
+          }
+        }
+
+        if (!found) {
+          sendJson(res, 404, { error: '未找到对应引用笔记' }, newCookies);
+          return;
+        }
+
+        sendJson(
+          res,
+          200,
+          {
+            note: {
+              id: Number(found.id),
+              title: found.title,
+              authorUsername: found.author_username,
+            },
+          },
+          newCookies
+        );
+        return;
+      }
+
       const noteIdMatch = /^\/api\/notes\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && noteIdMatch) {
         const id = parsePositiveId(noteIdMatch[1]);
@@ -1961,29 +2250,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         const actorKey = sessionUser
           ? `user:${sessionUser.id}`
           : `visitor:${ensureVisitor()}`;
-        const liked = Boolean(selectNoteLike.get(id, actorKey));
-        const tags = selectTagsForNote.all(id).map((r) => r.tag);
-        const images = getImagesForNote(id);
-        const commentCount = selectCommentCountForNote.get(id).count;
-        const bookmarkState = getBookmarkStateForNoteUser(id, sessionUser?.id);
         sendJson(
           res,
           200,
-          {
-            note: formatNote(
-              row,
-              tags,
-              liked,
-              commentCount,
-              {
-                count: bookmarkState.bookmarkCount,
-                bookmarked: bookmarkState.bookmarked,
-                folderIds: bookmarkState.folderIds,
-              },
-              sessionUser,
-              images
-            ),
-          },
+          { note: hydrateSingleNoteDetail(row, sessionUser, actorKey) },
           newCookies
         );
         return;
@@ -2022,7 +2292,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
           return;
         }
-        const { title, content, tags, imageIds } = validation.data;
+        const { title, content, tags, imageIds, quoteOfNoteId } = validation.data;
+        const hasQuoteOfNoteId =
+          Object.prototype.hasOwnProperty.call(body.data, 'quoteOfNoteId') &&
+          body.data.quoteOfNoteId !== undefined;
         const summary = extractPlainSummary(content);
         const updatedAt = new Date().toISOString();
 
@@ -2031,6 +2304,27 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           if (!current) return { status: 404, payload: { error: '笔记不存在' }, cleanup: [] };
           if (sessionUser.id !== current.author_id) {
             return { status: 403, payload: { error: '无权编辑该笔记' }, cleanup: [] };
+          }
+
+          let nextQuoteOfNoteId = current.quote_of_note_id ?? null;
+          if (hasQuoteOfNoteId) {
+            if (quoteOfNoteId !== null) {
+              if (!selectNoteById.get(quoteOfNoteId)) {
+                return {
+                  status: 404,
+                  payload: { error: '引用的原笔记不存在' },
+                  cleanup: [],
+                };
+              }
+              if (wouldCreateQuoteCycle(db, noteId, quoteOfNoteId)) {
+                return {
+                  status: 400,
+                  payload: { error: '不能引用当前笔记或形成循环引用' },
+                  cleanup: [],
+                };
+              }
+            }
+            nextQuoteOfNoteId = quoteOfNoteId;
           }
 
           let removedFiles = [];
@@ -2086,34 +2380,20 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             });
           }
 
-          updateNote.run(title, content, summary, updatedAt, noteId);
+          updateNote.run(title, content, summary, updatedAt, nextQuoteOfNoteId, noteId);
           deleteTagsByNote.run(noteId);
           tags.forEach((tag, position) => {
             insertTag.run(noteId, tag, tag.toLowerCase(), position);
           });
+          syncNoteLinks(db, noteId, content, updatedAt);
+
           const updatedRow = selectNoteById.get(noteId);
           const actorKey = `user:${sessionUser.id}`;
-          const liked = Boolean(selectNoteLike.get(noteId, actorKey));
-          const commentCount = selectCommentCountForNote.get(noteId).count;
-          const bookmarkState = getBookmarkStateForNoteUser(noteId, sessionUser.id);
-          const images = getImagesForNote(noteId);
           return {
             status: 200,
             cleanup: removedFiles,
             payload: {
-              note: formatNote(
-                updatedRow,
-                tags,
-                liked,
-                commentCount,
-                {
-                  count: bookmarkState.bookmarkCount,
-                  bookmarked: bookmarkState.bookmarked,
-                  folderIds: bookmarkState.folderIds,
-                },
-                sessionUser,
-                images
-              ),
+              note: hydrateSingleNoteDetail(updatedRow, sessionUser, actorKey),
             },
           };
         });
@@ -2180,7 +2460,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sendJson(res, 400, { error: validation.error, errors: validation.errors }, newCookies);
           return;
         }
-        const { title, content, tags, imageIds } = validation.data;
+        const { title, content, tags, imageIds, threadId, continueFromNoteId, quoteOfNoteId } =
+          validation.data;
         const summary = extractPlainSummary(content);
         const createdAt = new Date().toISOString();
 
@@ -2209,13 +2490,35 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             }
           }
 
+          if (quoteOfNoteId !== null) {
+            const quotedTarget = selectNoteById.get(quoteOfNoteId);
+            if (!quotedTarget) {
+              return { status: 404, payload: { error: '引用的原笔记不存在' } };
+            }
+          }
+
+          const threadAssignment = resolveThreadAssignment(db, {
+            authorId: sessionUser.id,
+            threadId,
+            continueFromNoteId,
+          });
+          if (!threadAssignment.ok) {
+            return {
+              status: threadAssignment.status,
+              payload: { error: threadAssignment.error },
+            };
+          }
+
           const info = insertNote.run(
             title,
             content,
             summary,
             sessionUser.id,
             sessionUser.username,
-            createdAt
+            createdAt,
+            threadAssignment.threadId,
+            threadAssignment.threadPosition,
+            quoteOfNoteId
           );
           const id = Number(info.lastInsertRowid);
           tags.forEach((tag, position) => {
@@ -2226,11 +2529,13 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               bindImageToNote.run(id, position, imageId);
             });
           }
+          syncNoteLinks(db, id, content, createdAt);
+
           const row = selectNoteById.get(id);
-          const images = getImagesForNote(id);
+          const actorKey = `user:${sessionUser.id}`;
           return {
             status: 201,
-            payload: { note: formatNote(row, tags, false, 0, null, sessionUser, images) },
+            payload: { note: hydrateSingleNoteDetail(row, sessionUser, actorKey) },
           };
         });
 

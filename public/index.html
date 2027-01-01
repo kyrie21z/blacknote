@@ -150,8 +150,10 @@
             <span class="tab-slide-indicator" aria-hidden="true"></span>
           </div>
           <div class="sort-tabs" id="sort-tabs" role="group" aria-label="排序方式">
-            <button class="sort-tab is-active" type="button" id="sort-latest" data-testid="sort-latest" aria-pressed="true">最新</button>
-            <button class="sort-tab" type="button" id="sort-popular" data-testid="sort-popular" aria-pressed="false">热门</button>
+            <button class="sort-tab is-active active" type="button" id="sort-for-you" data-testid="sort-for-you" data-sort="for_you" aria-pressed="true">为你推荐</button>
+            <button class="sort-tab" type="button" id="sort-latest" data-testid="sort-latest" data-sort="latest" aria-pressed="false">最新</button>
+            <button class="sort-tab" type="button" id="sort-popular" data-testid="sort-popular" data-sort="popular" aria-pressed="false">热门</button>
+            <span class="tab-slide-indicator" aria-hidden="true"></span>
           </div>
         </div>
         <div class="feed-meta" id="feed-meta" aria-live="polite"></div>
@@ -214,6 +216,7 @@
             <div class="carousel-dots" id="detail-carousel-dots" data-testid="detail-carousel-dots" role="tablist" aria-label="图片页码" hidden></div>
           </div>
           <article class="detail-article" id="detail-article">
+            <section class="detail-thread-chain" id="detail-thread-chain" data-testid="detail-thread-chain" aria-label="Thread 串联列表" hidden></section>
             <h1 class="detail-title" id="detail-title"></h1>
             <div class="detail-meta-row">
               <div class="detail-meta">
@@ -225,6 +228,7 @@
                 <span class="detail-reading-time" id="detail-reading-time" data-testid="detail-reading-time"></span>
               </div>
               <div class="detail-author-actions" id="detail-author-actions">
+                <button class="detail-action-btn" type="button" id="detail-continue-thread-btn" data-testid="detail-continue-thread-btn" hidden>续写 Thread</button>
                 <button class="detail-action-btn" type="button" id="detail-edit-btn" data-testid="detail-edit-btn" hidden>编辑</button>
                 <button class="detail-action-btn detail-action-danger" type="button" id="detail-delete-btn" data-testid="detail-delete-btn" hidden>删除</button>
               </div>
@@ -238,6 +242,7 @@
               </div>
             </div>
             <div class="detail-tags" data-testid="detail-tags" id="detail-tags"></div>
+            <div class="detail-quote-card-wrap" id="detail-quote-card" data-testid="detail-quote-card" hidden></div>
             <nav class="detail-toc" id="detail-toc" data-testid="detail-toc" aria-label="文章目录" hidden>
               <div class="detail-toc-head">
                 <span class="detail-toc-title">目录</span>
@@ -253,6 +258,7 @@
               <ol class="detail-toc-list" id="detail-toc-list" data-testid="detail-toc-list"></ol>
             </nav>
             <div class="detail-body markdown-body" data-testid="detail-body" id="detail-body"></div>
+            <section class="detail-links-section" id="detail-links-section" data-testid="detail-links-section" aria-label="正向引用与反向链接" hidden></section>
           </article>
         </div>
 
@@ -296,6 +302,16 @@
                 <span class="bookmark-count">0</span>
               </button>
               <button class="bookmark-folder-btn" type="button" data-testid="detail-bookmark-folder-btn" id="detail-bookmark-folder-btn" aria-label="选择收藏夹">收藏夹</button>
+              <button class="quote-btn detail-quote-btn" type="button" data-testid="detail-quote-btn" id="detail-quote-btn" aria-label="引用转发">
+                <svg class="quote-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <path d="M17 1l4 4-4 4"></path>
+                  <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                  <path d="M7 23l-4-4 4-4"></path>
+                  <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                </svg>
+                <span class="quote-label">引用转发</span>
+                <span class="quote-count" id="detail-quote-count" hidden>0</span>
+              </button>
               <span class="detail-comment-stat-wrap" id="detail-comment-stat-wrap" aria-label="评论数 0">
                 <svg class="comment-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                   <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
@@ -355,6 +371,13 @@
           <button class="compose-draft-clear" type="button" id="compose-clear-draft-btn" data-testid="compose-clear-draft-btn">清空草稿</button>
         </div>
         <form id="compose-form" class="compose-form" novalidate>
+          <div class="compose-quote-preview" id="compose-quote-preview" data-testid="compose-quote-preview" hidden>
+            <div class="compose-quote-preview-main">
+              <span class="compose-quote-kicker">引用转发</span>
+              <span class="compose-quote-meta" id="compose-quote-preview-text"></span>
+            </div>
+            <button class="compose-quote-clear" type="button" id="compose-quote-clear-btn" data-testid="compose-quote-clear-btn" aria-label="取消引用">取消引用</button>
+          </div>
           <div class="field">
             <div class="field-head">
               <label class="field-label" for="compose-title">标题</label>
@@ -418,6 +441,15 @@
             </div>
             <div class="compose-images-list" id="compose-images-list" data-testid="compose-images-list"></div>
             <div class="field-error" id="compose-images-error" data-testid="compose-images-error" role="alert" hidden></div>
+          </div>
+
+          <div class="field compose-thread-section" id="compose-thread-section" data-testid="compose-thread-section">
+            <div class="field-head">
+              <label class="field-label" for="compose-thread-select">串联为长线程（可选）</label>
+            </div>
+            <select class="field-input compose-thread-select" id="compose-thread-select" data-testid="compose-thread-select">
+              <option value="">独立笔记（不串联）</option>
+            </select>
           </div>
 
           <div class="form-error" data-testid="compose-error" id="compose-error" role="alert" hidden></div>

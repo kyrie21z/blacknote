@@ -43,7 +43,7 @@ const state = {
   user: null,
   notes: [],
   total: 0,
-  sort: 'latest',
+  sort: 'for_you',
   feed: 'discover',
   followingCount: null,
   pagination: createPaginationState(),
@@ -67,6 +67,14 @@ const state = {
   recommendedTags: [...RECOMMENDED_FALLBACK],
   tags: [],
   pendingCompose: false,
+  pendingQuoteNote: null,
+  pendingContinueFromNote: null,
+  composeQuoteNote: null,
+  composeThreadValue: '',
+  composeThreadFallbackLabel: '',
+  composeUserThreads: [],
+  composeRecentNotes: [],
+  composeThreadsSeq: 0,
   activeModal: null,
   detailNote: null,
   detailSourceNoteId: null,
@@ -747,11 +755,13 @@ function renderSortTabs() {
   const discoverBtn = els.feedDiscoverBtn || $('feed-discover-btn');
   const followingBtn = els.feedFollowingBtn || $('feed-following-btn');
   const bookmarksBtn = $('view-bookmarks-btn');
+  const forYou = $('sort-for-you');
   const latest = $('sort-latest');
   const popular = $('sort-popular');
   const inDiscover = state.feed === 'discover';
   const inFollowing = state.feed === 'following';
   const inBookmarks = state.feed === 'bookmarks';
+  const isForYou = !inBookmarks && state.sort === 'for_you';
   const isLatest = !inBookmarks && state.sort === 'latest';
   const isPopular = !inBookmarks && state.sort === 'popular';
 
@@ -767,12 +777,19 @@ function renderSortTabs() {
     bookmarksBtn.classList.toggle('is-active', inBookmarks);
     bookmarksBtn.setAttribute('aria-pressed', String(inBookmarks));
   }
+  if (forYou) {
+    forYou.classList.toggle('is-active', isForYou);
+    forYou.classList.toggle('active', isForYou);
+    forYou.setAttribute('aria-pressed', String(isForYou));
+  }
   if (latest) {
     latest.classList.toggle('is-active', isLatest);
+    latest.classList.toggle('active', isLatest);
     latest.setAttribute('aria-pressed', String(isLatest));
   }
   if (popular) {
     popular.classList.toggle('is-active', isPopular);
+    popular.classList.toggle('active', isPopular);
     popular.setAttribute('aria-pressed', String(isPopular));
   }
 }
@@ -801,6 +818,7 @@ function setSort(sort) {
   if (state.sort === sort) return;
   state.sort = sort;
   renderSortTabs();
+  syncAllTabIndicators();
   loadNotes();
 }
 
@@ -1086,10 +1104,12 @@ function updateFeedMetaText() {
     if (!state.authenticated) {
       els.feedMeta.textContent = '关注动态';
     } else {
-      els.feedMeta.textContent = `${state.total} 篇关注动态 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+      const sortLabel = state.sort === 'for_you' ? '为你推荐' : (state.sort === 'popular' ? '热门' : '最新');
+      els.feedMeta.textContent = `${state.total} 篇关注动态 · ${sortLabel}`;
     }
   } else {
-    els.feedMeta.textContent = `${state.total} 篇笔记 · ${state.sort === 'latest' ? '最新' : '热门'}`;
+    const sortLabel = state.sort === 'for_you' ? '为你推荐' : (state.sort === 'popular' ? '热门' : '最新');
+    els.feedMeta.textContent = `${state.total} 篇笔记 · ${sortLabel}`;
   }
 }
 
@@ -1400,6 +1420,32 @@ function renderEmptyState() {
   );
 }
 
+function renderQuotedNoteCard(quotedNote) {
+  if (!quotedNote || typeof quotedNote !== 'object') return '';
+  if (quotedNote.deleted) {
+    const tombstone = safeText(quotedNote.tombstoneText || '原笔记已被作者删除');
+    return (
+      '<div class="quoted-note-card is-tombstone" data-testid="quoted-note-tombstone" aria-disabled="true">' +
+      '<span class="quoted-note-header"><span class="quoted-note-kicker">引用</span></span>' +
+      `<p class="quoted-note-tombstone-text">${tombstone}</p>` +
+      '</div>'
+    );
+  }
+  const qAuthor = safeText(quotedNote.authorUsername || '');
+  const qTitle = safeText(quotedNote.title || '');
+  const qSummary = safeText(extractPlainSummary(quotedNote.summary || quotedNote.content || ''));
+  return (
+    `<button type="button" class="quoted-note-card" data-testid="quoted-note-card" data-quoted-note-id="${escapeAttr(quotedNote.id)}" aria-label="查看引用笔记：${escapeAttr(quotedNote.title || '')}">` +
+    '<span class="quoted-note-header">' +
+    '<span class="quoted-note-kicker">引用</span>' +
+    (qAuthor ? `<span class="quoted-note-author">@${qAuthor}</span>` : '') +
+    '</span>' +
+    `<span class="quoted-note-title">${qTitle}</span>` +
+    (qSummary ? `<span class="quoted-note-summary">${qSummary}</span>` : '') +
+    '</button>'
+  );
+}
+
 function renderCard(note) {
   const rawTags = Array.isArray(note.tags) ? note.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
   const orderedTags = rawTags.slice();
@@ -1417,6 +1463,21 @@ function renderCard(note) {
     const active = state.activeTag && tag.toLowerCase() === activeLower;
     return `<span class="note-tag${active ? ' is-active' : ''}"${active ? ' aria-pressed="true"' : ''}>${safeText(tag)}</span>`;
   }).join('') + (extraCount > 0 ? `<span class="note-tag-more">+${extraCount}</span>` : '');
+
+  const recommendReasonRaw = String(note.recommendReason || note.recommend_reason || '').trim();
+  const showRecommend = state.sort === 'for_you' && state.feed !== 'bookmarks' && Boolean(recommendReasonRaw);
+  const threadCount = Math.max(0, Number(note.threadCount) || 0);
+  const metaBadges = [];
+  if (showRecommend) {
+    metaBadges.push(`<span class="note-meta-pill note-recommend-badge" data-testid="recommend-reason">${safeText(recommendReasonRaw)}</span>`);
+  }
+  if (threadCount > 1) {
+    metaBadges.push(`<span class="note-meta-pill note-thread-badge" data-testid="thread-badge">Thread · ${threadCount} 篇</span>`);
+  }
+  const metaBadgesHtml = metaBadges.length > 0
+    ? `<div class="note-card-meta-badges">${metaBadges.join('')}</div>`
+    : '';
+  const quotedHtml = note.quotedNote ? renderQuotedNoteCard(note.quotedNote) : '';
 
   const images = normalizeNoteImages(note);
   const hasImages = images.length > 0;
@@ -1465,7 +1526,9 @@ function renderCard(note) {
     `<article class="note-card${hasImages ? ' has-image' : ' is-text-only'}" data-testid="note-card" data-note-id="${escapeAttr(note.id)}" tabindex="0" aria-label="查看笔记：${escapeAttr(note.title)}">` +
     coverHtml +
     '<div class="note-card-body">' +
+    metaBadgesHtml +
     titleHtml +
+    quotedHtml +
     `<div class="note-card-tags">${tagsHtml}</div>` +
     '<div class="note-card-footer">' +
     '<div class="card-byline">' +
@@ -1984,6 +2047,10 @@ function syncTabIndicator(containerEl, activeSelector) {
 function syncAllTabIndicators() {
   const feedTabs = $('feed-tabs');
   if (feedTabs) syncTabIndicator(feedTabs, '.feed-tab.is-active');
+  const sortTabs = els.sortTabs || $('sort-tabs');
+  if (sortTabs && !sortTabs.hidden) {
+    syncTabIndicator(sortTabs, '.sort-tab.is-active');
+  }
   const profileTabs = (typeof document !== 'undefined' && typeof document.querySelector === 'function')
     ? document.querySelector('.profile-tabs')
     : null;
@@ -2011,6 +2078,7 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
     if (modal) modal.hidden = true;
   });
   cleanupDetailFlipStyles();
+  const wasCompose = state.activeModal === 'compose';
   state.activeModal = null;
   syncNotificationEntryExpanded();
   state.detailNote = null;
@@ -2027,6 +2095,8 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   state.commentSubmitting = false;
   state.pendingCompose = false;
   state.pendingDetailNoteId = null;
+  state.pendingQuoteNote = null;
+  state.pendingContinueFromNote = null;
   const wasEditing = state.editingNoteId != null;
   state.editingNoteId = null;
   if (wasEditing) {
@@ -2034,6 +2104,8 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
     clearComposeFormFields();
     setComposeHeading(false);
     setComposeDraftBar('');
+  } else if (wasCompose) {
+    resetComposeRelations();
   }
   hideDeleteConfirm();
   clearDetailToc();
@@ -2828,11 +2900,225 @@ function closeLightbox() {
   }
 }
 
+function renderDetailThreadChain(note) {
+  const el = $('detail-thread-chain');
+  if (!el) return;
+  const items = Array.isArray(note && note.threadNotes) ? note.threadNotes : [];
+  if (items.length <= 1) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const currentId = String(note.id);
+  const rowsHtml = items.map((item, idx) => {
+    const pos = item.threadPosition != null ? Number(item.threadPosition) : (idx + 1);
+    const isCurrent = String(item.id) === currentId;
+    const metaText = isCurrent ? '当前阅读' : formatDate(item.createdAt);
+    return (
+      `<li class="thread-chain-item${isCurrent ? ' is-current' : ''}">` +
+      `<button type="button" class="thread-chain-btn${isCurrent ? ' is-current' : ''}" data-testid="thread-chain-item" data-thread-note-id="${escapeAttr(item.id)}"${isCurrent ? ' aria-current="page"' : ''}>` +
+      `<span class="thread-step-badge">${safeText(pos)}</span>` +
+      `<span class="thread-item-title">${safeText(item.title || '无标题')}</span>` +
+      (metaText ? `<span class="thread-item-meta">${safeText(metaText)}</span>` : '') +
+      '</button>' +
+      '</li>'
+    );
+  }).join('');
+  el.innerHTML =
+    '<div class="thread-chain-head">' +
+    `<span class="thread-chain-kicker">THREAD · ${items.length} 篇串联</span>` +
+    '</div>' +
+    `<ol class="thread-chain-list">${rowsHtml}</ol>`;
+  el.hidden = false;
+}
+
+function renderDetailQuoteCard(note) {
+  const el = $('detail-quote-card');
+  if (!el) return;
+  if (!note || !note.quotedNote) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = renderQuotedNoteCard(note.quotedNote);
+  el.hidden = false;
+}
+
+function buildLinkGraphSvg(linkGraph) {
+  if (!linkGraph || !linkGraph.hasLinks || !Array.isArray(linkGraph.nodes) || linkGraph.nodes.length === 0) {
+    return '';
+  }
+  const width = Math.max(200, Number(linkGraph.width) || 560);
+  const height = Math.max(120, Number(linkGraph.height) || 220);
+  const nodes = linkGraph.nodes.map((n) => ({
+    id: n.id,
+    title: String(n.title || n.shortTitle || ''),
+    shortTitle: String(n.shortTitle || n.title || ''),
+    role: String(n.role || 'reference'),
+    x: Number(n.x) || 0,
+    y: Number(n.y) || 0,
+    w: Math.max(40, Number(n.w) || 120),
+    h: Math.max(22, Number(n.h) || 32),
+  }));
+  const nodeMap = new Map();
+  nodes.forEach((n) => { nodeMap.set(String(n.id), n); });
+
+  const edges = Array.isArray(linkGraph.edges) ? linkGraph.edges : [];
+  const edgesHtml = edges.map((edge) => {
+    const from = nodeMap.get(String(edge.fromId));
+    const to = nodeMap.get(String(edge.toId));
+    if (!from || !to) return '';
+    let x1;
+    let y1;
+    let x2;
+    let y2;
+    let d;
+    if (to.x >= from.x + from.w) {
+      x1 = from.x + from.w;
+      y1 = from.y + from.h / 2;
+      x2 = to.x;
+      y2 = to.y + to.h / 2;
+      const dx = Math.max(18, (x2 - x1) * 0.45);
+      d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    } else if (from.x >= to.x + to.w) {
+      x1 = from.x;
+      y1 = from.y + from.h / 2;
+      x2 = to.x + to.w;
+      y2 = to.y + to.h / 2;
+      const dx = Math.max(18, (x1 - x2) * 0.45);
+      d = `M ${x1} ${y1} C ${x1 - dx} ${y1}, ${x2 + dx} ${y2}, ${x2} ${y2}`;
+    } else if (to.y + to.h <= from.y) {
+      x1 = from.x + from.w / 2;
+      y1 = from.y;
+      x2 = to.x + to.w / 2;
+      y2 = to.y + to.h;
+      const dy = Math.max(14, (y1 - y2) * 0.45);
+      d = `M ${x1} ${y1} C ${x1} ${y1 - dy}, ${x2} ${y2 + dy}, ${x2} ${y2}`;
+    } else {
+      x1 = from.x + from.w / 2;
+      y1 = from.y + from.h;
+      x2 = to.x + to.w / 2;
+      y2 = to.y;
+      const dy = Math.max(14, Math.abs(y2 - y1) * 0.45);
+      d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+    }
+    const dir = edge.direction === 'mutual' ? 'mutual' : (edge.direction === 'in' ? 'in' : 'out');
+    const markerAttr = dir === 'mutual' ? '' : ' marker-end="url(#bn-link-arrow)"';
+    return `<path class="link-graph-edge is-${dir}" d="${d}"${markerAttr} />`;
+  }).join('');
+
+  const nodesHtml = nodes.map((node) => {
+    const roleClass = node.role === 'center'
+      ? 'is-center'
+      : (node.role === 'mutual' ? 'is-mutual' : (node.role === 'backlink' ? 'is-backlink' : 'is-reference'));
+    const cx = Math.round((node.x + node.w / 2) * 10) / 10;
+    const cy = Math.round((node.y + node.h / 2) * 10) / 10;
+    const isCenter = node.role === 'center';
+    return (
+      `<g class="link-graph-node ${roleClass}" data-testid="link-graph-node" data-note-id="${escapeAttr(node.id)}"${isCenter ? '' : ' role="button" tabindex="0"'} aria-label="${escapeAttr(node.title)}">` +
+      `<rect x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="2" ry="2" />` +
+      `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central">${safeText(node.shortTitle)}</text>` +
+      '</g>'
+    );
+  }).join('');
+
+  return (
+    '<div class="link-graph-svg-wrap" data-testid="link-graph-svg-wrap">' +
+    `<svg class="link-graph-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="笔记双链关系图">` +
+    '<defs>' +
+    '<marker id="bn-link-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+    '<path d="M 0 1 L 7 4 L 0 7 z" fill="currentColor" />' +
+    '</marker>' +
+    '</defs>' +
+    `<g class="link-graph-edges">${edgesHtml}</g>` +
+    `<g class="link-graph-nodes">${nodesHtml}</g>` +
+    '</svg>' +
+    '</div>'
+  );
+}
+
+function renderDetailLinksSection(note) {
+  const el = $('detail-links-section');
+  if (!el) return;
+  const references = Array.isArray(note && note.references) ? note.references : [];
+  const backlinks = Array.isArray(note && note.backlinks) ? note.backlinks : [];
+  if (references.length === 0 && backlinks.length === 0) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+
+  const renderGroup = (title, items, testId) => {
+    if (items.length === 0) return '';
+    const rows = items.map((item) => (
+      '<li>' +
+      `<button type="button" class="detail-link-item" data-testid="${testId}" data-link-note-id="${escapeAttr(item.id)}">` +
+      `<span class="detail-link-item-title">${safeText(item.title || `笔记 #${item.id}`)}</span>` +
+      (item.authorUsername ? `<span class="detail-link-item-author">@${safeText(item.authorUsername)}</span>` : '') +
+      '</button>' +
+      '</li>'
+    )).join('');
+    return (
+      '<div class="detail-links-group">' +
+      `<h3 class="detail-links-group-title">${title}</h3>` +
+      `<ul class="detail-links-items">${rows}</ul>` +
+      '</div>'
+    );
+  };
+
+  const svgHtml = buildLinkGraphSvg(note.linkGraph);
+  const listsHtml =
+    '<div class="detail-links-lists">' +
+    renderGroup(`正向引用 · References (${references.length})`, references, 'detail-reference-item') +
+    renderGroup(`反向链接 · Backlinks (${backlinks.length})`, backlinks, 'detail-backlink-item') +
+    '</div>';
+
+  el.innerHTML =
+    '<div class="detail-links-header">' +
+    '<span class="detail-links-kicker">LINKS · 双链关系</span>' +
+    '</div>' +
+    svgHtml +
+    listsHtml;
+  el.hidden = false;
+}
+
+async function handleWikiLinkClick(link) {
+  if (!link) return;
+  const ref = String((link.dataset && link.dataset.noteRef) || (typeof link.getAttribute === 'function' ? link.getAttribute('data-note-ref') : '') || '').trim();
+  const kind = String((link.dataset && link.dataset.noteRefKind) || (typeof link.getAttribute === 'function' ? link.getAttribute('data-note-ref-kind') : '') || '').trim().toLowerCase();
+  if (!ref) return;
+  if (kind === 'id') {
+    const numericId = Number(ref);
+    if (Number.isInteger(numericId) && numericId > 0) {
+      openNoteDetail(numericId);
+      return;
+    }
+  }
+  const lower = ref.toLowerCase();
+  const localMatch = state.notes.find((n) => n && String(n.title || '').trim().toLowerCase() === lower);
+  if (localMatch && localMatch.id != null) {
+    openNoteDetail(localMatch.id);
+    return;
+  }
+  try {
+    const resolveKind = kind === 'id' ? 'id' : 'title';
+    const res = await api(`/api/notes/resolve-ref?kind=${encodeURIComponent(resolveKind)}&ref=${encodeURIComponent(ref)}`);
+    if (res && res.ok && res.data && res.data.note && res.data.note.id != null) {
+      openNoteDetail(res.data.note.id);
+      return;
+    }
+  } catch (_) {
+    // Fall through to subtle toast
+  }
+  showBookmarkToast('未找到对应引用笔记');
+}
+
 function renderDetail(note, loading = false) {
   const titleEl = $('detail-title');
   const authorEl = $('detail-author');
   const timeEl = $('detail-time');
   const editedBadgeEl = $('detail-edited-badge');
+  const continueThreadBtn = $('detail-continue-thread-btn');
   const editBtn = $('detail-edit-btn');
   const deleteBtn = $('detail-delete-btn');
   const exportBtn = $('open-export-card-btn');
@@ -2841,6 +3127,8 @@ function renderDetail(note, loading = false) {
   const bodyEl = $('detail-body');
   const likeBtn = $('detail-like-btn');
   const bookmarkBtn = $('detail-bookmark-btn');
+  const quoteBtn = $('detail-quote-btn');
+  const quoteCountEl = $('detail-quote-count');
 
   if (!note) {
     state.detailImages = [];
@@ -2853,9 +3141,18 @@ function renderDetail(note, loading = false) {
     tagsEl.innerHTML = '';
     bodyEl.innerHTML = loading ? '<p class="detail-loading">加载笔记中...</p>' : '<p class="detail-loading">无法加载该笔记</p>';
     if (editedBadgeEl) editedBadgeEl.hidden = true;
+    if (continueThreadBtn) continueThreadBtn.hidden = true;
     if (editBtn) editBtn.hidden = true;
     if (deleteBtn) deleteBtn.hidden = true;
     if (exportBtn) exportBtn.hidden = true;
+    if (quoteCountEl) {
+      quoteCountEl.textContent = '0';
+      quoteCountEl.hidden = true;
+    }
+    if (quoteBtn) quoteBtn.setAttribute('aria-label', '引用转发');
+    renderDetailThreadChain(null);
+    renderDetailQuoteCard(null);
+    renderDetailLinksSection(null);
     hideDeleteConfirm();
     clearDetailToc();
     syncLikeButton(likeBtn, false, 0);
@@ -2880,10 +3177,19 @@ function renderDetail(note, loading = false) {
   if (editedBadgeEl) editedBadgeEl.hidden = !isNoteEdited(note);
   const canEdit = canMutateNote(note, 'canEdit');
   const canDelete = canMutateNote(note, 'canDelete');
+  if (continueThreadBtn) continueThreadBtn.hidden = !canEdit;
   if (editBtn) editBtn.hidden = !canEdit;
   if (deleteBtn) deleteBtn.hidden = !canDelete;
   if (exportBtn) exportBtn.hidden = false;
   if (!canDelete) hideDeleteConfirm();
+  const quoteCount = Math.max(0, Number(note.quoteCount) || 0);
+  if (quoteCountEl) {
+    quoteCountEl.textContent = String(quoteCount);
+    quoteCountEl.hidden = quoteCount <= 0;
+  }
+  if (quoteBtn) {
+    quoteBtn.setAttribute('aria-label', quoteCount > 0 ? `引用转发（已被引用 ${quoteCount} 次）` : '引用转发');
+  }
   readingTimeEl.textContent = getNoteReadingTimeText(note);
   const activeLower = state.activeTag.toLowerCase();
   const detailTags = Array.isArray(note.tags) ? note.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
@@ -2891,12 +3197,19 @@ function renderDetail(note, loading = false) {
     const active = state.activeTag && tag.toLowerCase() === activeLower;
     return `<span class="note-tag${active ? ' is-active' : ''}"${active ? ' aria-pressed="true"' : ''}>${safeText(tag)}</span>`;
   }).join('');
+  renderDetailThreadChain(note);
+  renderDetailQuoteCard(note);
   bodyEl.innerHTML = renderMarkdown(note.content || '');
   enhanceCodeBlocks(bodyEl);
   buildDetailToc(bodyEl);
+  renderDetailLinksSection(note);
   syncLikeButton(likeBtn, note.liked, note.likeCount);
   syncBookmarkButton(bookmarkBtn, note.bookmarked, note.bookmarkCount);
   syncDetailCommentCount(note.commentCount);
+}
+
+function openNoteDetail(id, options = {}) {
+  return openDetail(id, options);
 }
 
 function openDetail(id, options = {}) {
@@ -4665,11 +4978,15 @@ async function submitAuth(event) {
     state.authenticated = true;
     const nextUserId = state.user && state.user.id != null ? String(state.user.id) : null;
     const shouldCompose = state.pendingCompose;
+    const pendingQuote = state.pendingQuoteNote;
+    const pendingContinue = state.pendingContinueFromNote;
     const returnDetailId = state.pendingDetailNoteId;
     const shouldOpenBookmarks = state.pendingBookmarksView;
     const pendingBookmarkId = state.pendingBookmarkNoteId;
     const pendingFollowId = state.pendingFollowUserId;
     state.pendingCompose = false;
+    state.pendingQuoteNote = null;
+    state.pendingContinueFromNote = null;
     state.pendingDetailNoteId = null;
     state.pendingBookmarksView = false;
     state.pendingBookmarkNoteId = null;
@@ -4698,7 +5015,9 @@ async function submitAuth(event) {
       await switchToBookmarksView();
     } else {
       await loadNotes();
-      if (shouldCompose) openComposeModal();
+      if (pendingQuote) openComposeModal({ quoteNote: pendingQuote });
+      else if (pendingContinue) openComposeModal({ continueFromNote: pendingContinue });
+      else if (shouldCompose) openComposeModal();
       else if (returnDetailId) openDetail(returnDetailId);
       if (pendingBookmarkId) await openBookmarkModal(pendingBookmarkId);
       if (pendingFollowId) await openProfileModal(pendingFollowId);
@@ -5045,6 +5364,89 @@ function removeComposeImage(index) {
   renderComposeImages();
 }
 
+function renderComposeQuotePreview() {
+  const previewEl = $('compose-quote-preview');
+  const textEl = $('compose-quote-preview-text');
+  if (!previewEl) return;
+  if (state.editingNoteId != null || !state.composeQuoteNote || state.composeQuoteNote.id == null) {
+    previewEl.hidden = true;
+    if (textEl) textEl.textContent = '';
+    return;
+  }
+  const author = state.composeQuoteNote.authorUsername ? `@${state.composeQuoteNote.authorUsername} · ` : '';
+  const title = state.composeQuoteNote.title || `笔记 #${state.composeQuoteNote.id}`;
+  if (textEl) textEl.textContent = `${author}${title}`;
+  previewEl.hidden = false;
+}
+
+function renderComposeThreadSelect() {
+  const section = $('compose-thread-section');
+  const select = $('compose-thread-select');
+  const isEditing = state.editingNoteId != null;
+  if (section) section.hidden = isEditing;
+  if (!select) return;
+
+  const currentVal = isEditing ? '' : String(state.composeThreadValue || '');
+  const parts = ['<option value="">独立笔记（不串联）</option>'];
+  const knownValues = new Set(['']);
+
+  if (Array.isArray(state.composeUserThreads) && state.composeUserThreads.length > 0) {
+    const threadOpts = state.composeUserThreads.map((t) => {
+      const val = `thread:${t.threadId}`;
+      knownValues.add(val);
+      const count = Math.max(1, Number(t.count) || 1);
+      const label = `${t.rootTitle || `Thread #${t.threadId}`}（${count} 篇）`;
+      return `<option value="${escapeAttr(val)}">${safeText(label)}</option>`;
+    }).join('');
+    parts.push(`<optgroup label="已有长线程">${threadOpts}</optgroup>`);
+  }
+
+  if (Array.isArray(state.composeRecentNotes) && state.composeRecentNotes.length > 0) {
+    const noteOpts = state.composeRecentNotes.map((n) => {
+      const val = `note:${n.id}`;
+      knownValues.add(val);
+      const label = n.title || `笔记 #${n.id}`;
+      return `<option value="${escapeAttr(val)}">${safeText(label)}</option>`;
+    }).join('');
+    parts.push(`<optgroup label="续写最近笔记">${noteOpts}</optgroup>`);
+  }
+
+  if (currentVal && !knownValues.has(currentVal)) {
+    const fallbackText = state.composeThreadFallbackLabel || `续写目标 (${currentVal})`;
+    parts.push(`<option value="${escapeAttr(currentVal)}">${safeText(fallbackText)}</option>`);
+  }
+
+  select.innerHTML = parts.join('');
+  select.value = currentVal;
+}
+
+function resetComposeRelations() {
+  state.composeQuoteNote = null;
+  state.composeThreadValue = '';
+  state.composeThreadFallbackLabel = '';
+  renderComposeQuotePreview();
+  renderComposeThreadSelect();
+}
+
+async function loadComposeThreads(preferredValue = '') {
+  if (!state.authenticated || state.editingNoteId != null) return;
+  const seq = ++state.composeThreadsSeq;
+  let result;
+  try {
+    result = await api('/api/users/me/threads');
+  } catch (_) {
+    return;
+  }
+  if (seq !== state.composeThreadsSeq || state.editingNoteId != null) return;
+  if (!result || !result.ok || !result.data) return;
+  state.composeUserThreads = Array.isArray(result.data.threads) ? result.data.threads : [];
+  state.composeRecentNotes = Array.isArray(result.data.recentNotes) ? result.data.recentNotes : [];
+  if (preferredValue && !state.composeThreadValue) {
+    state.composeThreadValue = preferredValue;
+  }
+  renderComposeThreadSelect();
+}
+
 function clearComposeFormFields() {
   const titleEl = $('compose-title');
   const contentEl = $('compose-content');
@@ -5061,6 +5463,7 @@ function clearComposeFormFields() {
   state.composeTags = [];
   state.composeImages = [];
   state.composeUploading = false;
+  resetComposeRelations();
   setComposeImagesError('');
   setComposeErrors({});
   setComposeFormError('');
@@ -5102,6 +5505,7 @@ function openEditModal(note) {
   state.editUploadedImageIds = new Set();
   state.composeImages = normalizeNoteImages(note);
   state.composeUploading = false;
+  resetComposeRelations();
   setComposeImagesError('');
   setComposeHeading(true);
   setComposeDraftBar('');
@@ -5135,8 +5539,30 @@ function openEditModal(note) {
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
-function openComposeModal() {
+function openComposeModal(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   if (!state.authenticated || !state.user) {
+    if (opts.quoteNote && opts.quoteNote.id != null) {
+      state.pendingQuoteNote = {
+        id: Number(opts.quoteNote.id),
+        title: opts.quoteNote.title || '',
+        authorUsername: opts.quoteNote.authorUsername || '',
+      };
+      state.pendingCompose = false;
+      state.pendingContinueFromNote = null;
+      openAuthModal('请先登录后再引用转发笔记');
+      return;
+    }
+    if (opts.continueFromNote && opts.continueFromNote.id != null) {
+      state.pendingContinueFromNote = {
+        id: Number(opts.continueFromNote.id),
+        title: opts.continueFromNote.title || '',
+      };
+      state.pendingCompose = false;
+      state.pendingQuoteNote = null;
+      openAuthModal('请先登录后再续写 Thread');
+      return;
+    }
     state.pendingCompose = true;
     openAuthModal('请先登录后再发布笔记');
     return;
@@ -5144,6 +5570,22 @@ function openComposeModal() {
   state.editingNoteId = null;
   state.editUploadedImageIds = new Set();
   state.composeUploading = false;
+  state.composeQuoteNote = (opts.quoteNote && opts.quoteNote.id != null)
+    ? {
+        id: Number(opts.quoteNote.id),
+        title: opts.quoteNote.title || '',
+        authorUsername: opts.quoteNote.authorUsername || '',
+      }
+    : null;
+  if (opts.continueFromNote && opts.continueFromNote.id != null) {
+    state.composeThreadValue = `note:${opts.continueFromNote.id}`;
+    state.composeThreadFallbackLabel = opts.continueFromNote.title
+      ? `续写：${opts.continueFromNote.title}`
+      : `续写笔记 #${opts.continueFromNote.id}`;
+  } else {
+    state.composeThreadValue = '';
+    state.composeThreadFallbackLabel = '';
+  }
   setComposeImagesError('');
   setComposeHeading(false);
   const authorEl = $('compose-author');
@@ -5197,11 +5639,14 @@ function openComposeModal() {
     setComposeDraftBar('');
   }
 
+  renderComposeQuotePreview();
+  renderComposeThreadSelect();
   renderRecommendedTags();
   renderComposeTags();
   renderComposeImages();
   updateDraftBadge();
   openModal('compose');
+  loadComposeThreads(state.composeThreadValue);
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
@@ -5232,9 +5677,24 @@ async function submitCompose(event) {
     const endpoint = isEdit
       ? `/api/notes/${encodeURIComponent(targetNoteId)}`
       : '/api/notes';
+    const payload = { title, content, tags, imageIds };
+    if (!isEdit) {
+      if (state.composeQuoteNote && state.composeQuoteNote.id != null) {
+        payload.quoteOfNoteId = Number(state.composeQuoteNote.id);
+      }
+      const threadSelectEl = $('compose-thread-select');
+      const selectedThreadVal = threadSelectEl ? String(threadSelectEl.value || '') : String(state.composeThreadValue || '');
+      if (selectedThreadVal.startsWith('thread:')) {
+        const tid = Number(selectedThreadVal.slice('thread:'.length));
+        if (Number.isInteger(tid) && tid > 0) payload.threadId = tid;
+      } else if (selectedThreadVal.startsWith('note:')) {
+        const nid = Number(selectedThreadVal.slice('note:'.length));
+        if (Number.isInteger(nid) && nid > 0) payload.continueFromNoteId = nid;
+      }
+    }
     const result = await api(endpoint, {
       method: isEdit ? 'PUT' : 'POST',
-      body: JSON.stringify({ title, content, tags, imageIds }),
+      body: JSON.stringify(payload),
     });
     if (!result.ok) {
       const serverErrors = (result.data && result.data.errors && typeof result.data.errors === 'object')
@@ -6581,8 +7041,12 @@ function bindStaticListeners() {
   if (feedDiscoverBtn) feedDiscoverBtn.addEventListener('click', switchToFeedView);
   const feedFollowingBtn = els.feedFollowingBtn || $('feed-following-btn');
   if (feedFollowingBtn) feedFollowingBtn.addEventListener('click', switchToFollowingView);
-  $('sort-latest').addEventListener('click', () => setSort('latest'));
-  $('sort-popular').addEventListener('click', () => setSort('popular'));
+  const sortForYouBtn = $('sort-for-you');
+  if (sortForYouBtn) sortForYouBtn.addEventListener('click', () => setSort('for_you'));
+  const sortLatestBtn = $('sort-latest');
+  if (sortLatestBtn) sortLatestBtn.addEventListener('click', () => setSort('latest'));
+  const sortPopularBtn = $('sort-popular');
+  if (sortPopularBtn) sortPopularBtn.addEventListener('click', () => setSort('popular'));
   const viewBookmarksBtn = $('view-bookmarks-btn');
   if (viewBookmarksBtn) {
     viewBookmarksBtn.addEventListener('click', switchToBookmarksView);
@@ -6641,6 +7105,16 @@ function bindStaticListeners() {
   });
 
   els.notesGrid.addEventListener('click', (e) => {
+    const quotedCard = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('.quoted-note-card')
+      : null;
+    if (quotedCard) {
+      e.stopPropagation();
+      if (quotedCard.classList && quotedCard.classList.contains('is-tombstone')) return;
+      const quotedId = quotedCard.dataset && quotedCard.dataset.quotedNoteId;
+      if (quotedId) openNoteDetail(quotedId);
+      return;
+    }
     const authorBtn = e.target.closest('.card-author-btn');
     if (authorBtn) {
       e.stopPropagation();
@@ -6680,7 +7154,7 @@ function bindStaticListeners() {
   });
   els.notesGrid.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (e.target.closest('.card-author-btn') || e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
+    if (e.target.closest('.quoted-note-card') || e.target.closest('.card-author-btn') || e.target.closest('.like-btn') || e.target.closest('.bookmark-btn') || e.target.closest('.bookmark-folder-trigger')) return;
     const card = e.target.closest('[data-testid="note-card"]');
     if (card && e.target === card) {
       e.preventDefault();
@@ -6851,6 +7325,12 @@ function bindStaticListeners() {
       }
     });
   }
+  const detailContinueThreadBtn = $('detail-continue-thread-btn');
+  if (detailContinueThreadBtn) {
+    detailContinueThreadBtn.addEventListener('click', () => {
+      if (state.detailNote) openComposeModal({ continueFromNote: state.detailNote });
+    });
+  }
   const detailEditBtn = $('detail-edit-btn');
   if (detailEditBtn) {
     detailEditBtn.addEventListener('click', () => {
@@ -6869,6 +7349,79 @@ function bindStaticListeners() {
   if (detailDeleteConfirmBtn) {
     detailDeleteConfirmBtn.addEventListener('click', confirmDeleteNote);
   }
+  const detailThreadChainEl = $('detail-thread-chain');
+  if (detailThreadChainEl) {
+    detailThreadChainEl.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.thread-chain-btn')
+        : null;
+      if (!btn) return;
+      const targetId = btn.dataset && btn.dataset.threadNoteId;
+      if (!targetId) return;
+      if (state.detailNote && String(state.detailNote.id) === String(targetId)) return;
+      openNoteDetail(targetId);
+    });
+  }
+  const detailQuoteCardEl = $('detail-quote-card');
+  if (detailQuoteCardEl) {
+    detailQuoteCardEl.addEventListener('click', (e) => {
+      const qCard = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.quoted-note-card')
+        : null;
+      if (!qCard || (qCard.classList && qCard.classList.contains('is-tombstone'))) return;
+      const targetId = qCard.dataset && qCard.dataset.quotedNoteId;
+      if (targetId) openNoteDetail(targetId);
+    });
+  }
+  const detailBodyEl = $('detail-body');
+  if (detailBodyEl) {
+    detailBodyEl.addEventListener('click', (e) => {
+      const wikiLink = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('a.wiki-link')
+        : null;
+      if (!wikiLink) return;
+      e.preventDefault();
+      handleWikiLinkClick(wikiLink);
+    });
+  }
+  const detailLinksSectionEl = $('detail-links-section');
+  if (detailLinksSectionEl) {
+    detailLinksSectionEl.addEventListener('click', (e) => {
+      const itemBtn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.detail-link-item')
+        : null;
+      if (itemBtn) {
+        const targetId = itemBtn.dataset && itemBtn.dataset.linkNoteId;
+        if (targetId && (!state.detailNote || String(state.detailNote.id) !== String(targetId))) {
+          openNoteDetail(targetId);
+        }
+        return;
+      }
+      const graphNode = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.link-graph-node')
+        : null;
+      if (graphNode && !(graphNode.classList && graphNode.classList.contains('is-center'))) {
+        const targetId = (graphNode.dataset && graphNode.dataset.noteId)
+          || (typeof graphNode.getAttribute === 'function' ? graphNode.getAttribute('data-note-id') : '');
+        if (targetId && (!state.detailNote || String(state.detailNote.id) !== String(targetId))) {
+          openNoteDetail(targetId);
+        }
+      }
+    });
+    detailLinksSectionEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const graphNode = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('.link-graph-node')
+        : null;
+      if (!graphNode || (graphNode.classList && graphNode.classList.contains('is-center'))) return;
+      const targetId = (graphNode.dataset && graphNode.dataset.noteId)
+        || (typeof graphNode.getAttribute === 'function' ? graphNode.getAttribute('data-note-id') : '');
+      if (targetId && (!state.detailNote || String(state.detailNote.id) !== String(targetId))) {
+        e.preventDefault();
+        openNoteDetail(targetId);
+      }
+    });
+  }
   $('detail-like-btn').addEventListener('click', () => {
     if (state.detailNote) toggleLike(state.detailNote.id);
   });
@@ -6882,6 +7435,41 @@ function bindStaticListeners() {
   if (detailBookmarkFolderBtn) {
     detailBookmarkFolderBtn.addEventListener('click', () => {
       if (state.detailNote) openBookmarkModal(state.detailNote.id);
+    });
+  }
+  const detailQuoteBtn = $('detail-quote-btn');
+  if (detailQuoteBtn) {
+    detailQuoteBtn.addEventListener('click', () => {
+      if (!state.detailNote) return;
+      if (!state.authenticated || !state.user) {
+        state.pendingCompose = false;
+        state.pendingDetailNoteId = null;
+        state.pendingBookmarksView = false;
+        state.pendingBookmarkNoteId = null;
+        state.pendingFollowUserId = null;
+        state.pendingContinueFromNote = null;
+        state.pendingQuoteNote = {
+          id: Number(state.detailNote.id),
+          title: state.detailNote.title || '',
+          authorUsername: state.detailNote.authorUsername || '',
+        };
+        openAuthModal('请先登录后再引用转发笔记');
+        return;
+      }
+      openComposeModal({ quoteNote: state.detailNote });
+    });
+  }
+  const composeQuoteClearBtn = $('compose-quote-clear-btn');
+  if (composeQuoteClearBtn) {
+    composeQuoteClearBtn.addEventListener('click', () => {
+      state.composeQuoteNote = null;
+      renderComposeQuotePreview();
+    });
+  }
+  const composeThreadSelect = $('compose-thread-select');
+  if (composeThreadSelect) {
+    composeThreadSelect.addEventListener('change', () => {
+      state.composeThreadValue = String(composeThreadSelect.value || '');
     });
   }
 

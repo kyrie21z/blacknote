@@ -349,7 +349,7 @@ function assertAllTagChipActive(doc) {
   assert.equal(allChip.getAttribute('aria-pressed'), 'true', 'tag-chip-all must have aria-pressed="true"');
 }
 
-function assertCleanNotesRequest(urlString, expectedSort = 'latest') {
+function assertCleanNotesRequest(urlString, expectedSort = 'for_you') {
   const url = new URL(urlString, 'http://localhost');
   assert.equal(url.pathname, '/api/notes');
   assert.equal(url.searchParams.get('sort'), expectedSort);

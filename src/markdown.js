@@ -1,10 +1,12 @@
 // Pure ES module: no Node-only imports so it can be served directly to the browser.
 
 const SAFE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
+const WIKI_ID_RE = /^(?:note[-:]?|#)?(\d+)$/i;
+const DIGITS_ONLY_RE = /^\d+$/;
 const ESC_TEST_RE = /[&<>"']/;
 const ESC_ALL_RE = /[&<>"']/g;
 const INLINE_OR_ESC_G_RE = /[`[*~_&<>"']/g;
-const PLAIN_INLINE_G_RE = /[`*~_]|\]\(/g;
+const PLAIN_INLINE_G_RE = /[`*~_]|\]\(|\[\[/g;
 
 function escapeHtmlRange(str, start, end) {
   if (start >= end) return '';
@@ -47,6 +49,70 @@ function indexOfRunBounded(str, code, runLen, from, end) {
     i += 1;
   }
   return -1;
+}
+
+function safeEncodeUriComponent(str) {
+  try {
+    return encodeURIComponent(str);
+  } catch {
+    return encodeURIComponent(str.replace(/[\uD800-\uDFFF]/g, ''));
+  }
+}
+
+function countPrecedingBackslashes(str, idx, minIndex) {
+  let count = 0;
+  let pos = idx - 1;
+  while (pos >= minIndex && str.charCodeAt(pos) === 92) {
+    count += 1;
+    pos -= 1;
+  }
+  return count;
+}
+
+function parseWikiLinkAt(source, startPos, end) {
+  let closePos = -1;
+  for (let k = startPos + 2; k < end; k += 1) {
+    const c = source.charCodeAt(k);
+    if (c === 10 || c === 13 || c === 91) return null;
+    if (c === 93 && k + 1 < end && source.charCodeAt(k + 1) === 93) {
+      closePos = k;
+      break;
+    }
+  }
+  if (closePos === -1) return null;
+
+  const inner = source.slice(startPos + 2, closePos).trim();
+  if (inner.length < 1 || inner.length > 120) return null;
+
+  const pipeIdx = inner.indexOf('|');
+  const rawTarget = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim();
+  const displayLabel = pipeIdx === -1 ? '' : inner.slice(pipeIdx + 1).trim();
+  if (rawTarget.length === 0) return null;
+
+  const idMatch = WIKI_ID_RE.exec(rawTarget);
+  if (idMatch) {
+    const idNum = Number.parseInt(idMatch[1], 10);
+    if (Number.isSafeInteger(idNum) && idNum > 0) {
+      const refValue = String(idNum);
+      return {
+        endPos: closePos + 2,
+        kind: 'id',
+        refValue,
+        rawTarget,
+        label: displayLabel || (DIGITS_ONLY_RE.test(rawTarget) ? '#' + rawTarget : rawTarget),
+        safeHref: refValue,
+      };
+    }
+  }
+
+  return {
+    endPos: closePos + 2,
+    kind: 'title',
+    refValue: rawTarget,
+    rawTarget,
+    label: displayLabel || rawTarget,
+    safeHref: safeEncodeUriComponent(rawTarget),
+  };
 }
 
 function renderInline(source, start = 0, end = source.length) {
@@ -113,67 +179,99 @@ function renderInline(source, start = 0, end = source.length) {
         }
       }
     } else if (ch === 91) {
-      // Link: \[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)
-      const closeBracket = source.indexOf(']', i + 1);
-      if (
-        closeBracket > i + 1 &&
-        closeBracket + 1 < end &&
-        source.charCodeAt(closeBracket + 1) === 40
-      ) {
-        const urlStart = closeBracket + 2;
-        let urlEnd = source.indexOf(')', urlStart);
-        if (urlEnd !== -1 && urlEnd < end) {
-          const openParen = source.indexOf('(', urlStart);
-          if (openParen !== -1 && openParen < urlEnd) {
-            // Balance one level of nested parens.
-            let p = openParen;
-            urlEnd = -1;
-            while (p < end) {
-              const uc = source.charCodeAt(p);
-              if (uc === 10) break;
-              if (uc === 41) {
-                urlEnd = p;
-                break;
-              }
-              if (uc === 40) {
-                let inner = p + 1;
-                let closed = false;
-                while (inner < end) {
-                  const ic = source.charCodeAt(inner);
-                  if (ic === 10 || ic === 40) break;
-                  if (ic === 41) {
-                    closed = true;
-                    break;
-                  }
-                  inner += 1;
-                }
-                if (!closed) break;
-                p = inner + 1;
-                continue;
-              }
-              p += 1;
-            }
-          }
-          if (urlEnd !== -1 && urlEnd < end) {
-            let us = urlStart;
-            let ue = urlEnd;
-            while (us < ue && isWsChar(source.charCodeAt(us))) us += 1;
-            while (ue > us && isWsChar(source.charCodeAt(ue - 1))) ue -= 1;
-            const url = source.slice(us, ue);
+      let handledWiki = false;
+      if (i + 1 < end && source.charCodeAt(i + 1) === 91) {
+        if (i > start && (countPrecedingBackslashes(source, i, start) & 1) === 1) {
+          if (plainStart < i - 1) out += source.slice(plainStart, i - 1);
+          out += '[[';
+          plainStart = i + 2;
+          INLINE_OR_ESC_G_RE.lastIndex = plainStart;
+          handledWiki = true;
+        } else {
+          const wiki = parseWikiLinkAt(source, i, end);
+          if (wiki !== null) {
             if (plainStart < i) out += source.slice(plainStart, i);
-            if (SAFE_URL_RE.test(url)) {
-              out +=
-                '<a href="' +
-                escapeHtml(url) +
-                '" target="_blank" rel="noopener noreferrer">' +
-                renderInline(source, i + 1, closeBracket) +
-                '</a>';
-            } else {
-              // Reject javascript:, data:, vbscript:, relative or malformed URLs.
-              out += escapeHtmlRange(source, i + 1, closeBracket);
-            }
-            plainStart = urlEnd + 1;
+            out +=
+              '<a class="wiki-link" href="#note-' +
+              escapeHtml(wiki.safeHref) +
+              '" data-note-ref="' +
+              escapeHtml(wiki.refValue) +
+              '" data-note-ref-kind="' +
+              wiki.kind +
+              '" data-note-raw-ref="' +
+              escapeHtml(wiki.rawTarget) +
+              '">' +
+              escapeHtml(wiki.label) +
+              '</a>';
+            plainStart = wiki.endPos;
             INLINE_OR_ESC_G_RE.lastIndex = plainStart;
+            handledWiki = true;
+          }
+        }
+      }
+      if (!handledWiki) {
+        // Link: \[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)
+        const closeBracket = source.indexOf(']', i + 1);
+        if (
+          closeBracket > i + 1 &&
+          closeBracket + 1 < end &&
+          source.charCodeAt(closeBracket + 1) === 40
+        ) {
+          const urlStart = closeBracket + 2;
+          let urlEnd = source.indexOf(')', urlStart);
+          if (urlEnd !== -1 && urlEnd < end) {
+            const openParen = source.indexOf('(', urlStart);
+            if (openParen !== -1 && openParen < urlEnd) {
+              // Balance one level of nested parens.
+              let p = openParen;
+              urlEnd = -1;
+              while (p < end) {
+                const uc = source.charCodeAt(p);
+                if (uc === 10) break;
+                if (uc === 41) {
+                  urlEnd = p;
+                  break;
+                }
+                if (uc === 40) {
+                  let inner = p + 1;
+                  let closed = false;
+                  while (inner < end) {
+                    const ic = source.charCodeAt(inner);
+                    if (ic === 10 || ic === 40) break;
+                    if (ic === 41) {
+                      closed = true;
+                      break;
+                    }
+                    inner += 1;
+                  }
+                  if (!closed) break;
+                  p = inner + 1;
+                  continue;
+                }
+                p += 1;
+              }
+            }
+            if (urlEnd !== -1 && urlEnd < end) {
+              let us = urlStart;
+              let ue = urlEnd;
+              while (us < ue && isWsChar(source.charCodeAt(us))) us += 1;
+              while (ue > us && isWsChar(source.charCodeAt(ue - 1))) ue -= 1;
+              const url = source.slice(us, ue);
+              if (plainStart < i) out += source.slice(plainStart, i);
+              if (SAFE_URL_RE.test(url)) {
+                out +=
+                  '<a href="' +
+                  escapeHtml(url) +
+                  '" target="_blank" rel="noopener noreferrer">' +
+                  renderInline(source, i + 1, closeBracket) +
+                  '</a>';
+              } else {
+                // Reject javascript:, data:, vbscript:, relative or malformed URLs.
+                out += escapeHtmlRange(source, i + 1, closeBracket);
+              }
+              plainStart = urlEnd + 1;
+              INLINE_OR_ESC_G_RE.lastIndex = plainStart;
+            }
           }
         }
       }
@@ -237,8 +335,8 @@ function isBlankRange(str, start, end) {
   return true;
 }
 
-function findFenceCloseLineStart(source, nextPos, len) {
-  let idx = source.indexOf('```', nextPos);
+function findFenceCloseLineStart(source, nextPos, len, fenceStr = '```') {
+  let idx = source.indexOf(fenceStr, nextPos);
   while (idx !== -1) {
     let lineStart = idx;
     const minStart = idx - 3 > nextPos ? idx - 3 : nextPos;
@@ -264,23 +362,24 @@ function findFenceCloseLineStart(source, nextPos, len) {
       if (ok) return lineStart;
     }
     if (sNl === -1) break;
-    idx = source.indexOf('```', sNl + 1);
+    idx = source.indexOf(fenceStr, sNl + 1);
   }
   return -1;
 }
 
-function parseFenceOpenLang(str, p, lineEnd) {
+function parseFenceOpenLang(str, p, lineEnd, fenceChar = 96) {
   if (
     p + 2 >= lineEnd ||
-    str.charCodeAt(p) !== 96 ||
-    str.charCodeAt(p + 1) !== 96 ||
-    str.charCodeAt(p + 2) !== 96
+    str.charCodeAt(p) !== fenceChar ||
+    str.charCodeAt(p + 1) !== fenceChar ||
+    str.charCodeAt(p + 2) !== fenceChar
   ) {
     return null;
   }
   const restStart = p + 3;
-  const bt = str.indexOf('`', restStart);
-  if (bt !== -1 && bt < lineEnd) return null;
+  const marker = fenceChar === 96 ? '`' : '~';
+  const extra = str.indexOf(marker, restStart);
+  if (extra !== -1 && extra < lineEnd) return null;
   let s = restStart;
   while (s < lineEnd && isWsChar(str.charCodeAt(s))) s += 1;
   if (s >= lineEnd) return '';
@@ -346,14 +445,15 @@ function isBlockStartAt(str, start, end) {
   if (ch === 43) return p + 1 < end && isWsChar(str.charCodeAt(p + 1));
   if (ch === 95) return isHrAt(str, p, end);
   if (ch >= 48 && ch <= 57) return olContentStart(str, p, end) !== -1;
-  if (ch === 96) {
+  if (ch === 96 || ch === 126) {
     if (
       p + 2 < end &&
-      str.charCodeAt(p + 1) === 96 &&
-      str.charCodeAt(p + 2) === 96
+      str.charCodeAt(p + 1) === ch &&
+      str.charCodeAt(p + 2) === ch
     ) {
-      const bt = str.indexOf('`', p + 3);
-      return bt === -1 || bt >= end;
+      const marker = ch === 96 ? '`' : '~';
+      const extra = str.indexOf(marker, p + 3);
+      return extra === -1 || extra >= end;
     }
     return false;
   }
@@ -370,6 +470,7 @@ for (let c = 48; c <= 57; c += 1) BLOCK_OR_WS[c] = 1; // 0-9
 BLOCK_OR_WS[62] = 1; // >
 BLOCK_OR_WS[95] = 1; // _
 BLOCK_OR_WS[96] = 1; // `
+BLOCK_OR_WS[126] = 1; // ~
 
 export function renderMarkdown(markdown) {
   let source = String(markdown ?? '');
@@ -432,10 +533,11 @@ export function renderMarkdown(markdown) {
     const p = firstNonSpaceOffset(source, pos, lineEnd);
     const ch = source.charCodeAt(p);
 
-    if (ch === 96) {
-      const lang = parseFenceOpenLang(source, p, lineEnd);
+    if (ch === 96 || ch === 126) {
+      const lang = parseFenceOpenLang(source, p, lineEnd, ch);
       if (lang !== null) {
-        const closeLineStart = findFenceCloseLineStart(source, nextPos, len);
+        const fenceStr = ch === 96 ? '```' : '~~~';
+        const closeLineStart = findFenceCloseLineStart(source, nextPos, len, fenceStr);
         let codeHtml;
         if (closeLineStart !== -1) {
           codeHtml =
@@ -608,6 +710,8 @@ export function renderMarkdown(markdown) {
 
 const FENCED_BLOCK_RE = /^ {0,3}```[^\n]*\n([\s\S]*?)^ {0,3}```\s*$/gm;
 const UNCLOSED_FENCE_RE = /^ {0,3}```[^\n]*$/gm;
+const FENCED_TILDE_BLOCK_RE = /^ {0,3}~~~[^~\n]*\n([\s\S]*?)^ {0,3}~~~\s*$/gm;
+const UNCLOSED_TILDE_FENCE_RE = /^ {0,3}~~~[^~\n]*$/gm;
 const INLINE_CODE_RE = /(`+)([\s\S]*?)\1/g;
 const LINK_RE = /\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g;
 const PLAIN_QUOTE_RE = /^ {0,3}>\s?/gm;
@@ -704,6 +808,8 @@ function stripPlainLine(line, protectedSegments, sentinel) {
     }
   }
 
+  text = stripWikiLinksPlain(text);
+
   if (text.indexOf('_') !== -1) {
     if (text.indexOf('__') !== -1) {
       text = text.replace(PLAIN_DUNDER_RE, '$1$2');
@@ -777,6 +883,20 @@ function markdownToPlainTextFallback(text, truncateFences) {
     text = text.replace(UNCLOSED_FENCE_RE, ' ');
   }
 
+  if (text.indexOf('~~~') !== -1) {
+    text = text.replace(FENCED_TILDE_BLOCK_RE, (_full, code) => {
+      const lines = code
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const snippet = truncateFences
+        ? lines.slice(0, 2).join(' ').slice(0, 60)
+        : lines.join(' ');
+      return snippet ? ` ${protect(snippet)} ` : ' ';
+    });
+    text = text.replace(UNCLOSED_TILDE_FENCE_RE, ' ');
+  }
+
   if (text.indexOf('`') !== -1) {
     // Protect inline code content before stripping markdown syntax.
     text = text.replace(INLINE_CODE_RE, (_full, _ticks, code) => protect(code));
@@ -787,6 +907,7 @@ function markdownToPlainTextFallback(text, truncateFences) {
   text = text.replace(PLAIN_HR_RE, ' ');
   if (text.indexOf('#') !== -1) text = text.replace(PLAIN_HEADING_RE, '$1');
   text = text.replace(PLAIN_LIST_RE, '');
+  text = stripWikiLinksPlain(text);
   if (text.indexOf('_') !== -1) {
     if (text.indexOf('__') !== -1) text = text.replace(PLAIN_DUNDER_RE, '$1$2');
     text = text.replace(PLAIN_UNDER_RE, '$1$2');
@@ -807,7 +928,35 @@ function isAsciiWordChar(c) {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 }
 
+function stripWikiLinksPlain(text) {
+  if (text.indexOf('[[') === -1) return text;
+  let out = '';
+  let last = 0;
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const idx = text.indexOf('[[', pos);
+    if (idx === -1) break;
+    if (idx > 0 && (countPrecedingBackslashes(text, idx, 0) & 1) === 1) {
+      out += text.slice(last, idx - 1) + '[[';
+      last = idx + 2;
+      pos = last;
+      continue;
+    }
+    const wiki = parseWikiLinkAt(text, idx, len);
+    if (wiki !== null) {
+      out += text.slice(last, idx) + wiki.label;
+      last = wiki.endPos;
+      pos = last;
+    } else {
+      pos = idx + 1;
+    }
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
 function stripInlineMarkdown(text) {
+  text = stripWikiLinksPlain(text);
   if (text.indexOf('](') !== -1) text = text.replace(LINK_RE, '$1');
   const firstU = text.indexOf('_');
   if (firstU !== -1 && text.indexOf('_', firstU + 1) !== -1) {
@@ -996,8 +1145,12 @@ function markdownToPlainText(markdown, truncateFences = false, maxChars = Infini
     let p = firstNonSpaceOffset(source, cStart, cEnd);
     let ch = p < cEnd ? source.charCodeAt(p) : 0;
 
-    if (ch === 96 && p + 2 < cEnd && source.charCodeAt(p + 1) === 96 && source.charCodeAt(p + 2) === 96) {
-      const closeLineStart = findFenceCloseLineStart(source, nextPos, len);
+    if (
+      (ch === 96 && p + 2 < cEnd && source.charCodeAt(p + 1) === 96 && source.charCodeAt(p + 2) === 96) ||
+      (ch === 126 && parseFenceOpenLang(source, p, cEnd, 126) !== null)
+    ) {
+      const fenceStr = ch === 96 ? '```' : '~~~';
+      const closeLineStart = findFenceCloseLineStart(source, nextPos, len, fenceStr);
       if (closeLineStart !== -1) {
         if (plainOut.length > 0) plainPendingSpace = true;
         // Extract code lines from [nextPos, closeLineStart) without allocating trimmed strings.
@@ -2550,23 +2703,24 @@ export function extractTocHeadings(markdown) {
   const lines = source.split('\n');
   const usedIds = new Set();
   const headings = [];
-  let inFence = false;
+  let fenceChar = 0;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const p = firstNonSpaceOffset(line, 0, line.length);
+    const ch = p < line.length ? line.charCodeAt(p) : 0;
     if (
+      (ch === 96 || ch === 126) &&
       p + 2 < line.length &&
-      line.charCodeAt(p) === 96 &&
-      line.charCodeAt(p + 1) === 96 &&
-      line.charCodeAt(p + 2) === 96
+      line.charCodeAt(p + 1) === ch &&
+      line.charCodeAt(p + 2) === ch
     ) {
-      if (!inFence) {
-        if (parseFenceOpenLang(line, p, line.length) !== null) {
-          inFence = true;
+      if (fenceChar === 0) {
+        if (parseFenceOpenLang(line, p, line.length, ch) !== null) {
+          fenceChar = ch;
           continue;
         }
-      } else {
+      } else if (ch === fenceChar) {
         let ok = true;
         for (let k = p + 3; k < line.length; k += 1) {
           if (!isWsChar(line.charCodeAt(k))) {
@@ -2575,12 +2729,12 @@ export function extractTocHeadings(markdown) {
           }
         }
         if (ok) {
-          inFence = false;
+          fenceChar = 0;
           continue;
         }
       }
     }
-    if (inFence) continue;
+    if (fenceChar !== 0) continue;
 
     const match = TOC_HEADING_RE.exec(line);
     if (!match) continue;

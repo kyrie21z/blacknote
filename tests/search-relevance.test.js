@@ -513,17 +513,17 @@ test('7-9. HTTP API integration: controlled 6-note matrix, fallback, wildcards, 
   assert.deepEqual(unknown.body.notes.map((n) => n.id), latest.body.notes.map((n) => n.id));
 });
 
-test('10. HTTP API integration on full 54-note seeded catalog: fallback, bilingual relevance MRR, tag intersection, SQLi & unicode', async (t) => {
+test('10. HTTP API integration on full 64-note seeded catalog: fallback, bilingual relevance MRR, tag intersection, SQLi & unicode', async (t) => {
   const ctx = await withApp(t);
 
-  // Empty & whitespace queries with sort=relevant fall back to latest order over all 54 notes.
+  // Empty & whitespace queries with sort=relevant fall back to latest order over all 64 notes.
   const latest = await ctx.get('/api/notes?sort=latest');
   const emptyRel = await ctx.get('/api/notes?sort=relevant&q=');
   assert.equal(emptyRel.status, 200);
   assert.deepEqual(Object.keys(emptyRel.body).sort(), ['notes', 'q', 'sort', 'tag', 'total']);
   assert.equal(emptyRel.body.sort, 'relevant');
   assert.equal(emptyRel.body.q, '');
-  assert.equal(emptyRel.body.total, 54);
+  assert.equal(emptyRel.body.total, 64);
   assert.equal(emptyRel.body.notes.length, 20);
   assert.deepEqual(
     emptyRel.body.notes.map((n) => n.id),
@@ -572,10 +572,10 @@ test('10. HTTP API integration on full 54-note seeded catalog: fallback, bilingu
   const tagEmpty = await ctx.get(`/api/notes?sort=relevant&tag=Algorithms&q=${encodeURIComponent('epoll')}`);
   assert.deepEqual(tagEmpty.body, { notes: [], total: 0, sort: 'relevant', tag: 'Algorithms', q: 'epoll' });
 
-  // SQLi safety at 54-note scale.
+  // SQLi safety at 64-note scale.
   const sqliDrop = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent("'; DROP TABLE notes; --")}`);
   assert.equal(sqliDrop.status, 200);
-  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 54);
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 64);
 
   // Regex/special tokens & NFC/NFD Unicode search on 54-note catalog.
   const cookie = await createAuthorCookie(ctx, 'catalog_edge_user');
