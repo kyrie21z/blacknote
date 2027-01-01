@@ -2143,8 +2143,220 @@ function syncAllTabIndicators() {
   }
 }
 
+/* ---------- Deep-Link URL & Clipboard Helpers ---------- */
+let copyNoteLinkTimer = null;
+let copyNoteLinkNoteId = null;
+
+function normalizeValidNoteId(noteId) {
+  if (noteId === null || noteId === undefined) return null;
+  const trimmed = String(noteId).trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function parseNoteIdFromSearch(search) {
+  const rawSearch = typeof search === 'string' ? search : '';
+  let hasParam = false;
+  let raw = null;
+  if (typeof URLSearchParams === 'function') {
+    try {
+      const params = new URLSearchParams(rawSearch);
+      if (params.has('note')) {
+        hasParam = true;
+        raw = params.get('note');
+      }
+    } catch (_) {
+      hasParam = false;
+      raw = null;
+    }
+  } else {
+    const query = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
+    if (query) {
+      const pairs = query.split('&');
+      for (let i = 0; i < pairs.length; i += 1) {
+        const pair = pairs[i];
+        if (!pair) continue;
+        const eqIdx = pair.indexOf('=');
+        const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+        let key = rawKey;
+        try {
+          key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+        } catch (_) {
+          key = rawKey;
+        }
+        if (key === 'note') {
+          hasParam = true;
+          const rawVal = eqIdx === -1 ? '' : pair.slice(eqIdx + 1);
+          try {
+            raw = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+          } catch (_) {
+            raw = rawVal;
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (!hasParam) {
+    return { hasParam: false, valid: false, noteId: null, raw: null };
+  }
+  const validId = normalizeValidNoteId(raw);
+  if (validId !== null) {
+    return { hasParam: true, valid: true, noteId: validId, raw };
+  }
+  return { hasParam: true, valid: false, noteId: null, raw };
+}
+
+function buildNoteDeepLinkUrl(noteId, loc) {
+  const id = String(noteId == null ? '' : noteId).trim();
+  const targetLoc = loc || (typeof window !== 'undefined' ? window.location : null);
+  const rawOrigin = targetLoc && typeof targetLoc.origin === 'string' ? targetLoc.origin.trim() : '';
+  const hasValidOrigin = Boolean(rawOrigin && rawOrigin !== 'null');
+  const rawPathname = targetLoc && typeof targetLoc.pathname === 'string' && targetLoc.pathname
+    ? targetLoc.pathname
+    : '/';
+  const normalizedPath = rawPathname.startsWith('/') ? rawPathname : `/${rawPathname}`;
+  if (hasValidOrigin) {
+    return `${rawOrigin}${normalizedPath}?note=${encodeURIComponent(id)}`;
+  }
+  return `${normalizedPath}?note=${encodeURIComponent(id)}`;
+}
+
+function syncUrlNoteParam(noteId) {
+  try {
+    if (typeof window === 'undefined' || !window.location || !window.history) return;
+    if (typeof window.history.replaceState !== 'function') return;
+    if (typeof URLSearchParams !== 'function') return;
+    const loc = window.location;
+    const pathname = typeof loc.pathname === 'string' && loc.pathname ? loc.pathname : '/';
+    const currentSearch = typeof loc.search === 'string' ? loc.search : '';
+    const hash = typeof loc.hash === 'string' ? loc.hash : '';
+    const params = new URLSearchParams(currentSearch);
+    if (noteId === null) {
+      if (!params.has('note')) return;
+      params.delete('note');
+    } else {
+      const validId = normalizeValidNoteId(noteId);
+      if (validId === null) return;
+      params.set('note', String(validId));
+    }
+    const queryStr = params.toString();
+    const nextSearch = queryStr ? `?${queryStr}` : '';
+    const currentUrl = `${pathname}${currentSearch}${hash}`;
+    const nextUrl = `${pathname}${nextSearch}${hash}`;
+    if (nextUrl === currentUrl) return;
+    const historyState = window.history.state !== undefined ? window.history.state : null;
+    window.history.replaceState(historyState, '', nextUrl);
+  } catch (_) {
+    // No-op safely when location/history APIs are unavailable or restricted.
+  }
+}
+
+async function copyTextWithFallback(text) {
+  const value = String(text == null ? '' : text);
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fall through to execCommand fallback.
+    }
+  }
+  if (
+    typeof document === 'undefined' ||
+    !document ||
+    typeof document.createElement !== 'function' ||
+    !document.body ||
+    typeof document.body.appendChild !== 'function'
+  ) {
+    return false;
+  }
+  const textarea = document.createElement('textarea');
+  if (typeof textarea.setAttribute === 'function') {
+    textarea.setAttribute('readonly', '');
+  }
+  textarea.readOnly = true;
+  textarea.value = value;
+  if (textarea.style) {
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+  }
+  let copied = false;
+  try {
+    document.body.appendChild(textarea);
+    if (typeof textarea.select === 'function') {
+      textarea.select();
+    }
+    if (typeof document.execCommand === 'function') {
+      copied = Boolean(document.execCommand('copy'));
+    }
+  } catch (_) {
+    copied = false;
+  } finally {
+    if (typeof textarea.remove === 'function') {
+      textarea.remove();
+    } else if (textarea.parentNode && typeof textarea.parentNode.removeChild === 'function') {
+      textarea.parentNode.removeChild(textarea);
+    }
+  }
+  return copied;
+}
+
+function resetCopyNoteLinkButton({ hide = false } = {}) {
+  if (copyNoteLinkTimer != null) {
+    clearTimeout(copyNoteLinkTimer);
+    copyNoteLinkTimer = null;
+  }
+  copyNoteLinkNoteId = null;
+  const btn = $('copy-note-link-btn');
+  if (!btn) return;
+  btn.textContent = '复制链接';
+  if (btn.classList) btn.classList.remove('is-copied');
+  if (hide) btn.hidden = true;
+}
+
+async function handleCopyNoteLink() {
+  const activeDetailNote = state.detailNote;
+  if (!activeDetailNote || activeDetailNote.id == null) return;
+  const targetId = String(activeDetailNote.id);
+  const btn = $('copy-note-link-btn');
+  const deepLink = buildNoteDeepLinkUrl(activeDetailNote.id);
+  const copied = await copyTextWithFallback(deepLink);
+  if (copied) {
+    const stillSameNote = Boolean(state.detailNote && String(state.detailNote.id) === targetId);
+    if (stillSameNote) {
+      if (btn) {
+        btn.textContent = '已复制';
+        if (btn.classList) btn.classList.add('is-copied');
+      }
+      copyNoteLinkNoteId = targetId;
+      if (copyNoteLinkTimer != null) clearTimeout(copyNoteLinkTimer);
+      copyNoteLinkTimer = setTimeout(() => {
+        copyNoteLinkTimer = null;
+        copyNoteLinkNoteId = null;
+        const currentBtn = $('copy-note-link-btn');
+        if (!currentBtn) return;
+        currentBtn.textContent = '复制链接';
+        if (currentBtn.classList) currentBtn.classList.remove('is-copied');
+      }, 1800);
+    }
+    showBookmarkToast('已复制笔记链接');
+  } else {
+    showBookmarkToast('复制失败，请手动复制地址栏链接');
+  }
+}
+
 /* ---------- Modal Shell ---------- */
 function openModal(name) {
+  const wasDetail = state.activeModal === 'detail';
   detailFlipController.cancel(name === 'detail' ? 'open' : 'idle');
   cleanupDetailFlipStyles();
   ['detail', 'auth', 'compose', 'notifications'].forEach((key) => {
@@ -2152,6 +2364,10 @@ function openModal(name) {
     if (modal) modal.hidden = key !== name;
   });
   state.activeModal = name;
+  if (wasDetail && name !== 'detail') {
+    resetCopyNoteLinkButton({ hide: true });
+    syncUrlNoteParam(null);
+  }
   document.body.classList.add('modal-open');
   syncNotificationEntryExpanded();
 }
@@ -2162,6 +2378,7 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
     if (modal) modal.hidden = true;
   });
   cleanupDetailFlipStyles();
+  const wasDetail = state.activeModal === 'detail';
   const wasCompose = state.activeModal === 'compose';
   state.activeModal = null;
   syncNotificationEntryExpanded();
@@ -2169,6 +2386,10 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   state.detailSourceNoteId = null;
   state.detailImages = [];
   state.detailImageIndex = 0;
+  resetCopyNoteLinkButton({ hide: true });
+  if (wasDetail) {
+    syncUrlNoteParam(null);
+  }
   closeLightbox();
   renderDetailCarousel();
   state.comments = [];
@@ -2390,11 +2611,27 @@ function startDetailCloseTransition(detailModal) {
   return true;
 }
 
+function closeDetail(options = {}) {
+  const detailModal = $('detail-modal');
+  const isDetailOpen = Boolean(state.activeModal === 'detail' || (detailModal && !detailModal.hidden));
+  if (isDetailOpen) {
+    closeModal(options);
+    return;
+  }
+  resetCopyNoteLinkButton({ hide: true });
+  syncUrlNoteParam(null);
+}
+
 function closeModal(options) {
   const isImmediate = Boolean(options && options.immediate === true);
   const detailModal = $('detail-modal');
   const isDetailOpen = state.activeModal === 'detail' && detailModal && !detailModal.hidden;
   const currentPhase = detailFlipController.getState().phase;
+
+  if (isDetailOpen) {
+    resetCopyNoteLinkButton({ hide: true });
+    syncUrlNoteParam(null);
+  }
 
   if (isDetailOpen && !isImmediate && currentPhase !== 'closing' && canAnimateFlip()) {
     if (startDetailCloseTransition(detailModal)) {
@@ -3884,6 +4121,7 @@ function renderDetail(note, loading = false) {
   const continueThreadBtn = $('detail-continue-thread-btn');
   const editBtn = $('detail-edit-btn');
   const deleteBtn = $('detail-delete-btn');
+  const copyLinkBtn = $('copy-note-link-btn');
   const exportBtn = $('open-export-card-btn');
   const readingTimeEl = $('detail-reading-time');
   const tagsEl = $('detail-tags');
@@ -3908,6 +4146,7 @@ function renderDetail(note, loading = false) {
     if (editBtn) editBtn.hidden = true;
     if (deleteBtn) deleteBtn.hidden = true;
     if (exportBtn) exportBtn.hidden = true;
+    resetCopyNoteLinkButton({ hide: true });
     if (quoteCountEl) {
       quoteCountEl.textContent = '0';
       quoteCountEl.hidden = true;
@@ -3946,6 +4185,10 @@ function renderDetail(note, loading = false) {
   if (editBtn) editBtn.hidden = !canEdit;
   if (deleteBtn) deleteBtn.hidden = !canDelete;
   if (exportBtn) exportBtn.hidden = false;
+  if (copyNoteLinkNoteId !== null && copyNoteLinkNoteId !== String(note.id)) {
+    resetCopyNoteLinkButton();
+  }
+  if (copyLinkBtn) copyLinkBtn.hidden = false;
   if (!canDelete) hideDeleteConfirm();
   const quoteCount = Math.max(0, Number(note.quoteCount) || 0);
   if (quoteCountEl) {
@@ -3992,6 +4235,12 @@ function openDetail(id, options = {}) {
       })()
     : null;
 
+  resetCopyNoteLinkButton();
+  const numericId = normalizeValidNoteId(id);
+  if (numericId !== null) {
+    syncUrlNoteParam(numericId);
+  }
+
   state.detailSourceNoteId = sourceEl ? key : null;
   if (sourceEl) {
     lastDetailTriggerEl = sourceEl;
@@ -4029,31 +4278,34 @@ function openDetail(id, options = {}) {
   if (shouldAnimateOpen && detailModal) {
     startDetailOpenTransition(detailModal, firstRect);
   }
-  fetchDetail(key);
+  const detailPromise = fetchDetail(key, options);
   loadComments(key);
+  return detailPromise;
 }
 
-async function fetchDetail(id) {
+async function fetchDetail(id, options = {}) {
   const seq = ++state.detailSeq;
   let result;
   try {
     result = await api(`/api/notes/${encodeURIComponent(id)}`);
   } catch (_) {
-    if (seq === state.detailSeq && state.activeModal === 'detail' && !state.detailNote) {
-      renderDetail(null, false);
-    }
-    return;
+    if (seq !== state.detailSeq || state.activeModal !== 'detail') return false;
+    closeDetail({ immediate: true });
+    showBookmarkToast('未找到该笔记或已被作者删除');
+    return false;
   }
-  if (seq !== state.detailSeq || state.activeModal !== 'detail') return;
-  if (!result.ok || !result.data.note) {
-    if (!state.detailNote) renderDetail(null, false);
-    return;
+  if (seq !== state.detailSeq || state.activeModal !== 'detail') return false;
+  if (!result.ok || !result.data || !result.data.note) {
+    closeDetail({ immediate: true });
+    showBookmarkToast('未找到该笔记或已被作者删除');
+    return false;
   }
   const fresh = result.data.note;
   state.detailNote = fresh;
   const index = state.notes.findIndex((n) => String(n.id) === String(id));
   if (index !== -1) state.notes[index] = { ...state.notes[index], ...fresh };
   renderDetail(fresh, false);
+  return true;
 }
 
 /* ---------- Comments ---------- */
@@ -8181,7 +8433,11 @@ function bindStaticListeners() {
       loadUnreadCount();
     }
   });
-  $('detail-close-btn').addEventListener('click', closeModal);
+  $('detail-close-btn').addEventListener('click', () => closeDetail());
+  const copyNoteLinkBtn = $('copy-note-link-btn');
+  if (copyNoteLinkBtn) {
+    copyNoteLinkBtn.addEventListener('click', handleCopyNoteLink);
+  }
   const openExportCardBtn = $('open-export-card-btn');
   if (openExportCardBtn) {
     openExportCardBtn.addEventListener('click', openExportCardModal);
@@ -10578,6 +10834,18 @@ async function init() {
   updateSearchClear();
   await Promise.all([loadAuth(), loadTags(), loadNotes()]);
   syncAllTabIndicators();
+  const initialSearch = (typeof window !== 'undefined' && window.location && typeof window.location.search === 'string')
+    ? window.location.search
+    : '';
+  const parsedDeepLink = parseNoteIdFromSearch(initialSearch);
+  if (parsedDeepLink.hasParam) {
+    if (parsedDeepLink.valid) {
+      await openDetail(parsedDeepLink.noteId, { fromDeepLink: true });
+    } else {
+      syncUrlNoteParam(null);
+      showBookmarkToast('无效的笔记链接参数');
+    }
+  }
 }
 
 init();
