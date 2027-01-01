@@ -1,81 +1,75 @@
 # BlackNote
 
-[![CI](https://github.com/kyrie21z/blacknote/actions/workflows/ci.yml/badge.svg)](https://github.com/kyrie21z/blacknote/actions/workflows/ci.yml)
+Minimalist monochrome CS & AI technical notes community — built with zero third-party runtime dependencies on Node.js 24 + SQLite FTS5, and engineered end-to-end by [Olympus4SWE](https://github.com/kyrie21z/Olympus4SWE).
 
-**BlackNote** is a minimalist monochrome CS & AI technical notes community built end-to-end by [Olympus4SWE](https://github.com/kyrie21z/Olympus4SWE).
+![BlackNote FLIP Showcase](docs/media/blacknote_flip_highlight.gif)
 
-It combines a strict grayscale editorial reading aesthetic with a zero-dependency Node.js 24 full-stack architecture (`node:http`, `node:sqlite` with FTS5, `node:test`, and vanilla ESM frontend).
+[Watch full 64s 1080p showcase video (`docs/media/blacknote_showcase.mp4`)](docs/media/blacknote_showcase.mp4) · [View 2x Retina poster (`docs/media/blacknote_showcase_poster.png`)](docs/media/blacknote_showcase_poster.png)
 
 ---
 
-## Architecture Highlights
+## Core Capabilities
 
-- **Zero External Dependencies**: Runs directly on Node.js 24 without `npm install` or third-party runtime packages.
-- **Embedded SQLite + FTS5**: Single-file persistence (`data/blacknote.db`) via built-in `node:sqlite` with WAL mode, BM25 full-text search, and automatic schema/seed migrations.
-- **Monochrome Editorial Frontend**: Strict grayscale dual-theme (Light / Dark) design system with FLIP shared-element transitions, keyboard-first navigation, and zero build step.
+| Area | Highlights |
+| --- | --- |
+| **Zero-Dependency Runtime** | Pure Node.js 24 (`node:http`, `node:sqlite`, `node:test`) + Vanilla ESM frontend — no `npm install`, no bundler, single-file SQLite WAL database (`data/blacknote.db`). |
+| **Curated CS & AI Corpus** | 65 realistic CS & AI technical notes with original monochrome architecture visuals (FlashAttention-3, PagedAttention, RoPE, MLA, Compiler Stack) and seeded revision histories. |
+| **Editorial Motion & Responsive UI** | Strict Paper-White / Ink-Black dual themes, 60fps FLIP shared-element card expansion & reverse collapse, multi-image carousel, and zero-overflow `390×844` mobile two-column masonry. |
+| **Three-Stream Discovery & FTS5 DSL** | Multi-signal `For You` feed with MMR author diversity (`For You` / `Latest` / `Popular`), SQLite FTS5 BM25 search, structured DSL (`from:@user`, `tag:CUDA`, `has:image`, `has:code`, `since:`), and live `@user` / `#tag` autocomplete. |
+| **Knowledge Graph & Composition** | Multi-part `Thread` chains, single-level `Quote` notes, and `[[note]]` bidirectional wiki-links with backlinks and deep-links (`/?note=<id>`). |
+| **Realtime Social & Consensus** | Server-Sent Events (`/api/events/stream`) with `Last-Event-ID` lossless replay and `BroadcastChannel` cross-tab sync, 1-on-1 Direct Messages with read receipts, interactive `Poll` voting, and bridging `Community Notes`. |
+| **Offline Technical Rendering & Power Tools** | Pure-local GFM, LaTeX math, Mermaid SVG diagrams, line-numbered code blocks with copy, `Ctrl+K` / `Cmd+K` global command palette, and monochrome PNG knowledge card export. |
+| **F16 · Immersive Zen Mode** | Distraction-free centered reading canvas (`Z` shortcut), sticky top reading progress bar with live percentage, and persistent `Aa` typography preferences (font size & line leading). |
+| **F14 · Version History & Line-Level Diff** | Immutable revision timeline (`v1 → vN`), deterministic LCS line-level `+` / `-` diff viewer (`Compare Previous` / `Compare Current`), and author one-click rollback creating a new revision. |
 
-## Features
+---
 
-- **Technical Notes & Markdown**: GFM tables, safe HTML rendering, code blocks with one-click copy, reading time estimates, floating TOC outline, multi-image upload carousel, and draft/edit/delete workflows.
-- **Knowledge Graph & Composition**: Multi-part Threads, single-level Quote Notes, and `[[note]]` wiki-style bi-directional references with backlinks.
-- **Search & Discovery**:
-  - SQLite FTS5 + BM25 weighted ranking (`Title > Tag > Content`) with CJK & code-symbol hybrid recall.
-  - Structured Search DSL (`from:@user`, `tag:name`, `has:image`, `has:code`, `since:YYYY-MM-DD`, `"exact phrase"`).
-  - Real-time `@user` / `#tag` autocomplete and multi-signal `For You` feed with MMR author diversity.
-- **Community & Realtime**:
-  - Custom bookmark folders, author profiles & follow relationships, nested comments, and in-app notifications.
-  - Server-Sent Events (`/api/events/stream`) realtime push with `Last-Event-ID` lossless replay and `BroadcastChannel` cross-tab sync.
-  - 1-on-1 Direct Messages with read receipts and bidirectional block controls.
-- **Power-User Tools**: Global `Ctrl+K` / `Cmd+K` command palette, monochrome knowledge card export, and keyboard shortcuts.
+## Built End-to-End by Olympus4SWE
+
+BlackNote is the flagship real-world software engineering case study for [Olympus4SWE](https://github.com/kyrie21z/Olympus4SWE) — evolving continuously through standard `Issue → Branch → PR → CI` delivery with zero hand-patched production code.
+
+### Delivery Provenance
+
+| PR | Scope | Engineering Highlight |
+| --- | --- | --- |
+| [#2](https://github.com/kyrie21z/blacknote/pull/2) | `ci/add-github-actions-and-readme` | Established GitHub Actions CI (`npm run check` + `npm test` on Node 24) and baseline project structure. |
+| [#4](https://github.com/kyrie21z/blacknote/pull/4) | `feat/wave4-polls-community-notes-markdown` | Shipped Wave 4: interactive Polls, bridging Community Notes, and zero-dependency offline GFM / LaTeX / Mermaid / line-numbered code rendering. |
+| [#6](https://github.com/kyrie21z/blacknote/pull/6) | `feat/deep-link-and-agents-md` | Added canonical repository `AGENTS.md` and shareable note deep-links (`/?note=<id>`) with one-click copy-link action. |
+| [#8](https://github.com/kyrie21z/blacknote/pull/8) | `feat/f16-zen-mode-reading-progress` | Delivered F16 Zen reading mode, sticky progress bar, and `Aa` typography preferences; developed concurrently with PR #10 and merged first to `main`. |
+| [#10](https://github.com/kyrie21z/blacknote/pull/10) | `feat/f14-note-version-history-diff` | Delivered F14 version history timeline, LCS line-level Diff viewer, and rollback-as-new-revision. **Concurrent PR conflict resolution**: after PR #8 landed on overlapping UI/API files (`src/app.js`, `public/index.html`, `public/styles.css`, `public/app.js`), Olympus4SWE automatically rebased, resolved all 4-file semantic merge conflicts, and passed full CI green. |
+
+### Verification Metrics
+
+- **Automated Test Suite**: `288 / 288 PASS` across 32 built-in `node:test` suites (REST API, SQLite persistence, FTS5 search, SSE/DM, frontend DOM/VM, F16 Zen Mode, and F14 Version History).
+- **Zero-Dependency Throughput**: Measured up to `772 RPS` with `P95 < 5ms` under zero-dependency Node.js 24 + SQLite WAL load (reproducible scripts under [`benchmarks/`](benchmarks/)).
+
+---
 
 ## Quick Start
 
-### Prerequisites
-
-- **Node.js 24+** (`node:sqlite` and `node:test` built-in)
-
-### Run Locally
+Requires **Node.js 24+** (uses built-in `node:sqlite` and `node:test`, zero `npm install` needed).
 
 ```bash
+# Cold-start server (listens on http://127.0.0.1:3000 by default; set HOST/PORT to override)
 node src/server.js
 ```
 
-Or via npm script:
+Run syntax checks and the full automated test suite:
 
 ```bash
-npm start
+npm run check && npm test
 ```
 
-By default, BlackNote listens on `http://127.0.0.1:3000` (override with `HOST` and `PORT` environment variables) and initializes a seeded CS & AI technical notes database automatically on first launch.
+---
 
-### Syntax Check & Tests
-
-```bash
-npm run check
-npm test
-```
-
-## Project Structure
+## Project Layout
 
 ```text
 .
 ├── .github/workflows/ci.yml   # GitHub Actions CI (Node 24 check + test)
-├── public/                    # Vanilla ESM frontend, HTML & strict monochrome CSS
-├── src/                       # Zero-dependency Node.js 24 HTTP server, SQLite DB, FTS5, SSE & DM
-├── tests/                     # Built-in node:test unit, API, and frontend VM suites
-└── benchmarks/                # Reproducible API and Markdown performance benchmarks
+├── benchmarks/                # Reproducible API & Markdown performance benchmarks
+├── docs/media/                # Showcase demo video, FLIP highlight GIF, and 2x poster
+├── public/                    # Vanilla ESM frontend, HTML, and monochrome CSS
+├── src/                       # Zero-dependency Node.js 24 server, SQLite FTS5, SSE, DM & revisions
+└── tests/                     # 32 node:test suites (288 tests)
 ```
-
-## Demo & Screenshots
-
-> _Placeholder — interactive demo video and light/dark monochrome workbench screenshots will be added in a follow-up PR upon Wave 4 completion._
-
-<!--
-| Light Mode | Dark Mode |
-| --- | --- |
-| ![BlackNote Light](docs/assets/blacknote-light.png) | ![BlackNote Dark](docs/assets/blacknote-dark.png) |
--->
-
----
-
-Built end-to-end by **Olympus4SWE**.
