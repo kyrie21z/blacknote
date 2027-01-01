@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDatabase, runInTransaction } from './db.js';
-import { seedIfEmpty, PRESET_TAGS, RECOMMENDED_TAGS } from './seed.js';
+import { seedIfEmpty, ensureSeedRevisions, PRESET_TAGS, RECOMMENDED_TAGS } from './seed.js';
+import {
+  recordNoteRevision,
+  ensureBaselineRevisionForNote,
+  hydrateRevisionCountsByNoteIds,
+  listNoteRevisions,
+  getRevisionDiff,
+  rollbackNoteToRevision,
+} from './revisions.js';
 import {
   resolveUploadsDir,
   ensureUploadsDir,
@@ -325,6 +333,7 @@ function formatNote(
       publishedCount: 0,
       topPublishedNote: null,
     },
+    revisionCount: linkMeta ? Math.max(1, Number(linkMeta.revisionCount) || 1) : 1,
   };
 }
 
@@ -411,6 +420,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const db = openDatabase(dbPath);
   const resolvedUploadsDir = ensureUploadsDir(resolveUploadsDir(dbPath, uploadsDir));
   seedIfEmpty(db, { uploadsDir: resolvedUploadsDir });
+  ensureSeedRevisions(db);
   ensureNotesFtsSynced(db);
   const realtimeHub = createRealtimeHub();
   const staticRoot = path.resolve(publicDir || path.join(process.cwd(), 'public'));
@@ -1057,6 +1067,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
 
     const pollsByNoteId = hydratePollsByNoteIds(db, noteIds, sessionUser?.id ?? null);
     const cnSummaryByNoteId = hydrateCommunityNoteSummaryByNoteIds(db, noteIds);
+    const revisionCountsByNoteId = hydrateRevisionCountsByNoteIds(db, noteIds);
 
     return rows.map((row) => {
       const threadCount =
@@ -1105,6 +1116,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             publishedCount: 0,
             topPublishedNote: null,
           },
+          revisionCount: Math.max(1, revisionCountsByNoteId.get(row.id) || 1),
         }
       );
     });
@@ -2913,6 +2925,98 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         return;
       }
 
+      const revisionsListMatch = /^\/api\/notes\/([^/]+)\/revisions$/.exec(pathname);
+      if (method === 'GET' && revisionsListMatch) {
+        const noteId = parsePositiveId(revisionsListMatch[1]);
+        if (!noteId) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const noteRow = selectNoteById.get(noteId);
+        if (!noteRow) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const payload = listNoteRevisions(db, noteId);
+        if (!payload) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        const canRollback = Boolean(
+          sessionUser && Number(sessionUser.id) === Number(noteRow.author_id)
+        );
+        sendJson(res, 200, { ...payload, canRollback }, newCookies);
+        return;
+      }
+
+      const revisionDiffMatch = /^\/api\/notes\/([^/]+)\/revisions\/([^/]+)\/diff$/.exec(pathname);
+      if (method === 'GET' && revisionDiffMatch) {
+        const noteId = parsePositiveId(revisionDiffMatch[1]);
+        const revId = parsePositiveId(revisionDiffMatch[2]);
+        if (!noteId) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        if (!revId) {
+          sendJson(res, 404, { error: '历史版本不存在' }, newCookies);
+          return;
+        }
+        const compareParam = url.searchParams.get('compare') === 'current' ? 'current' : 'prev';
+        const result = getRevisionDiff(db, noteId, revId, { compare: compareParam });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(res, 200, result, newCookies);
+        return;
+      }
+
+      const revisionRollbackMatch = /^\/api\/notes\/([^/]+)\/revisions\/([^/]+)\/rollback$/.exec(
+        pathname
+      );
+      if (method === 'POST' && revisionRollbackMatch) {
+        req.resume();
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再回滚历史版本' }, newCookies);
+          return;
+        }
+        const noteId = parsePositiveId(revisionRollbackMatch[1]);
+        const revId = parsePositiveId(revisionRollbackMatch[2]);
+        if (!noteId) {
+          sendJson(res, 404, { error: '笔记不存在' }, newCookies);
+          return;
+        }
+        if (!revId) {
+          sendJson(res, 404, { error: '历史版本不存在' }, newCookies);
+          return;
+        }
+        const result = rollbackNoteToRevision(db, {
+          noteId,
+          revId,
+          userId: sessionUser.id,
+          nowIso: new Date().toISOString(),
+        });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        const updatedRow = selectNoteById.get(noteId);
+        const actorKey = `user:${sessionUser.id}`;
+        const note = hydrateSingleNoteDetail(updatedRow, sessionUser, actorKey);
+        sendJson(
+          res,
+          200,
+          {
+            note,
+            revision: result.revision,
+            rolledBackFromRevisionNumber: result.rolledBackFromRevisionNumber,
+            totalRevisions: result.totalRevisions,
+          },
+          newCookies
+        );
+        return;
+      }
+
       const noteIdMatch = /^\/api\/notes\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && noteIdMatch) {
         const id = parsePositiveId(noteIdMatch[1]);
@@ -3058,6 +3162,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             });
           }
 
+          ensureBaselineRevisionForNote(db, noteId);
           updateNote.run(title, content, summary, updatedAt, nextQuoteOfNoteId, noteId);
           deleteTagsByNote.run(noteId);
           tags.forEach((tag, position) => {
@@ -3065,6 +3170,15 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           });
           syncNoteLinks(db, noteId, content, updatedAt);
           syncNoteFts(db, noteId);
+          recordNoteRevision(db, {
+            noteId,
+            title,
+            content,
+            tags,
+            summary,
+            editorUserId: sessionUser.id,
+            createdAt: updatedAt,
+          });
 
           const updatedRow = selectNoteById.get(noteId);
           const actorKey = `user:${sessionUser.id}`;
@@ -3222,6 +3336,15 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           }
           syncNoteLinks(db, id, content, createdAt);
           syncNoteFts(db, id);
+          recordNoteRevision(db, {
+            noteId: id,
+            title,
+            content,
+            tags,
+            summary,
+            editorUserId: sessionUser.id,
+            createdAt,
+          });
 
           const row = selectNoteById.get(id);
           const actorKey = `user:${sessionUser.id}`;

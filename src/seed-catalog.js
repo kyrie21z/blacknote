@@ -4838,3 +4838,153 @@ export const SEED_COMMUNITY_NOTES = [
     ],
   },
 ];
+
+export const SEED_NOTE_REVISIONS = [
+  {
+    noteKey: 'wave4-flagship-tech-handbook',
+    matchTitle: WAVE4_SEED_NOTES[0].title,
+    authorUsername: 'tensor_wu',
+    revisions: [
+      {
+        revisionNumber: 1,
+        title: 'BlackNote 旗舰技术手册（初稿）：Transformer 推理管线与系统基准',
+        tags: ['LLM', 'Transformer', 'Systems'],
+        editorUsername: 'tensor_wu',
+        createdAt: '2026-12-27T11:30:00.000Z',
+        content: [
+          '把 70B 级别大语言模型在长上下文场景下稳定推上生产环境，核心不只是换更快的 GPU，而是把注意力算子与 KV-Cache 显存布局做成可控的推理管线。',
+          '',
+          '## 1. 主流推理加速方案系统基准对比',
+          '',
+          '下表汇总了 H100 SXM5 80GB（单机 8 卡、Llama-3-70B、32K 上下文）上的初步吞吐与显存对比：',
+          '',
+          '| 优化方案 | Prefill / Decode 吞吐 | KV-Cache 显存节省 | 访存复杂度 |',
+          '|:---|:---:|---:|---:|',
+          '| FlashAttention-3 (FP8 Hopper) | 1.92x Prefill | 0%（权重无损） | $O(N^2 d / M)$ |',
+          '| PagedAttention + Prefix Cache | 1.45x Decode | 62% 碎片回收 | $O(N d)$ |',
+          '',
+          '## 2. 注意力机制基础',
+          '',
+          '标准缩放点积注意力在序列长度 $n$ 与隐藏维度 $d$ 下具有 $O(n^2 d)$ 的计算复杂度：',
+          '',
+          '$$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V$$',
+          '',
+          '后续将补充 RoPE 长上下文外推推导、端到端调度时序图以及 CUDA 归约参考实现。',
+        ].join('\n'),
+      },
+      {
+        revisionNumber: 2,
+        title: 'BlackNote 旗舰技术手册：Transformer 推理管线与 RoPE 数学推导',
+        tags: ['LLM', 'Transformer', 'Systems', 'Papers'],
+        editorUsername: 'tensor_wu',
+        createdAt: '2026-12-29T16:20:00.000Z',
+        content: [
+          '把 70B 级别大语言模型在长上下文（32K–128K）场景下稳定推上生产环境，核心从来不只是换一张更快的 GPU，而是把注意力算子、KV-Cache 显存布局与连续批处理调度做成一条端到端可控的推理管线。',
+          '',
+          '## 1. 主流推理加速方案系统基准对比',
+          '',
+          '下表汇总了 H100 SXM5 80GB（单机 8 卡、Llama-3-70B、32K 上下文）上的实测吞吐、显存压缩比与访存复杂度：',
+          '',
+          '| 优化方案 | Prefill / Decode 吞吐 | KV-Cache 显存节省 | 访存复杂度 |',
+          '|:---|:---:|---:|---:|',
+          '| FlashAttention-3 (FP8 Hopper) | 1.92x Prefill | 0%（权重无损） | $O(N^2 d / M)$ |',
+          '| PagedAttention + Prefix Cache | 1.45x Decode | 62% 碎片回收 | $O(N d)$ |',
+          '| DeepSeek MLA 低秩联合压缩 | 1.78x Decode | 93% 潜在压缩 | $O(N d_c)$ |',
+          '',
+          '## 2. 注意力机制与 RoPE 频率数学推导',
+          '',
+          '标准缩放点积注意力在序列长度 $n$ 与隐藏维度 $d$ 下具有 $O(n^2 d)$ 的计算复杂度，反向传播梯度 $\\nabla_{\\theta} \\mathcal{L}$ 通过归一化后的注意力权重矩阵逐层回传：',
+          '',
+          '$$\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V$$',
+          '',
+          '旋转位置编码（RoPE）将绝对位置 $m$ 编码为复平面上的二维旋转矩阵，使 $q_m^T k_n$ 仅依赖相对位置偏移 $m - n$。其第 $i$ 组通道的角频率与加权聚合形式定义如下：',
+          '',
+          '$$\\theta_i = 10000^{-\\frac{2i}{d}}, \\quad \\sum_{i=1}^{d/2} \\alpha_i \\cdot \\mathbf{x}_i$$',
+          '',
+          '在长文本外推（YaRN / NTK-Aware Scaling）中，只需对低频维度平滑缩放 $\\theta_i$，无需重新从零预训练即可把有效窗口从 8K 扩展至 128K。',
+          '',
+          '## 3. 端到端推理数据流',
+          '',
+          '```mermaid',
+          'flowchart LR',
+          '  A[Tokenizer] --> B[Prefill Engine]',
+          '  B --> C[KV BlockManager]',
+          '  C --> D[Decode Loop]',
+          '  D --> E[Detokenizer]',
+          '```',
+          '',
+          '欢迎结合 [[1]] 的数学基础推导与 [[2]] 的显存账本对照阅读。',
+        ].join('\n'),
+      },
+      {
+        revisionNumber: 3,
+        editorUsername: 'tensor_wu',
+        createdAt: '2026-12-31T09:00:00.000Z',
+        useLiveNote: true,
+      },
+    ],
+  },
+  {
+    noteKey: 'orig:1',
+    matchTitle: ORIGINAL_SEED_NOTES[0].title,
+    authorUsername: 'tensor_wu',
+    revisions: [
+      {
+        revisionNumber: 1,
+        title: '从零推导 Transformer 的自注意力机制（推导稿）',
+        tags: ['LLM', 'Transformer'],
+        editorUsername: 'tensor_wu',
+        createdAt: '2026-10-03T10:15:00.000Z',
+        content: `# 自注意力到底在算什么
+
+给定输入序列 \`X ∈ R^{n×d}\`，通过三组线性投影得到 \`Q\`、\`K\`、\`V\`，缩放点积注意力定义为 \`softmax(QK^T / sqrt(d_k))V\`。
+
+## 关键直觉
+
+- \`Q\` 表示「我想查询什么」，\`K\` 表示「我能提供什么」，\`V\` 是真正被聚合的信息。
+- 除以 \`sqrt(d_k)\` 是为了防止点积方差随维度增大，导致 softmax 饱和、梯度消失。
+- 多头注意力让模型在不同子空间并行关注句法与位置关系。`,
+      },
+      {
+        revisionNumber: 2,
+        editorUsername: 'tensor_wu',
+        createdAt: '2026-10-05T09:00:00.000Z',
+        useLiveNote: true,
+      },
+    ],
+  },
+  {
+    noteKey: 'orig:2',
+    matchTitle: ORIGINAL_SEED_NOTES[1].title,
+    authorUsername: 'kernel_zhou',
+    revisions: [
+      {
+        revisionNumber: 1,
+        title: 'KV-Cache 显存账本：MQA 与 GQA 分析',
+        tags: ['LLM', 'KV-Cache'],
+        editorUsername: 'kernel_zhou',
+        createdAt: '2026-10-16T09:40:00.000Z',
+        content: `# 解码阶段的显存瓶颈
+
+自回归生成时每步只计算一个新 token，但如果不缓存历史 \`K\` / \`V\`，每步都要重算整个前缀，复杂度退化为 \`O(n^2)\`。
+
+## 显存估算
+
+- 单 token KV 大小：\`2 × layers × heads × head_dim × dtype_bytes\`。
+- 以 \`Llama-3-8B\` 为例，\`32\` 层、\`8\` 个 KV 头、\`head_dim=128\`、\`fp16\`，每 token 约 \`128 KB\`。
+- 并发 \`64\` 条 \`4096\` 长度请求，仅 KV 就超过 \`32 GB\`。
+
+## 常用优化路线
+
+- \`MQA\`：所有查询头共享一组 KV，显存最小但表达能力受损。
+- \`GQA\`：把查询头分组，每组共享 KV，是当前主流折中方案。`,
+      },
+      {
+        revisionNumber: 2,
+        editorUsername: 'kernel_zhou',
+        createdAt: '2026-10-18T14:30:00.000Z',
+        useLiveNote: true,
+      },
+    ],
+  },
+];
