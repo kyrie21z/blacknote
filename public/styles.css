@@ -53,6 +53,9 @@
   --shadow-sm: 0 2px 10px rgba(10, 10, 10, 0.04);
   --shadow-md: 0 14px 36px rgba(10, 10, 10, 0.10);
   --shadow-lg: 0 24px 70px rgba(10, 10, 10, 0.22);
+  --shadow-card-hover: 0 10px 28px rgba(0, 0, 0, 0.11), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --shadow-card-active: 0 3px 10px rgba(0, 0, 0, 0.08);
+  --ease-physics: cubic-bezier(0.22, 1, 0.36, 1);
   color-scheme: light;
 }
 
@@ -107,6 +110,8 @@
   --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.34);
   --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.48);
   --shadow-lg: 0 24px 70px rgba(0, 0, 0, 0.68);
+  --shadow-card-hover: 0 12px 32px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.34);
+  --shadow-card-active: 0 4px 12px rgba(0, 0, 0, 0.42);
   color-scheme: dark;
 }
 
@@ -422,6 +427,7 @@ a { color: inherit; }
   max-width: 100%;
 }
 .feed-tabs {
+  position: relative;
   display: inline-flex;
   flex-wrap: wrap;
   border: 1px solid var(--line);
@@ -431,6 +437,8 @@ a { color: inherit; }
   max-width: 100%;
 }
 .feed-tab {
+  position: relative;
+  z-index: 1;
   border: 0;
   background: transparent;
   padding: 6px 16px;
@@ -439,12 +447,35 @@ a { color: inherit; }
   color: var(--muted);
   border-radius: 2px;
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.18s var(--ease-physics), color 0.18s var(--ease-physics), transform 0.14s var(--ease-physics);
 }
 .feed-tab:hover { color: var(--black); }
+.feed-tab:active { transform: scale(0.96); }
 .feed-tab.is-active {
   background: var(--black);
   color: var(--white);
+}
+.tab-slide-indicator {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: var(--tab-indicator-w, 0px);
+  background: var(--black);
+  border-radius: 1px;
+  pointer-events: none;
+  z-index: 2;
+  transform: translate3d(var(--tab-indicator-x, 0px), 0, 0);
+  opacity: 0;
+  transition: transform 240ms var(--ease-physics), width 240ms var(--ease-physics), opacity 160ms ease;
+  will-change: transform, width;
+}
+.tab-slide-indicator.is-visible {
+  opacity: 1;
+}
+.feed-tabs .tab-slide-indicator {
+  bottom: 0;
+  height: 2px;
 }
 .sort-tabs {
   display: inline-flex;
@@ -646,14 +677,19 @@ a { color: inherit; }
   overflow: hidden;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  transition: border-color 0.18s var(--ease-physics), box-shadow 0.22s var(--ease-physics), transform 0.22s var(--ease-physics);
 }
 .note-card:hover,
 .note-card:focus-visible {
   border-color: var(--black);
-  box-shadow: var(--shadow-md);
-  transform: translateY(-2px);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-3px);
   outline: none;
+}
+.note-card:active {
+  transform: translateY(-1px) scale(0.985);
+  box-shadow: var(--shadow-card-active);
+  transition-duration: 0.1s;
 }
 .note-cover-wrap {
   position: relative;
@@ -667,6 +703,11 @@ a { color: inherit; }
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: transform 0.36s var(--ease-physics);
+}
+.note-card:hover .note-cover-img,
+.note-card:focus-visible .note-cover-img {
+  transform: scale(1.02);
 }
 .note-multi-badge {
   position: absolute;
@@ -1079,6 +1120,17 @@ a { color: inherit; }
   padding: 24px;
   overflow-y: auto;
 }
+#detail-modal {
+  transition: background-color 240ms var(--ease-physics), opacity 220ms var(--ease-physics);
+}
+#detail-modal.is-entering,
+#detail-modal.is-closing {
+  background-color: rgba(0, 0, 0, 0);
+}
+#detail-modal.is-closing,
+#detail-modal.is-closing .detail-panel {
+  pointer-events: none;
+}
 .modal-panel {
   width: 100%;
   max-height: calc(100vh - 48px);
@@ -1094,6 +1146,7 @@ a { color: inherit; }
   max-width: 1120px;
   height: min(84vh, 800px);
   overflow: hidden;
+  transform-origin: center center;
 }
 .auth-panel { max-width: 430px; }
 .compose-panel { max-width: 760px; }
@@ -1199,6 +1252,20 @@ a { color: inherit; }
   height: auto;
   object-fit: contain;
 }
+@keyframes bn-slide-next {
+  0% { opacity: 0.25; transform: translate3d(18px, 0, 0); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes bn-slide-prev {
+  0% { opacity: 0.25; transform: translate3d(-18px, 0, 0); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.detail-carousel-img.is-slide-next {
+  animation: bn-slide-next 200ms var(--ease-physics);
+}
+.detail-carousel-img.is-slide-prev {
+  animation: bn-slide-prev 200ms var(--ease-physics);
+}
 .carousel-nav {
   position: absolute;
   top: 50%;
@@ -1214,12 +1281,15 @@ a { color: inherit; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.14s var(--ease-physics);
 }
 .carousel-nav:hover {
   background: var(--overlay-btn-hover-bg);
   border-color: var(--overlay-btn-hover-bg);
   color: var(--overlay-btn-hover-fg);
+}
+.carousel-nav:active {
+  transform: translateY(-50%) scale(0.92);
 }
 .carousel-prev { left: 12px; }
 .carousel-next { right: 12px; }
@@ -1250,7 +1320,13 @@ a { color: inherit; }
   border: 1px solid var(--black);
   border-radius: 999px;
   background: var(--white);
-  transition: background 0.15s ease, transform 0.15s ease;
+  transition: background 0.15s ease, transform 0.15s var(--ease-physics);
+}
+.carousel-dot:hover {
+  transform: scale(1.15);
+}
+.carousel-dot:active {
+  transform: scale(0.92);
 }
 .carousel-dot.is-active {
   background: var(--black);
@@ -2616,6 +2692,7 @@ a { color: inherit; }
   color: var(--black);
 }
 .profile-tabs {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2623,6 +2700,8 @@ a { color: inherit; }
   margin: 16px 0 16px;
 }
 .profile-tab {
+  position: relative;
+  z-index: 1;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -2631,12 +2710,20 @@ a { color: inherit; }
   font-weight: 600;
   color: var(--muted);
   white-space: nowrap;
-  transition: color 0.15s ease, border-color 0.15s ease;
+  transition: color 0.15s ease, border-color 0.15s ease, transform 0.14s var(--ease-physics);
 }
 .profile-tab:hover { color: var(--black); }
+.profile-tab:active { transform: scale(0.96); }
 .profile-tab.is-active {
   color: var(--black);
   border-bottom-color: var(--black);
+}
+.profile-tabs.has-indicator .profile-tab.is-active {
+  border-bottom-color: transparent;
+}
+.profile-tabs .tab-slide-indicator {
+  bottom: -1px;
+  height: 2px;
 }
 .profile-notes-list {
   display: flex;
@@ -3623,5 +3710,70 @@ mark.cmd-match {
   .note-card .card-footer-actions {
     width: auto;
     flex-shrink: 0;
+  }
+}
+
+/* ---------- Micro-interaction Pulse & Reduced Motion ---------- */
+@keyframes bn-micro-pop {
+  0% { transform: scale(1); }
+  38% { transform: scale(1.16); }
+  72% { transform: scale(0.95); }
+  100% { transform: scale(1); }
+}
+.like-btn:active,
+.bookmark-btn:active,
+.comment-like-btn:active,
+.profile-follow-btn:active {
+  transform: scale(0.94);
+}
+.is-pulsing {
+  animation: bn-micro-pop 240ms var(--ease-physics);
+}
+.is-pulsing .heart-icon,
+.is-pulsing .bookmark-icon {
+  animation: bn-micro-pop 240ms var(--ease-physics);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-card,
+  .note-card:hover,
+  .note-card:focus-visible,
+  .note-card:active,
+  .note-cover-img,
+  .note-card:hover .note-cover-img,
+  .note-card:focus-visible .note-cover-img,
+  .feed-tab,
+  .feed-tab:active,
+  .profile-tab,
+  .profile-tab:active,
+  .tab-slide-indicator,
+  .detail-carousel-img,
+  .carousel-nav,
+  .carousel-nav:active,
+  .carousel-dot,
+  .carousel-dot:hover,
+  .carousel-dot:active,
+  .like-btn:active,
+  .bookmark-btn:active,
+  .comment-like-btn:active,
+  .profile-follow-btn:active,
+  #detail-modal,
+  .detail-panel {
+    transition: none !important;
+    animation: none !important;
+  }
+  .note-card:hover,
+  .note-card:focus-visible,
+  .note-card:active,
+  .note-card:hover .note-cover-img,
+  .note-card:focus-visible .note-cover-img {
+    transform: none !important;
+  }
+  .is-pulsing,
+  .is-pulsing .heart-icon,
+  .is-pulsing .bookmark-icon,
+  .detail-carousel-img.is-slide-next,
+  .detail-carousel-img.is-slide-prev {
+    animation: none !important;
   }
 }

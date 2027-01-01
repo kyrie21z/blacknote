@@ -6,7 +6,7 @@ const PORT = Number(process.env.PORT || 3000);
 const app = createApp();
 
 app.server.listen(PORT, HOST, () => {
-  console.log(`blacknote-v2 listening on http://${HOST}:${PORT}`);
+  console.log(`BlackNote listening on http://${HOST}:${PORT}`);
 });
 
 let shuttingDown = false;

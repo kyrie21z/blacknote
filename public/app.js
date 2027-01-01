@@ -69,6 +69,7 @@ const state = {
   pendingCompose: false,
   activeModal: null,
   detailNote: null,
+  detailSourceNoteId: null,
   detailImages: [],
   detailImageIndex: 0,
   lightboxOpen: false,
@@ -784,6 +785,7 @@ function updateViewModeUI() {
   if (els.bookmarkFolderBar) els.bookmarkFolderBar.hidden = !inBookmarks;
   if (els.tagBar) els.tagBar.hidden = inBookmarks;
   renderSortTabs();
+  syncAllTabIndicators();
 }
 
 function setSort(sort) {
@@ -1628,8 +1630,372 @@ function bindSystemThemeListener() {
   }
 }
 
+/* ---------- Wave 1: Motion & Micro-interaction Engine ---------- */
+const MOTION_FALLBACK_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const MOTION_FALLBACK_OPEN_MS = 320;
+const MOTION_FALLBACK_CLOSE_MS = 260;
+const MOTION_FALLBACK_SOFT_OPEN_MS = 220;
+const MOTION_FALLBACK_SOFT_CLOSE_MS = 180;
+const MOTION_FALLBACK_PULSE_MS = 250;
+const MOTION_FALLBACK_MIN_SCALE = 0.12;
+const MOTION_FALLBACK_MAX_SCALE = 2.5;
+const MOTION_FALLBACK_MARGIN_PX = 120;
+
+let motionMod = null;
+let motionModPromise = null;
+let lastDetailTriggerEl = null;
+let carouselSlideTimer = null;
+let tabResizeRafId = null;
+const microPulseTimers = new WeakMap();
+
+function getMotionSync() {
+  if (motionMod) return motionMod;
+  if (typeof globalThis !== 'undefined' && globalThis.__blacknoteMotion) {
+    motionMod = globalThis.__blacknoteMotion;
+    return motionMod;
+  }
+  return null;
+}
+
+function ensureMotionModule() {
+  const cached = getMotionSync();
+  if (cached) return Promise.resolve(cached);
+  if (!motionModPromise) {
+    motionModPromise = import('/shared/motion.js')
+      .then((mod) => {
+        motionMod = mod;
+        return mod;
+      })
+      .catch(() => {
+        motionModPromise = null;
+        return null;
+      });
+  }
+  return motionModPromise;
+}
+
+function getMotionConstants() {
+  const mod = getMotionSync();
+  return {
+    easing: (mod && typeof mod.FLIP_EASING === 'string') ? mod.FLIP_EASING : MOTION_FALLBACK_EASING,
+    openMs: (mod && Number.isFinite(mod.FLIP_OPEN_DURATION_MS)) ? mod.FLIP_OPEN_DURATION_MS : MOTION_FALLBACK_OPEN_MS,
+    closeMs: (mod && Number.isFinite(mod.FLIP_CLOSE_DURATION_MS)) ? mod.FLIP_CLOSE_DURATION_MS : MOTION_FALLBACK_CLOSE_MS,
+    softOpenMs: (mod && Number.isFinite(mod.FALLBACK_OPEN_DURATION_MS)) ? mod.FALLBACK_OPEN_DURATION_MS : MOTION_FALLBACK_SOFT_OPEN_MS,
+    softCloseMs: (mod && Number.isFinite(mod.FALLBACK_CLOSE_DURATION_MS)) ? mod.FALLBACK_CLOSE_DURATION_MS : MOTION_FALLBACK_SOFT_CLOSE_MS,
+    pulseMs: (mod && Number.isFinite(mod.MICRO_PULSE_DURATION_MS)) ? mod.MICRO_PULSE_DURATION_MS : MOTION_FALLBACK_PULSE_MS,
+    minScale: (mod && Number.isFinite(mod.FLIP_MIN_SCALE)) ? mod.FLIP_MIN_SCALE : MOTION_FALLBACK_MIN_SCALE,
+    maxScale: (mod && Number.isFinite(mod.FLIP_MAX_SCALE)) ? mod.FLIP_MAX_SCALE : MOTION_FALLBACK_MAX_SCALE,
+    marginPx: (mod && Number.isFinite(mod.VIEWPORT_MARGIN_PX)) ? mod.VIEWPORT_MARGIN_PX : MOTION_FALLBACK_MARGIN_PX,
+  };
+}
+
+function isValidRectSafe(rect) {
+  const mod = getMotionSync();
+  if (mod && typeof mod.isValidRect === 'function') {
+    return mod.isValidRect(rect);
+  }
+  return Boolean(
+    rect &&
+    typeof rect === 'object' &&
+    Number.isFinite(rect.left) &&
+    Number.isFinite(rect.top) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  );
+}
+
+function isRectNearViewportSafe(rect, viewport, margin) {
+  const mod = getMotionSync();
+  const safeMargin = Number.isFinite(margin) ? margin : getMotionConstants().marginPx;
+  if (mod && typeof mod.isRectNearViewport === 'function') {
+    return mod.isRectNearViewport(rect, viewport, safeMargin);
+  }
+  if (!isValidRectSafe(rect) || !viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height) || viewport.width <= 0 || viewport.height <= 0) {
+    return false;
+  }
+  return (
+    rect.left + rect.width >= -safeMargin &&
+    rect.left <= viewport.width + safeMargin &&
+    rect.top + rect.height >= -safeMargin &&
+    rect.top <= viewport.height + safeMargin
+  );
+}
+
+function computeFlipTransformSafe(fromRect, toRect) {
+  const mod = getMotionSync();
+  const constants = getMotionConstants();
+  if (mod && typeof mod.computeFlipTransform === 'function') {
+    return mod.computeFlipTransform(fromRect, toRect, {
+      minScale: constants.minScale,
+      maxScale: constants.maxScale,
+    });
+  }
+  if (!isValidRectSafe(fromRect) || !isValidRectSafe(toRect)) {
+    return { valid: false, dx: 0, dy: 0, scaleX: 1, scaleY: 1, origin: 'center center', transform: '' };
+  }
+  const dx = (fromRect.left + fromRect.width / 2) - (toRect.left + toRect.width / 2);
+  const dy = (fromRect.top + fromRect.height / 2) - (toRect.top + toRect.height / 2);
+  const scaleX = Math.min(constants.maxScale, Math.max(constants.minScale, fromRect.width / toRect.width));
+  const scaleY = Math.min(constants.maxScale, Math.max(constants.minScale, fromRect.height / toRect.height));
+  return {
+    valid: true,
+    dx,
+    dy,
+    scaleX,
+    scaleY,
+    origin: 'center center',
+    transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`,
+  };
+}
+
+function computeTabIndicatorGeometrySafe(containerRect, tabRect) {
+  const mod = getMotionSync();
+  if (mod && typeof mod.computeTabIndicatorGeometry === 'function') {
+    return mod.computeTabIndicatorGeometry(containerRect, tabRect);
+  }
+  if (!isValidRectSafe(containerRect) || !isValidRectSafe(tabRect)) {
+    return { visible: false, left: 0, width: 0 };
+  }
+  const rawLeft = tabRect.left - containerRect.left;
+  const rawRight = rawLeft + tabRect.width;
+  const clampedLeft = Math.max(0, Math.min(containerRect.width, rawLeft));
+  const clampedRight = Math.max(clampedLeft, Math.min(containerRect.width, rawRight));
+  const width = clampedRight - clampedLeft;
+  if (!Number.isFinite(width) || width <= 0) return { visible: false, left: 0, width: 0 };
+  return {
+    visible: true,
+    left: Math.round(clampedLeft * 100) / 100,
+    width: Math.round(width * 100) / 100,
+  };
+}
+
+function resolveReducedMotion() {
+  const mm = (typeof window !== 'undefined' && window && typeof window.matchMedia === 'function')
+    ? window.matchMedia.bind(window)
+    : null;
+  const mod = getMotionSync();
+  if (mod && typeof mod.resolveMotionPreference === 'function') {
+    return mod.resolveMotionPreference(mm);
+  }
+  if (!mm) return false;
+  try {
+    const result = mm('(prefers-reduced-motion: reduce)');
+    return Boolean(result && result.matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+function createFlipControllerFallback() {
+  let token = 0;
+  let phase = 'idle';
+  let cleanups = [];
+  function flush() {
+    if (cleanups.length === 0) return;
+    const list = cleanups;
+    cleanups = [];
+    for (let i = 0; i < list.length; i += 1) {
+      try { list[i](); } catch (_) {}
+    }
+  }
+  return {
+    begin(nextPhase = 'opening', onCancel) {
+      flush();
+      token += 1;
+      phase = nextPhase;
+      if (typeof onCancel === 'function') cleanups.push(onCancel);
+      return { token, phase };
+    },
+    addCleanup(targetToken, fn) {
+      if (targetToken === token && typeof fn === 'function') {
+        cleanups.push(fn);
+        return true;
+      }
+      return false;
+    },
+    isCurrent(checkToken) { return checkToken === token; },
+    complete(checkToken, nextPhase = 'idle') {
+      if (checkToken !== token) return false;
+      flush();
+      phase = nextPhase;
+      return true;
+    },
+    cancel(nextPhase = 'idle') {
+      flush();
+      token += 1;
+      phase = nextPhase;
+      return { token, phase };
+    },
+    getState() { return { token, phase }; },
+  };
+}
+
+const detailFlipController = (() => {
+  const mod = getMotionSync();
+  if (mod && typeof mod.createFlipTransitionController === 'function') {
+    return mod.createFlipTransitionController();
+  }
+  return createFlipControllerFallback();
+})();
+
+function getRafFn() {
+  if (typeof window !== 'undefined' && window && typeof window.requestAnimationFrame === 'function') {
+    return window.requestAnimationFrame.bind(window);
+  }
+  return null;
+}
+
+function getCancelRafFn() {
+  if (typeof window !== 'undefined' && window && typeof window.cancelAnimationFrame === 'function') {
+    return window.cancelAnimationFrame.bind(window);
+  }
+  return null;
+}
+
+function canAnimateFlip() {
+  return Boolean(getRafFn()) && !resolveReducedMotion();
+}
+
+function safeGetRect(el) {
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  try {
+    const rect = el.getBoundingClientRect();
+    return isValidRectSafe(rect) ? rect : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getViewportSize() {
+  const width = (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0)
+    ? window.innerWidth
+    : (typeof document !== 'undefined' && document.documentElement && Number.isFinite(document.documentElement.clientWidth) ? document.documentElement.clientWidth : 0);
+  const height = (typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0)
+    ? window.innerHeight
+    : (typeof document !== 'undefined' && document.documentElement && Number.isFinite(document.documentElement.clientHeight) ? document.documentElement.clientHeight : 0);
+  return { width, height };
+}
+
+function forceElementReflow(el) {
+  if (!el) return;
+  try {
+    if (typeof el.getBoundingClientRect === 'function') el.getBoundingClientRect();
+    else void el.offsetWidth;
+  } catch (_) {
+    // Ignore reflow errors in minimal sandboxes.
+  }
+}
+
+function getDetailPanelEl(detailModal) {
+  if (!detailModal) return null;
+  if (typeof detailModal.querySelector === 'function') {
+    return detailModal.querySelector('.detail-panel');
+  }
+  return null;
+}
+
+function cleanupDetailFlipStyles(detailModal = $('detail-modal')) {
+  if (detailModal && detailModal.classList) {
+    detailModal.classList.remove('is-entering', 'is-closing');
+  }
+  const panel = getDetailPanelEl(detailModal);
+  if (panel && panel.style) {
+    panel.style.transform = '';
+    panel.style.transformOrigin = '';
+    panel.style.transition = '';
+    panel.style.opacity = '';
+    panel.style.willChange = '';
+  }
+}
+
+function findVisibleSourceCard(noteId) {
+  if (noteId == null || !els.notesGrid || typeof els.notesGrid.querySelectorAll !== 'function') return null;
+  const key = String(noteId);
+  const cards = Array.from(els.notesGrid.querySelectorAll('[data-note-id]'));
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i];
+    if (card && card.dataset && String(card.dataset.noteId) === key) {
+      return card;
+    }
+  }
+  return null;
+}
+
+function restoreDetailTriggerFocus(triggerEl) {
+  if (!triggerEl || typeof triggerEl.focus !== 'function') return;
+  if (state.activeModal || state.profileModalOpen || state.lightboxOpen || state.bookmarkModalNoteId !== null || state.exportCardOpen || state.commandPaletteOpen) {
+    return;
+  }
+  if (typeof triggerEl.isConnected === 'boolean' && !triggerEl.isConnected) return;
+  if (triggerEl.hidden) return;
+  try {
+    triggerEl.focus({ preventScroll: true });
+  } catch (_) {
+    try { triggerEl.focus(); } catch (__) {}
+  }
+}
+
+function triggerMicroPulse(el) {
+  if (!el || !el.classList || resolveReducedMotion()) return;
+  const prevTimer = microPulseTimers.get(el);
+  if (prevTimer != null) {
+    clearTimeout(prevTimer);
+    microPulseTimers.delete(el);
+  }
+  el.classList.remove('is-pulsing');
+  forceElementReflow(el);
+  el.classList.add('is-pulsing');
+  const duration = getMotionConstants().pulseMs + 40;
+  const timer = setTimeout(() => {
+    microPulseTimers.delete(el);
+    if (el.classList) el.classList.remove('is-pulsing');
+  }, duration);
+  microPulseTimers.set(el, timer);
+}
+
+function syncTabIndicator(containerEl, activeSelector) {
+  if (!containerEl || typeof containerEl.querySelector !== 'function') return;
+  const indicator = containerEl.querySelector('.tab-slide-indicator');
+  if (!indicator) return;
+  const activeTab = containerEl.querySelector(activeSelector);
+  const containerRect = safeGetRect(containerEl);
+  const tabRect = (activeTab && !activeTab.hidden) ? safeGetRect(activeTab) : null;
+  if (!containerRect || !tabRect) {
+    if (indicator.classList) indicator.classList.remove('is-visible');
+    if (containerEl.classList) containerEl.classList.remove('has-indicator');
+    return;
+  }
+  const geom = computeTabIndicatorGeometrySafe(containerRect, tabRect);
+  if (!geom.visible) {
+    if (indicator.classList) indicator.classList.remove('is-visible');
+    if (containerEl.classList) containerEl.classList.remove('has-indicator');
+    return;
+  }
+  if (indicator.style && typeof indicator.style.setProperty === 'function') {
+    indicator.style.setProperty('--tab-indicator-x', `${geom.left}px`);
+    indicator.style.setProperty('--tab-indicator-w', `${geom.width}px`);
+  }
+  if (indicator.classList) indicator.classList.add('is-visible');
+  if (containerEl.classList) containerEl.classList.add('has-indicator');
+}
+
+function syncAllTabIndicators() {
+  const feedTabs = $('feed-tabs');
+  if (feedTabs) syncTabIndicator(feedTabs, '.feed-tab.is-active');
+  const profileTabs = (typeof document !== 'undefined' && typeof document.querySelector === 'function')
+    ? document.querySelector('.profile-tabs')
+    : null;
+  if (profileTabs && state.profileModalOpen) {
+    syncTabIndicator(profileTabs, '.profile-tab.is-active');
+  }
+}
+
 /* ---------- Modal Shell ---------- */
 function openModal(name) {
+  detailFlipController.cancel(name === 'detail' ? 'open' : 'idle');
+  cleanupDetailFlipStyles();
   ['detail', 'auth', 'compose', 'notifications'].forEach((key) => {
     const modal = $(`${key}-modal`);
     if (modal) modal.hidden = key !== name;
@@ -1639,14 +2005,16 @@ function openModal(name) {
   syncNotificationEntryExpanded();
 }
 
-function closeModal() {
+function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   ['detail', 'auth', 'compose', 'notifications'].forEach((key) => {
     const modal = $(`${key}-modal`);
     if (modal) modal.hidden = true;
   });
+  cleanupDetailFlipStyles();
   state.activeModal = null;
   syncNotificationEntryExpanded();
   state.detailNote = null;
+  state.detailSourceNoteId = null;
   state.detailImages = [];
   state.detailImageIndex = 0;
   closeLightbox();
@@ -1680,6 +2048,203 @@ function closeModal() {
     submitBtn.textContent = '发送';
   }
   document.body.classList.remove('modal-open');
+  const focusTarget = restoreFocus ? (triggerEl || lastDetailTriggerEl) : null;
+  lastDetailTriggerEl = null;
+  if (restoreFocus && focusTarget) {
+    restoreDetailTriggerFocus(focusTarget);
+  }
+}
+
+function startDetailOpenTransition(detailModal, firstRect) {
+  const raf = getRafFn();
+  const panel = getDetailPanelEl(detailModal);
+  if (!raf || !detailModal || !panel || !panel.style) return;
+  const lastRect = safeGetRect(panel);
+  if (!lastRect) return;
+
+  const constants = getMotionConstants();
+  const flip = firstRect ? computeFlipTransformSafe(firstRect, lastRect) : null;
+  const useFlip = Boolean(flip && flip.valid);
+  const duration = useFlip ? constants.openMs : constants.softOpenMs;
+
+  let rafId = null;
+  let fallbackTimer = null;
+  let onEnd = null;
+  let active = true;
+
+  const detach = () => {
+    active = false;
+    if (rafId != null) {
+      const cancelRaf = getCancelRafFn();
+      if (cancelRaf) cancelRaf(rafId);
+      rafId = null;
+    }
+    if (fallbackTimer != null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (onEnd && typeof panel.removeEventListener === 'function') {
+      panel.removeEventListener('transitionend', onEnd);
+    }
+    onEnd = null;
+  };
+
+  const run = detailFlipController.begin('opening', () => {
+    detach();
+    cleanupDetailFlipStyles(detailModal);
+  });
+
+  if (detailModal.classList) {
+    detailModal.classList.remove('is-closing');
+    detailModal.classList.add('is-entering');
+  }
+  panel.style.transition = 'none';
+  panel.style.transformOrigin = 'center center';
+  panel.style.willChange = 'transform, opacity';
+  if (useFlip) {
+    panel.style.transform = flip.transform;
+    panel.style.opacity = '0.88';
+  } else {
+    panel.style.transform = 'translate3d(0, 0, 0) scale(0.95)';
+    panel.style.opacity = '0';
+  }
+
+  forceElementReflow(panel);
+
+  const finish = () => {
+    if (!active || !detailFlipController.isCurrent(run.token)) return;
+    detach();
+    cleanupDetailFlipStyles(detailModal);
+    detailFlipController.complete(run.token, 'open');
+  };
+
+  if (typeof panel.addEventListener === 'function') {
+    onEnd = (e) => {
+      if (e && e.target && e.target !== panel) return;
+      if (e && e.propertyName && e.propertyName !== 'transform') return;
+      finish();
+    };
+    panel.addEventListener('transitionend', onEnd);
+  }
+  fallbackTimer = setTimeout(finish, duration + 90);
+
+  rafId = raf(() => {
+    rafId = null;
+    if (!active || !detailFlipController.isCurrent(run.token)) return;
+    if (detailModal.classList) detailModal.classList.remove('is-entering');
+    panel.style.transition = `transform ${duration}ms ${constants.easing}, opacity ${duration}ms ${constants.easing}`;
+    panel.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+    panel.style.opacity = '1';
+  });
+}
+
+function startDetailCloseTransition(detailModal) {
+  const raf = getRafFn();
+  const panel = getDetailPanelEl(detailModal);
+  if (!raf || !detailModal || !panel || !panel.style) return false;
+  const panelRect = safeGetRect(panel);
+  if (!panelRect) return false;
+
+  const sourceId = state.detailSourceNoteId;
+  const sourceCard = sourceId ? findVisibleSourceCard(sourceId) : null;
+  const targetRect = sourceCard ? safeGetRect(sourceCard) : null;
+  const useFlip = Boolean(targetRect && isRectNearViewportSafe(targetRect, getViewportSize()));
+  const flip = useFlip ? computeFlipTransformSafe(targetRect, panelRect) : null;
+  const hasFlip = Boolean(flip && flip.valid);
+
+  const constants = getMotionConstants();
+  const duration = hasFlip ? constants.closeMs : constants.softCloseMs;
+  const triggerToRestore = sourceCard || lastDetailTriggerEl;
+
+  let rafId = null;
+  let fallbackTimer = null;
+  let onEnd = null;
+  let active = true;
+
+  const detach = () => {
+    active = false;
+    if (rafId != null) {
+      const cancelRaf = getCancelRafFn();
+      if (cancelRaf) cancelRaf(rafId);
+      rafId = null;
+    }
+    if (fallbackTimer != null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (onEnd && typeof panel.removeEventListener === 'function') {
+      panel.removeEventListener('transitionend', onEnd);
+    }
+    onEnd = null;
+  };
+
+  closeLightbox();
+  hideDeleteConfirm();
+  closeExportCardModal();
+
+  const run = detailFlipController.begin('closing', () => {
+    detach();
+    cleanupDetailFlipStyles(detailModal);
+  });
+
+  if (detailModal.classList) {
+    detailModal.classList.remove('is-entering');
+    detailModal.classList.add('is-closing');
+  }
+  panel.style.transition = 'none';
+  panel.style.transformOrigin = 'center center';
+  panel.style.willChange = 'transform, opacity';
+  panel.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+  panel.style.opacity = '1';
+
+  forceElementReflow(panel);
+
+  const finish = () => {
+    if (!active || !detailFlipController.isCurrent(run.token)) return;
+    detach();
+    detailFlipController.complete(run.token, 'idle');
+    finalizeCloseModal({ restoreFocus: true, triggerEl: triggerToRestore });
+  };
+
+  if (typeof panel.addEventListener === 'function') {
+    onEnd = (e) => {
+      if (e && e.target && e.target !== panel) return;
+      if (e && e.propertyName && e.propertyName !== 'transform') return;
+      finish();
+    };
+    panel.addEventListener('transitionend', onEnd);
+  }
+  fallbackTimer = setTimeout(finish, duration + 90);
+
+  rafId = raf(() => {
+    rafId = null;
+    if (!active || !detailFlipController.isCurrent(run.token)) return;
+    panel.style.transition = `transform ${duration}ms ${constants.easing}, opacity ${duration}ms ${constants.easing}`;
+    if (hasFlip) {
+      panel.style.transform = flip.transform;
+      panel.style.opacity = '0.2';
+    } else {
+      panel.style.transform = 'translate3d(0, 0, 0) scale(0.95)';
+      panel.style.opacity = '0';
+    }
+  });
+  return true;
+}
+
+function closeModal(options) {
+  const isImmediate = Boolean(options && options.immediate === true);
+  const detailModal = $('detail-modal');
+  const isDetailOpen = state.activeModal === 'detail' && detailModal && !detailModal.hidden;
+  const currentPhase = detailFlipController.getState().phase;
+
+  if (isDetailOpen && !isImmediate && currentPhase !== 'closing' && canAnimateFlip()) {
+    if (startDetailCloseTransition(detailModal)) {
+      return;
+    }
+  }
+
+  detailFlipController.cancel('idle');
+  finalizeCloseModal({ restoreFocus: isDetailOpen && !isImmediate });
 }
 
 /* ---------- Code Copy Enhancement ---------- */
@@ -2127,7 +2692,7 @@ async function confirmDeleteNote() {
 }
 
 /* ---------- Detail Image Carousel & Lightbox ---------- */
-function renderDetailCarousel() {
+function renderDetailCarousel(animateDirection = null) {
   const carousel = $('detail-carousel');
   if (!carousel) return;
   const images = Array.isArray(state.detailImages) ? state.detailImages : [];
@@ -2152,6 +2717,21 @@ function renderDetailCarousel() {
       : `笔记配图 ${state.detailImageIndex + 1}`;
     imgEl.alt = altText;
     imgEl.setAttribute('alt', altText);
+    if (imgEl.classList) {
+      if (carouselSlideTimer != null) {
+        clearTimeout(carouselSlideTimer);
+        carouselSlideTimer = null;
+      }
+      imgEl.classList.remove('is-slide-next', 'is-slide-prev');
+      if ((animateDirection === 'next' || animateDirection === 'prev') && !resolveReducedMotion()) {
+        forceElementReflow(imgEl);
+        imgEl.classList.add(`is-slide-${animateDirection}`);
+        carouselSlideTimer = setTimeout(() => {
+          carouselSlideTimer = null;
+          if (imgEl.classList) imgEl.classList.remove('is-slide-next', 'is-slide-prev');
+        }, 240);
+      }
+    }
   }
   const prevBtn = $('detail-carousel-prev');
   if (prevBtn) prevBtn.hidden = isSingle;
@@ -2213,12 +2793,20 @@ function renderLightbox() {
   }
 }
 
-function setDetailImageIndex(nextIdx) {
+function setDetailImageIndex(nextIdx, direction = null) {
   const total = Array.isArray(state.detailImages) ? state.detailImages.length : 0;
   if (total === 0) return;
-  const normalized = ((Number(nextIdx) || 0) % total + total) % total;
+  const prevIdx = state.detailImageIndex;
+  const rawNext = Number(nextIdx) || 0;
+  const normalized = ((rawNext % total) + total) % total;
+  let resolvedDir = direction;
+  if (resolvedDir !== 'next' && resolvedDir !== 'prev') {
+    if (normalized > prevIdx) resolvedDir = 'next';
+    else if (normalized < prevIdx) resolvedDir = 'prev';
+    else resolvedDir = null;
+  }
   state.detailImageIndex = normalized;
-  renderDetailCarousel();
+  renderDetailCarousel(resolvedDir);
   if (state.lightboxOpen) {
     renderLightbox();
   }
@@ -2311,8 +2899,26 @@ function renderDetail(note, loading = false) {
   syncDetailCommentCount(note.commentCount);
 }
 
-function openDetail(id) {
+function openDetail(id, options = {}) {
   const key = String(id);
+  const detailModal = $('detail-modal');
+  const wasDetailOpen = Boolean(state.activeModal === 'detail' && detailModal && !detailModal.hidden && detailFlipController.getState().phase !== 'closing');
+  const sourceEl = (options && options.sourceEl) ? options.sourceEl : null;
+  const shouldAnimateOpen = !wasDetailOpen && !(options && options.immediate === true) && canAnimateFlip();
+  const firstRect = (shouldAnimateOpen && sourceEl)
+    ? (() => {
+        const rect = safeGetRect(sourceEl);
+        return (rect && isRectNearViewportSafe(rect, getViewportSize())) ? rect : null;
+      })()
+    : null;
+
+  state.detailSourceNoteId = sourceEl ? key : null;
+  if (sourceEl) {
+    lastDetailTriggerEl = sourceEl;
+  } else if (!wasDetailOpen) {
+    lastDetailTriggerEl = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+  }
+
   const cached = state.notes.find((n) => String(n.id) === key);
   state.detailNote = cached ? { ...cached } : null;
   state.detailImages = cached ? normalizeNoteImages(cached) : [];
@@ -2338,6 +2944,9 @@ function openDetail(id) {
   const layoutEl = getDetailLayoutEl(scrollEl);
   if (layoutEl && layoutEl !== scrollEl) layoutEl.scrollTop = 0;
   renderDetail(state.detailNote, !cached);
+  if (shouldAnimateOpen && detailModal) {
+    startDetailOpenTransition(detailModal, firstRect);
+  }
   fetchDetail(key);
   loadComments(key);
 }
@@ -2648,6 +3257,13 @@ async function toggleCommentLike(commentId) {
   target.liked = nextLiked;
   target.likeCount = nextCount;
   renderComments();
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    const commentNodes = Array.from(document.querySelectorAll('[data-comment-id]'));
+    const matchNode = commentNodes.find((el) => el && el.dataset && String(el.dataset.commentId) === key);
+    if (matchNode && typeof matchNode.querySelector === 'function') {
+      triggerMicroPulse(matchNode.querySelector('.comment-like-btn'));
+    }
+  }
 
   state.commentLikeInFlight.add(key);
   try {
@@ -2790,6 +3406,13 @@ async function toggleLike(id) {
   const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
 
   applyLikeToViews(key, nextLiked, nextCount);
+  if (state.detailNote && String(state.detailNote.id) === key) {
+    triggerMicroPulse($('detail-like-btn'));
+  }
+  const likeCard = findVisibleSourceCard(key);
+  if (likeCard && typeof likeCard.querySelector === 'function') {
+    triggerMicroPulse(likeCard.querySelector('.like-btn'));
+  }
   state.likeInFlight.add(key);
   try {
     const result = await api(`/api/notes/${encodeURIComponent(key)}/like`, { method: 'POST', body: '{}' });
@@ -2916,6 +3539,13 @@ async function toggleBookmark(id) {
     const bookmarkCount = normalizeBookmarkCount(result.data.bookmarkCount);
     const folderIds = normalizeFolderIds(result.data.folderIds);
     applyBookmarkToViews(key, bookmarked, bookmarkCount, folderIds);
+    if (state.detailNote && String(state.detailNote.id) === key) {
+      triggerMicroPulse($('detail-bookmark-btn'));
+    }
+    const bookmarkCard = findVisibleSourceCard(key);
+    if (bookmarkCard && typeof bookmarkCard.querySelector === 'function') {
+      triggerMicroPulse(bookmarkCard.querySelector('.bookmark-btn'));
+    }
 
     if (state.viewMode === 'bookmarks') {
       removeNoteFromBookmarksViewIfNeeded(key, bookmarked, folderIds);
@@ -3046,6 +3676,10 @@ function renderProfileTabs() {
     el.classList.toggle('is-active', active);
     el.setAttribute('aria-selected', String(active));
   });
+  const profileTabs = (typeof document !== 'undefined' && typeof document.querySelector === 'function')
+    ? document.querySelector('.profile-tabs')
+    : null;
+  if (profileTabs) syncTabIndicator(profileTabs, '.profile-tab.is-active');
 }
 
 function renderProfilePagination() {
@@ -3295,7 +3929,9 @@ async function openProfileModal(userId, options = {}) {
 
   modal.hidden = false;
   document.body.classList.add('modal-open');
+  syncAllTabIndicators();
   await loadProfile({ tab: state.profileTab, append: false });
+  syncAllTabIndicators();
 }
 
 function closeProfileModal({ refreshFollowing = true } = {}) {
@@ -3331,6 +3967,7 @@ async function toggleProfileFollow() {
 
   const targetId = String(state.profileUserId);
   const wasFollowing = Boolean(state.profileData.isFollowing);
+  let followSucceeded = false;
   state.profileFollowInFlight = true;
   state.profileError = '';
   renderProfileHeader();
@@ -3364,6 +4001,7 @@ async function toggleProfileFollow() {
       }
       state.profileMutatedFollow = true;
     }
+    followSucceeded = true;
     if (state.feed === 'following') {
       loadNotes();
     }
@@ -3372,6 +4010,9 @@ async function toggleProfileFollow() {
   } finally {
     state.profileFollowInFlight = false;
     renderProfileHeader();
+    if (followSucceeded) {
+      triggerMicroPulse($('profile-follow-btn'));
+    }
   }
 }
 
@@ -6035,7 +6676,7 @@ function bindStaticListeners() {
       return;
     }
     const card = e.target.closest('[data-testid="note-card"]');
-    if (card) openDetail(card.dataset.noteId);
+    if (card) openDetail(card.dataset.noteId, { sourceEl: card });
   });
   els.notesGrid.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -6043,7 +6684,7 @@ function bindStaticListeners() {
     const card = e.target.closest('[data-testid="note-card"]');
     if (card && e.target === card) {
       e.preventDefault();
-      openDetail(card.dataset.noteId);
+      openDetail(card.dataset.noteId, { sourceEl: card });
     }
   });
 
@@ -6250,11 +6891,11 @@ function bindStaticListeners() {
   }
   const carouselPrevBtn = $('detail-carousel-prev');
   if (carouselPrevBtn) {
-    carouselPrevBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex - 1));
+    carouselPrevBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex - 1, 'prev'));
   }
   const carouselNextBtn = $('detail-carousel-next');
   if (carouselNextBtn) {
-    carouselNextBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex + 1));
+    carouselNextBtn.addEventListener('click', () => setDetailImageIndex(state.detailImageIndex + 1, 'next'));
   }
   const carouselDots = $('detail-carousel-dots');
   if (carouselDots) {
@@ -6467,9 +7108,21 @@ function bindStaticListeners() {
 
   if (typeof window !== 'undefined' && typeof window?.addEventListener === 'function') {
     window.addEventListener('resize', () => {
-      if (state.notes.length === 0) return;
-      if (getMasonryColumnCount() !== state.lastMasonryCols) {
+      if (state.notes.length > 0 && getMasonryColumnCount() !== state.lastMasonryCols) {
         renderNotes();
+      }
+      const raf = getRafFn();
+      if (raf) {
+        if (tabResizeRafId != null) {
+          const cancelRaf = getCancelRafFn();
+          if (cancelRaf) cancelRaf(tabResizeRafId);
+        }
+        tabResizeRafId = raf(() => {
+          tabResizeRafId = null;
+          syncAllTabIndicators();
+        });
+      } else {
+        syncAllTabIndicators();
       }
     });
   }
@@ -6561,10 +7214,10 @@ function bindStaticListeners() {
       closeSearchDropdown();
     } else if (action === 'image-prev') {
       e.preventDefault();
-      setDetailImageIndex(state.detailImageIndex - 1);
+      setDetailImageIndex(state.detailImageIndex - 1, 'prev');
     } else if (action === 'image-next') {
       e.preventDefault();
-      setDetailImageIndex(state.detailImageIndex + 1);
+      setDetailImageIndex(state.detailImageIndex + 1, 'next');
     } else if (action === 'focus-search') {
       e.preventDefault();
       els.searchInput.focus();
@@ -6573,6 +7226,7 @@ function bindStaticListeners() {
 }
 
 async function init() {
+  if (getRafFn()) ensureMotionModule();
   applyTheme(resolveInitialTheme(), { persist: false });
   syncCommandPaletteShortcutHint();
   bindSystemThemeListener();
@@ -6582,6 +7236,7 @@ async function init() {
   renderTagBar();
   updateSearchClear();
   await Promise.all([loadAuth(), loadTags(), loadNotes()]);
+  syncAllTabIndicators();
 }
 
 init();
