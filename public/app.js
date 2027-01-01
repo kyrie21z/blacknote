@@ -87,6 +87,9 @@ const state = {
   detailSourceNoteId: null,
   detailImages: [],
   detailImageIndex: 0,
+  zenMode: false,
+  typoPopoverOpen: false,
+  readingTypography: { fontSize: 'md', lineHeight: 'normal' },
   lightboxOpen: false,
   detailSeq: 0,
   revisionsOpen: false,
@@ -2404,6 +2407,7 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
   state.detailImageIndex = 0;
   resetCopyNoteLinkButton({ hide: true });
   resetRevisionsPanel({ hideButton: true });
+  resetDetailReadingControls({ hideControls: true });
   if (wasDetail) {
     syncUrlNoteParam(null);
   }
@@ -2637,6 +2641,7 @@ function closeDetail(options = {}) {
   }
   resetCopyNoteLinkButton({ hide: true });
   resetRevisionsPanel({ hideButton: true });
+  resetDetailReadingControls({ hideControls: true });
   syncUrlNoteParam(null);
 }
 
@@ -2649,6 +2654,7 @@ function closeModal(options) {
   if (isDetailOpen) {
     resetCopyNoteLinkButton({ hide: true });
     resetRevisionsPanel({ hideButton: true });
+    resetDetailReadingControls({ hideControls: true });
     syncUrlNoteParam(null);
   }
 
@@ -2966,6 +2972,282 @@ function updateActiveTocOnScroll() {
     }
   }
   setActiveTocHeading(activeId);
+}
+
+/* ---------- F16: Immersive Zen Mode, Sticky Reading Progress & Typography ---------- */
+const READING_TYPOGRAPHY_STORAGE_KEY = 'blacknote_reading_typography_v1';
+const VALID_TYPO_FONT_SIZES = new Set(['sm', 'md', 'lg']);
+const VALID_TYPO_LINE_HEIGHTS = new Set(['compact', 'normal', 'relaxed']);
+const DEFAULT_READING_TYPOGRAPHY = Object.freeze({ fontSize: 'md', lineHeight: 'normal' });
+
+function normalizeReadingTypography(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_READING_TYPOGRAPHY };
+  }
+  const fontSize = VALID_TYPO_FONT_SIZES.has(raw.fontSize) ? raw.fontSize : DEFAULT_READING_TYPOGRAPHY.fontSize;
+  const lineHeight = VALID_TYPO_LINE_HEIGHTS.has(raw.lineHeight) ? raw.lineHeight : DEFAULT_READING_TYPOGRAPHY.lineHeight;
+  return { fontSize, lineHeight };
+}
+
+function getReadingTypographyStorage() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      return localStorage;
+    }
+  } catch (_) {
+    // Ignore storage access errors in restricted/private contexts.
+  }
+  return null;
+}
+
+function loadReadingTypography() {
+  const storage = getReadingTypographyStorage();
+  if (!storage) return { ...DEFAULT_READING_TYPOGRAPHY };
+  try {
+    const raw = storage.getItem(READING_TYPOGRAPHY_STORAGE_KEY);
+    if (!raw || typeof raw !== 'string') return { ...DEFAULT_READING_TYPOGRAPHY };
+    const parsed = JSON.parse(raw);
+    return normalizeReadingTypography(parsed);
+  } catch (_) {
+    return { ...DEFAULT_READING_TYPOGRAPHY };
+  }
+}
+
+function saveReadingTypography(prefs) {
+  const normalized = normalizeReadingTypography(prefs);
+  const storage = getReadingTypographyStorage();
+  if (!storage || typeof storage.setItem !== 'function') return false;
+  try {
+    storage.setItem(READING_TYPOGRAPHY_STORAGE_KEY, JSON.stringify(normalized));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function syncTypographyButtonStates(prefs) {
+  const sizeIds = {
+    sm: 'typo-size-sm',
+    md: 'typo-size-md',
+    lg: 'typo-size-lg',
+  };
+  const leadingIds = {
+    compact: 'typo-leading-compact',
+    normal: 'typo-leading-normal',
+    relaxed: 'typo-leading-relaxed',
+  };
+  const updateBtn = (btn, active) => {
+    if (!btn) return;
+    if (typeof btn.setAttribute === 'function') {
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (btn.classList && typeof btn.classList.toggle === 'function') {
+      btn.classList.toggle('is-active', active);
+    }
+  };
+
+  Object.entries(sizeIds).forEach(([key, id]) => {
+    updateBtn($(id), prefs.fontSize === key);
+  });
+  Object.entries(leadingIds).forEach(([key, id]) => {
+    updateBtn($(id), prefs.lineHeight === key);
+  });
+
+  const popover = $('detail-typo-popover');
+  if (popover && typeof popover.querySelectorAll === 'function') {
+    popover.querySelectorAll('[data-typo-size]').forEach((btn) => {
+      const val = (btn.dataset && btn.dataset.typoSize) ||
+        (typeof btn.getAttribute === 'function' ? btn.getAttribute('data-typo-size') : '');
+      if (val) updateBtn(btn, prefs.fontSize === val);
+    });
+    popover.querySelectorAll('[data-typo-leading]').forEach((btn) => {
+      const val = (btn.dataset && btn.dataset.typoLeading) ||
+        (typeof btn.getAttribute === 'function' ? btn.getAttribute('data-typo-leading') : '');
+      if (val) updateBtn(btn, prefs.lineHeight === val);
+    });
+  }
+}
+
+function applyReadingTypography(prefs, { persist = false } = {}) {
+  const normalized = normalizeReadingTypography(prefs);
+  state.readingTypography = normalized;
+  const detailModal = $('detail-modal');
+  const detailArticle = $('detail-article');
+  [detailModal, detailArticle].forEach((el) => {
+    if (el && typeof el.setAttribute === 'function') {
+      el.setAttribute('data-font-size', normalized.fontSize);
+      el.setAttribute('data-line-height', normalized.lineHeight);
+    }
+  });
+  syncTypographyButtonStates(normalized);
+  if (persist) {
+    saveReadingTypography(normalized);
+  }
+  updateDetailReadingProgress();
+  return normalized;
+}
+
+function setTypoPopoverOpen(open) {
+  const next = Boolean(open);
+  state.typoPopoverOpen = next;
+  const popover = $('detail-typo-popover');
+  const toggleBtn = $('toggle-typo-popover-btn');
+  if (popover) popover.hidden = !next;
+  if (toggleBtn && typeof toggleBtn.setAttribute === 'function') {
+    toggleBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  }
+  return next;
+}
+
+function closeTypoPopover() {
+  return setTypoPopoverOpen(false);
+}
+
+function toggleTypoPopover(force) {
+  const next = typeof force === 'boolean' ? force : !state.typoPopoverOpen;
+  return setTypoPopoverOpen(next);
+}
+
+function computeScrollProgress(scrollTop, scrollHeight, clientHeight) {
+  const sh = Number(scrollHeight);
+  if (!Number.isFinite(sh) || sh <= 0) return 0;
+  const rawCh = Number(clientHeight);
+  const ch = Number.isFinite(rawCh) && rawCh > 0 ? rawCh : 0;
+  if (sh <= ch) return 100;
+  const rawTop = Number(scrollTop);
+  const top = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 0;
+  const maxScroll = sh - ch;
+  if (maxScroll <= 0) return 100;
+  return Math.max(0, Math.min(100, Math.round((top / maxScroll) * 100)));
+}
+
+function formatReadingCountNumber(value) {
+  const n = Math.max(0, Math.floor(Number(value) || 0));
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function resolveNoteReadingMeta(note) {
+  if (note && note.reading_meta && typeof note.reading_meta === 'object') {
+    const charCount = Number(note.reading_meta.char_count);
+    const wordCount = Number(note.reading_meta.word_count);
+    const estMin = Number(note.reading_meta.estimated_minutes);
+    if (Number.isFinite(wordCount) && wordCount >= 0 && Number.isFinite(estMin) && estMin >= 1) {
+      return {
+        char_count: Number.isFinite(charCount) && charCount >= 0 ? Math.floor(charCount) : Math.floor(wordCount),
+        word_count: Math.floor(wordCount),
+        estimated_minutes: Math.max(1, Math.ceil(estMin)),
+      };
+    }
+  }
+  const raw = note && typeof note.content === 'string' && note.content.trim()
+    ? note.content
+    : (note && typeof note.summary === 'string' ? note.summary : '');
+  const stripped = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^[ \t]{0,3}(?:[-*_][ \t]*){3,}$/gm, '')
+    .replace(/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gm, '')
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]{0,3}(?:>[ \t]?)+/gm, '')
+    .replace(/^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+/gm, '')
+    .replace(/`+/g, '')
+    .replace(/(\*\*|__|~~|\*)/g, '')
+    .replace(/(^|[^\w])_+|_+([^\w]|$)/g, '$1$2')
+    .replace(/\|/g, ' ');
+  const charCount = stripped.replace(/\s+/g, '').length;
+  const cjkMatches = stripped.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjk = stripped.replace(/[\u3400-\u9FFF\uF900-\uFAFF]/g, ' ');
+  const latinMatches = nonCjk.match(/[A-Za-z0-9_+#.-]+/g);
+  const latinCount = latinMatches
+    ? latinMatches.reduce((acc, token) => acc + (/[A-Za-z0-9]/.test(token) ? 1 : 0), 0)
+    : 0;
+  const wordCount = cjkCount + latinCount;
+  const estimatedMinutes = Math.max(1, Math.ceil(wordCount / 300));
+  return {
+    char_count: charCount,
+    word_count: wordCount,
+    estimated_minutes: estimatedMinutes,
+  };
+}
+
+function formatReadingMetaLabel(note) {
+  if (!note) return '';
+  const meta = resolveNoteReadingMeta(note);
+  return `预计阅读 ${meta.estimated_minutes} 分钟 · ${formatReadingCountNumber(meta.word_count)} 字`;
+}
+
+function updateDetailReadingProgress(explicitScrollEl = null) {
+  const scrollEl = explicitScrollEl || getDetailScrollContainer() || $('detail-scroll');
+  const scrollTop = scrollEl && scrollEl.scrollTop !== undefined ? scrollEl.scrollTop : 0;
+  const scrollHeight = scrollEl && scrollEl.scrollHeight !== undefined ? scrollEl.scrollHeight : 0;
+  const clientHeight = scrollEl && scrollEl.clientHeight !== undefined ? scrollEl.clientHeight : 0;
+  const pct = computeScrollProgress(scrollTop, scrollHeight, clientHeight);
+  const barEl = $('detail-reading-progress-bar');
+  const pctEl = $('detail-reading-progress-pct');
+  if (barEl && barEl.style) {
+    barEl.style.width = `${pct}%`;
+  }
+  if (pctEl) {
+    pctEl.textContent = `${pct}%`;
+  }
+  return pct;
+}
+
+function toggleZenMode(force) {
+  const next = typeof force === 'boolean' ? force : !state.zenMode;
+  state.zenMode = next;
+  if (next && state.revisionsOpen) {
+    closeRevisionsPanel();
+  }
+  const detailModal = $('detail-modal');
+  if (detailModal) {
+    if (detailModal.classList && typeof detailModal.classList.toggle === 'function') {
+      detailModal.classList.toggle('is-zen-mode', next);
+    }
+    if (typeof detailModal.setAttribute === 'function' && typeof detailModal.removeAttribute === 'function') {
+      if (next) {
+        detailModal.setAttribute('data-zen', 'true');
+      } else {
+        detailModal.removeAttribute('data-zen');
+      }
+    }
+  }
+  const zenBtn = $('toggle-zen-mode-btn');
+  if (zenBtn) {
+    if (typeof zenBtn.setAttribute === 'function') {
+      zenBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
+      zenBtn.setAttribute('aria-label', next ? '退出禅模式' : '进入禅模式');
+    }
+    if (zenBtn.classList && typeof zenBtn.classList.toggle === 'function') {
+      zenBtn.classList.toggle('is-active', next);
+    }
+    zenBtn.textContent = next ? '退出禅模式' : '禅模式';
+  }
+  updateDetailReadingProgress();
+  updateActiveTocOnScroll();
+  return next;
+}
+
+function resetDetailReadingControls({ hideControls = true } = {}) {
+  closeTypoPopover();
+  toggleZenMode(false);
+  if (hideControls) {
+    const typoBtn = $('toggle-typo-popover-btn');
+    const zenBtn = $('toggle-zen-mode-btn');
+    const progressEl = $('detail-reading-progress');
+    const timeLabelEl = $('detail-reading-time-label');
+    const pctEl = $('detail-reading-progress-pct');
+    const barEl = $('detail-reading-progress-bar');
+    if (typoBtn) typoBtn.hidden = true;
+    if (zenBtn) zenBtn.hidden = true;
+    if (progressEl) progressEl.hidden = true;
+    if (timeLabelEl) timeLabelEl.textContent = '';
+    if (pctEl) pctEl.textContent = '0%';
+    if (barEl && barEl.style) barEl.style.width = '0%';
+  }
 }
 
 function scrollDetailToHeading(headingId) {
@@ -4554,11 +4836,17 @@ async function handleRollbackRevision(revId) {
   if (state.detailNote && String(state.detailNote.id) === noteId) {
     state.detailNote = { ...state.detailNote, ...merged };
     renderDetail(state.detailNote, false);
+    const readingTimeLabelEl = $('detail-reading-time-label');
+    if (readingTimeLabelEl) {
+      readingTimeLabelEl.textContent = formatReadingMetaLabel(state.detailNote);
+    }
+    updateDetailReadingProgress();
   }
 
   await loadNoteRevisions(noteId, {
     selectRevisionId: result.data.revision ? result.data.revision.id : null,
   });
+  updateDetailReadingProgress();
   showBookmarkToast(`已回滚至 v${fromRev} 并生成 v${totalRevs}`);
 }
 
@@ -4572,6 +4860,10 @@ function renderDetail(note, loading = false) {
   const deleteBtn = $('detail-delete-btn');
   const copyLinkBtn = $('copy-note-link-btn');
   const exportBtn = $('open-export-card-btn');
+  const typoBtn = $('toggle-typo-popover-btn');
+  const zenBtn = $('toggle-zen-mode-btn');
+  const readingProgressEl = $('detail-reading-progress');
+  const readingTimeLabelEl = $('detail-reading-time-label');
   const readingTimeEl = $('detail-reading-time');
   const tagsEl = $('detail-tags');
   const bodyEl = $('detail-body');
@@ -4597,6 +4889,7 @@ function renderDetail(note, loading = false) {
     if (exportBtn) exportBtn.hidden = true;
     resetCopyNoteLinkButton({ hide: true });
     resetRevisionsPanel({ hideButton: true });
+    resetDetailReadingControls({ hideControls: true });
     if (quoteCountEl) {
       quoteCountEl.textContent = '0';
       quoteCountEl.hidden = true;
@@ -4635,11 +4928,16 @@ function renderDetail(note, loading = false) {
   if (editBtn) editBtn.hidden = !canEdit;
   if (deleteBtn) deleteBtn.hidden = !canDelete;
   if (exportBtn) exportBtn.hidden = false;
+  if (typoBtn) typoBtn.hidden = false;
+  if (zenBtn) zenBtn.hidden = false;
   if (copyNoteLinkNoteId !== null && copyNoteLinkNoteId !== String(note.id)) {
     resetCopyNoteLinkButton();
   }
   if (copyLinkBtn) copyLinkBtn.hidden = false;
   syncRevisionToggleButton(note);
+  applyReadingTypography(state.readingTypography, { persist: false });
+  if (readingProgressEl) readingProgressEl.hidden = false;
+  if (readingTimeLabelEl) readingTimeLabelEl.textContent = formatReadingMetaLabel(note);
   if (!canDelete) hideDeleteConfirm();
   const quoteCount = Math.max(0, Number(note.quoteCount) || 0);
   if (quoteCountEl) {
@@ -4667,6 +4965,7 @@ function renderDetail(note, loading = false) {
   syncLikeButton(likeBtn, note.liked, note.likeCount);
   syncBookmarkButton(bookmarkBtn, note.bookmarked, note.bookmarkCount);
   syncDetailCommentCount(note.commentCount);
+  updateDetailReadingProgress();
 }
 
 function openNoteDetail(id, options = {}) {
@@ -7714,7 +8013,22 @@ async function handleExportCardCopy() {
   }
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false, commandPaletteOpen = false, deleteConfirmOpen = false, dmModalOpen = false) {
+function resolveGlobalKeyAction(
+  event,
+  activeModal,
+  bookmarkModalOpen = false,
+  lightboxOpen = false,
+  detailImageCount = 0,
+  profileModalOpen = false,
+  searchDropdownOpen = false,
+  exportCardOpen = false,
+  commandPaletteOpen = false,
+  deleteConfirmOpen = false,
+  dmModalOpen = false,
+  typoPopoverOpen = false,
+  zenMode = false,
+  revisionsOpen = false
+) {
   if (!event) return null;
   if (isCommandPaletteShortcutFallback(event)) {
     if (commandPaletteOpen) return 'toggle-command-palette';
@@ -7722,15 +8036,33 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     return 'toggle-command-palette';
   }
   if (event.key === 'Escape') {
+    if (isCommandPaletteImeComposingFallback(event)) return null;
     if (commandPaletteOpen) return 'close-command-palette';
     if (lightboxOpen) return 'close-lightbox';
     if (exportCardOpen) return 'close-export-card-modal';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
     if (dmModalOpen) return 'close-dm-modal';
     if (profileModalOpen) return 'close-profile-modal';
+    if (activeModal === 'detail') {
+      if (typoPopoverOpen) return 'close-typo-popover';
+      if (revisionsOpen) return 'close-revisions-panel';
+      if (zenMode) return 'exit-zen-mode';
+      return 'close-modal';
+    }
     if (activeModal) return 'close-modal';
     if (searchDropdownOpen) return 'close-search-dropdown';
     return null;
+  }
+  if (String(event.key || '').toLowerCase() === 'z') {
+    if (event.ctrlKey || event.metaKey || event.altKey || isCommandPaletteImeComposingFallback(event)) {
+      return null;
+    }
+    if (isEditableTarget(event.target)) return null;
+    if (activeModal !== 'detail') return null;
+    if (commandPaletteOpen || lightboxOpen || exportCardOpen || bookmarkModalOpen || dmModalOpen || profileModalOpen || deleteConfirmOpen) {
+      return null;
+    }
+    return 'toggle-zen-mode';
   }
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     if (commandPaletteOpen) return null;
@@ -8888,6 +9220,55 @@ function bindStaticListeners() {
     }
   });
   $('detail-close-btn').addEventListener('click', () => closeDetail());
+  const toggleTypoPopoverBtn = $('toggle-typo-popover-btn');
+  if (toggleTypoPopoverBtn) {
+    toggleTypoPopoverBtn.addEventListener('click', (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      toggleTypoPopover();
+    });
+  }
+  const toggleZenModeBtn = $('toggle-zen-mode-btn');
+  if (toggleZenModeBtn) {
+    toggleZenModeBtn.addEventListener('click', () => {
+      toggleZenMode();
+    });
+  }
+  ['sm', 'md', 'lg'].forEach((sizeKey) => {
+    const btn = $(`typo-size-${sizeKey}`);
+    if (btn && typeof btn.addEventListener === 'function') {
+      btn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        applyReadingTypography({ ...state.readingTypography, fontSize: sizeKey }, { persist: true });
+      });
+    }
+  });
+  ['compact', 'normal', 'relaxed'].forEach((leadingKey) => {
+    const btn = $(`typo-leading-${leadingKey}`);
+    if (btn && typeof btn.addEventListener === 'function') {
+      btn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        applyReadingTypography({ ...state.readingTypography, lineHeight: leadingKey }, { persist: true });
+      });
+    }
+  });
+  const detailTypoPopover = $('detail-typo-popover');
+  if (detailTypoPopover && typeof detailTypoPopover.addEventListener === 'function') {
+    detailTypoPopover.addEventListener('click', (e) => {
+      const target = e && e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('[data-typo-size], [data-typo-leading]')
+        : null;
+      if (!target) return;
+      const sizeVal = (target.dataset && target.dataset.typoSize) ||
+        (typeof target.getAttribute === 'function' ? target.getAttribute('data-typo-size') : '');
+      const leadingVal = (target.dataset && target.dataset.typoLeading) ||
+        (typeof target.getAttribute === 'function' ? target.getAttribute('data-typo-leading') : '');
+      if (sizeVal && VALID_TYPO_FONT_SIZES.has(sizeVal)) {
+        applyReadingTypography({ ...state.readingTypography, fontSize: sizeVal }, { persist: true });
+      } else if (leadingVal && VALID_TYPO_LINE_HEIGHTS.has(leadingVal)) {
+        applyReadingTypography({ ...state.readingTypography, lineHeight: leadingVal }, { persist: true });
+      }
+    });
+  }
   const toggleRevisionsBtn = $('toggle-revisions-btn');
   if (toggleRevisionsBtn) {
     toggleRevisionsBtn.addEventListener('click', toggleRevisionsPanel);
@@ -9031,11 +9412,24 @@ function bindStaticListeners() {
   }
   const detailScroll = $('detail-scroll');
   if (detailScroll && typeof detailScroll.addEventListener === 'function') {
-    detailScroll.addEventListener('scroll', updateActiveTocOnScroll);
+    detailScroll.addEventListener('scroll', () => {
+      updateDetailReadingProgress(detailScroll);
+      updateActiveTocOnScroll();
+    });
   }
   const detailLayout = getDetailLayoutEl(detailScroll);
   if (detailLayout && detailLayout !== detailScroll && typeof detailLayout.addEventListener === 'function') {
-    detailLayout.addEventListener('scroll', updateActiveTocOnScroll);
+    detailLayout.addEventListener('scroll', () => {
+      updateDetailReadingProgress(detailLayout);
+      updateActiveTocOnScroll();
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', () => {
+      if (state.activeModal === 'detail') {
+        updateDetailReadingProgress();
+      }
+    });
   }
   const detailAuthorBtn = $('detail-author');
   if (detailAuthorBtn) {
@@ -9702,23 +10096,6 @@ function bindStaticListeners() {
       closeExportCardModal();
       return;
     }
-    if (
-      e.key === 'Escape' &&
-      state.activeModal === 'detail' &&
-      state.revisionsOpen &&
-      !state.lightboxOpen &&
-      !state.commandPaletteOpen &&
-      !state.exportCardOpen &&
-      state.bookmarkModalNoteId === null &&
-      !state.dmModalOpen &&
-      !state.profileModalOpen &&
-      !isCommandPaletteImeComposingFallback(e)
-    ) {
-      e.preventDefault();
-      if (typeof e.stopPropagation === 'function') e.stopPropagation();
-      closeRevisionsPanel({ restoreFocus: true });
-      return;
-    }
     const bookmarkModalOpen = state.bookmarkModalNoteId !== null;
     const action = resolveGlobalKeyAction(
       e,
@@ -9731,7 +10108,10 @@ function bindStaticListeners() {
       state.exportCardOpen,
       state.commandPaletteOpen,
       isDeleteConfirmOpen(),
-      state.dmModalOpen
+      state.dmModalOpen,
+      state.typoPopoverOpen,
+      state.zenMode,
+      state.revisionsOpen
     );
     if (action === 'toggle-command-palette') {
       e.preventDefault();
@@ -9756,6 +10136,20 @@ function bindStaticListeners() {
     } else if (action === 'close-profile-modal') {
       e.preventDefault();
       closeProfileModal();
+    } else if (action === 'close-typo-popover') {
+      e.preventDefault();
+      closeTypoPopover();
+    } else if (action === 'close-revisions-panel') {
+      e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      closeRevisionsPanel({ restoreFocus: true });
+    } else if (action === 'exit-zen-mode') {
+      e.preventDefault();
+      toggleZenMode(false);
+    } else if (action === 'toggle-zen-mode') {
+      if (state.mentionOpen) return;
+      e.preventDefault();
+      toggleZenMode();
     } else if (action === 'close-modal') {
       e.preventDefault();
       closeModal();
@@ -11342,6 +11736,14 @@ function bindMentionAutocomplete() {
   }
 
   document.addEventListener('click', (e) => {
+    if (state.typoPopoverOpen) {
+      const target = e && e.target;
+      const insidePopover = target && typeof target.closest === 'function' && target.closest('#detail-typo-popover');
+      const onTrigger = target === $('toggle-typo-popover-btn') || (target && typeof target.closest === 'function' && target.closest('#toggle-typo-popover-btn'));
+      if (!insidePopover && !onTrigger) {
+        closeTypoPopover();
+      }
+    }
     if (!state.mentionOpen) return;
     const target = e.target;
     if (target === state.mentionInputEl) return;
@@ -11353,6 +11755,7 @@ function bindMentionAutocomplete() {
 async function init() {
   if (getRafFn()) ensureMotionModule();
   applyTheme(resolveInitialTheme(), { persist: false });
+  applyReadingTypography(loadReadingTypography(), { persist: false });
   syncCommandPaletteShortcutHint();
   bindSystemThemeListener();
   bindStaticListeners();

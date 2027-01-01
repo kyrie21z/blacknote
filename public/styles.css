@@ -1151,11 +1151,13 @@ a { color: inherit; }
   box-shadow: var(--shadow-lg);
 }
 .detail-panel {
+  position: relative;
   width: min(1120px, 100%);
   max-width: 1120px;
   height: min(84vh, 800px);
   overflow: hidden;
   transform-origin: center center;
+  transition: max-width 220ms ease, width 220ms ease, height 220ms ease;
 }
 .auth-panel { max-width: 430px; }
 .compose-panel { max-width: 760px; }
@@ -1218,10 +1220,11 @@ a { color: inherit; }
   overflow: hidden;
 }
 .detail-content-col {
+  --detail-pad-x: 32px;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 28px 32px 36px;
+  padding: 0 var(--detail-pad-x) 36px;
   scrollbar-color: var(--line) var(--paper);
   scrollbar-width: thin;
 }
@@ -4367,10 +4370,11 @@ mark.cmd-match {
     overscroll-behavior: contain;
   }
   .detail-content-col {
+    --detail-pad-x: 20px;
     flex: 0 0 auto;
     min-height: auto;
     overflow: visible;
-    padding: 22px 20px 24px;
+    padding: 0 var(--detail-pad-x) 24px;
   }
   .detail-comments-col {
     flex: 0 0 auto;
@@ -4576,7 +4580,13 @@ mark.cmd-match {
   .comment-like-btn:active,
   .profile-follow-btn:active,
   #detail-modal,
-  .detail-panel {
+  .detail-panel,
+  .detail-reading-progress-bar,
+  .detail-typo-btn,
+  .detail-zen-btn,
+  .typo-option-btn,
+  #detail-modal.is-zen-mode .detail-panel,
+  #detail-modal.is-zen-mode #detail-article {
     transition: none !important;
     animation: none !important;
   }
@@ -5813,6 +5823,297 @@ mark.cmd-match {
   }
   .markdown-body .code-block-body pre {
     font-size: 12px;
+  }
+}
+
+/* ---------- F16: Immersive Zen Mode, Sticky Reading Progress & Typography Preferences ---------- */
+.detail-typo-btn,
+.detail-zen-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line);
+  background: var(--white);
+  color: var(--ink);
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.detail-typo-btn:hover,
+.detail-typo-btn:focus-visible,
+.detail-zen-btn:hover,
+.detail-zen-btn:focus-visible {
+  border-color: var(--black);
+  color: var(--black);
+  background: var(--paper);
+}
+.detail-typo-btn[aria-expanded="true"],
+.detail-zen-btn.is-active,
+.detail-zen-btn[aria-pressed="true"] {
+  border-color: var(--black);
+  background: var(--black);
+  color: var(--white);
+}
+.detail-typo-btn[aria-expanded="true"]:hover,
+.detail-zen-btn.is-active:hover,
+.detail-zen-btn[aria-pressed="true"]:hover {
+  border-color: var(--black);
+  background: var(--black);
+  color: var(--white);
+}
+
+.detail-typo-anchor {
+  position: relative;
+  flex: 0 0 auto;
+  height: 0;
+  z-index: 25;
+}
+.detail-typo-popover {
+  position: absolute;
+  top: 6px;
+  right: 16px;
+  z-index: 30;
+  width: min(272px, calc(100% - 24px));
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding: 12px 14px;
+  background: var(--white);
+  border: 1px solid var(--black);
+  border-radius: 2px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.detail-typo-popover[hidden] {
+  display: none;
+}
+.typo-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.typo-control-label {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.typo-option-group {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--paper);
+}
+.typo-option-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.typo-option-btn:last-child {
+  border-right: 0;
+}
+.typo-option-btn:hover,
+.typo-option-btn:focus-visible {
+  background: var(--surface);
+  color: var(--black);
+}
+.typo-option-btn.is-active,
+.typo-option-btn[aria-pressed="true"] {
+  background: var(--black);
+  color: var(--white);
+}
+
+/* Sticky Reading Progress Bar */
+.detail-reading-progress {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  margin: 0 calc(var(--detail-pad-x) * -1) 20px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
+.detail-reading-progress[hidden] {
+  display: none;
+}
+.detail-reading-progress-track {
+  width: 100%;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+.detail-reading-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--black);
+  transition: width 120ms ease-out;
+}
+.detail-reading-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px var(--detail-pad-x);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.detail-reading-time-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.detail-reading-progress-pct {
+  flex: 0 0 auto;
+  color: var(--black);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.detail-reading-progress[hidden] ~ .detail-article {
+  padding-top: 24px;
+}
+
+/* Typography CSS Variables on #detail-body */
+#detail-modal[data-font-size="sm"],
+#detail-article[data-font-size="sm"] {
+  --reader-font-size: 14px;
+}
+#detail-modal[data-font-size="md"],
+#detail-article[data-font-size="md"] {
+  --reader-font-size: 15.5px;
+}
+#detail-modal[data-font-size="lg"],
+#detail-article[data-font-size="lg"] {
+  --reader-font-size: 17.5px;
+}
+#detail-modal[data-line-height="compact"],
+#detail-article[data-line-height="compact"] {
+  --reader-line-height: 1.58;
+}
+#detail-modal[data-line-height="normal"],
+#detail-article[data-line-height="normal"] {
+  --reader-line-height: 1.78;
+}
+#detail-modal[data-line-height="relaxed"],
+#detail-article[data-line-height="relaxed"] {
+  --reader-line-height: 2.02;
+}
+#detail-body {
+  font-size: var(--reader-font-size, 15.5px);
+  line-height: var(--reader-line-height, 1.78);
+}
+
+/* Zen Mode Focused Reading Canvas */
+#detail-modal.is-zen-mode .detail-panel,
+#detail-modal[data-zen="true"] .detail-panel {
+  width: min(960px, 100%);
+  max-width: 960px;
+  height: min(92vh, 920px);
+}
+#detail-modal.is-zen-mode .detail-layout,
+#detail-modal[data-zen="true"] .detail-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+#detail-modal.is-zen-mode #detail-comments-col,
+#detail-modal[data-zen="true"] #detail-comments-col,
+#detail-modal.is-zen-mode .detail-interaction-bar,
+#detail-modal[data-zen="true"] .detail-interaction-bar,
+#detail-modal.is-zen-mode #detail-links-section,
+#detail-modal[data-zen="true"] #detail-links-section,
+#detail-modal.is-zen-mode #detail-community-notes-panel,
+#detail-modal[data-zen="true"] #detail-community-notes-panel {
+  display: none !important;
+}
+#detail-modal.is-zen-mode #detail-article,
+#detail-modal[data-zen="true"] #detail-article {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
+  padding-top: 8px;
+  padding-bottom: 48px;
+}
+#detail-modal.is-zen-mode .detail-carousel,
+#detail-modal[data-zen="true"] .detail-carousel {
+  max-width: 780px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* Responsive mobile 390x844 overflow guards for F16 header, popover, and Zen Mode */
+@media (max-width: 699px) {
+  #detail-modal .modal-header {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px 8px;
+  }
+  #detail-modal .modal-kicker {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #detail-modal .modal-header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    flex-shrink: 1;
+    max-width: 100%;
+    min-width: 0;
+  }
+  #detail-modal .detail-typo-btn,
+  #detail-modal .detail-zen-btn,
+  #detail-modal .detail-revisions-btn,
+  #detail-modal .detail-copy-link-btn,
+  #detail-modal .detail-export-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 11px;
+    max-width: 100%;
+  }
+  #detail-modal .modal-close {
+    width: 28px;
+    height: 28px;
+    font-size: 20px;
+  }
+  .detail-typo-popover {
+    right: 12px;
+    width: min(272px, calc(100% - 24px));
+    max-width: calc(100% - 24px);
+    padding: 10px 12px;
+  }
+  #detail-modal.is-zen-mode .detail-panel,
+  #detail-modal[data-zen="true"] .detail-panel {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    max-height: calc(100vh - 24px);
+  }
+  #detail-modal.is-zen-mode #detail-scroll,
+  #detail-modal[data-zen="true"] #detail-scroll {
+    --detail-pad-x: 16px;
   }
 }
 
