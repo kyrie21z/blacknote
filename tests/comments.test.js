@@ -152,6 +152,8 @@ test('unauthenticated requests return 401 for create, reply, like, and delete', 
   const top = await ctx.post(`/api/notes/${note.id}/comments`, { content: 'first' }, { cookie: author.cookie });
   assert.equal(top.status, 201);
   const commentId = top.body.comment.id;
+  const commentsBefore = ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comments').get().c;
+  const commentLikesBefore = ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comment_likes').get().c;
 
   const createUnauth = await ctx.post(`/api/notes/${note.id}/comments`, { content: 'nope' });
   assert.equal(createUnauth.status, 401);
@@ -169,8 +171,13 @@ test('unauthenticated requests return 401 for create, reply, like, and delete', 
   assert.equal(delUnauth.status, 401);
   assert.deepEqual(delUnauth.body, { error: '请先登录后再删除评论' });
 
-  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comments').get().c, 1);
-  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comment_likes').get().c, 0);
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comments WHERE note_id = ?').get(note.id).c, 1);
+  assert.equal(
+    ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comment_likes WHERE comment_id = ?').get(commentId).c,
+    0
+  );
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comments').get().c, commentsBefore);
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM comment_likes').get().c, commentLikesBefore);
 });
 
 test('comment validation errors, invalid ids, missing parent, and cross-note reply', async (t) => {
@@ -478,15 +485,26 @@ test('commentCount is accurate across note endpoints and like response stays unc
   const c1 = (await ctx.post(`/api/notes/${note.id}/comments`, { content: 'c1' }, { cookie: alice.cookie })).body.comment;
   await ctx.post(`/api/notes/${note.id}/comments`, { content: 'c2', parentId: c1.id }, { cookie: alice.cookie });
 
+  const emptyNote = await createNote(ctx, alice.cookie, {
+    title: 'Zero Comment Note',
+    content: 'No comments here yet.',
+    tags: ['LLM'],
+  });
   const detail = await ctx.get(`/api/notes/${note.id}`);
   assert.equal(detail.status, 200);
   assert.equal(detail.body.note.commentCount, 2);
 
+  const note1Detail = await ctx.get('/api/notes/1');
+  const note1ExpectedComments = ctx.app.db
+    .prepare('SELECT COUNT(*) AS c FROM comments WHERE note_id = 1')
+    .get().c;
+  assert.equal(note1Detail.body.note.commentCount, note1ExpectedComments);
+
   const listLatest = await ctx.get('/api/notes');
   assert.equal(listLatest.body.notes.find((n) => n.id === note.id).commentCount, 2);
-  assert.equal(listLatest.body.notes.find((n) => n.id === 1).commentCount, 0);
+  assert.equal(listLatest.body.notes.find((n) => n.id === emptyNote.id).commentCount, 0);
 
-  const listPopular = await ctx.get('/api/notes?sort=popular');
+  const listPopular = await ctx.get('/api/notes?sort=popular&q=xyzcommentcount');
   assert.equal(listPopular.body.notes.find((n) => n.id === note.id).commentCount, 2);
 
   const listRelevant = await ctx.get('/api/notes?sort=relevant&q=xyzcommentcount');

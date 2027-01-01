@@ -346,7 +346,7 @@ test('GET /api/notes and GET /api/notes/:id expose accurate authorId, updatedAt,
     const listLatest = await ctx.get('/api/notes?sort=latest', { cookie });
     checkPermissions(listLatest.body.notes.find((n) => n.id === noteId), expected);
 
-    const listPopular = await ctx.get('/api/notes?sort=popular', { cookie });
+    const listPopular = await ctx.get('/api/notes?sort=popular&q=PermissionCheck', { cookie });
     checkPermissions(listPopular.body.notes.find((n) => n.id === noteId), expected);
 
     const listRel = await ctx.get('/api/notes?sort=relevant&q=PermissionCheck', { cookie });
@@ -644,7 +644,18 @@ test('editing preserves bookmark state and deleting cascades bookmarks, comments
   t.after(() => checkDb.close());
   assert.equal(checkDb.prepare('SELECT COUNT(*) AS c FROM note_bookmarks WHERE note_id = ?').get(noteId).c, 0);
   assert.equal(checkDb.prepare('SELECT COUNT(*) AS c FROM comments WHERE note_id = ?').get(noteId).c, 0);
-  assert.equal(checkDb.prepare('SELECT COUNT(*) AS c FROM comment_likes').get().c, 0);
+  assert.equal(
+    checkDb
+      .prepare('SELECT COUNT(*) AS c FROM comment_likes WHERE comment_id IN (?, ?)')
+      .get(topComment.body.comment.id, replyComment.body.comment.id).c,
+    0
+  );
+  assert.equal(
+    checkDb
+      .prepare('SELECT COUNT(*) AS c FROM comment_likes WHERE comment_id NOT IN (SELECT id FROM comments)')
+      .get().c,
+    0
+  );
   assert.equal(checkDb.prepare('SELECT COUNT(*) AS c FROM note_likes WHERE note_id = ?').get(noteId).c, 0);
   assert.equal(checkDb.prepare('SELECT COUNT(*) AS c FROM note_tags WHERE note_id = ?').get(noteId).c, 0);
 });

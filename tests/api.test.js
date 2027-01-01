@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
+import { RECOMMENDED_TAGS } from '../src/seed.js';
 
 async function withApp(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bn-api-'));
@@ -320,40 +321,96 @@ test('POST /api/notes validates all field boundaries and returns field errors', 
 
 test('GET /api/notes orders latest and popular/hot with deterministic tie-breaker', async (t) => {
   const ctx = await withApp(t);
-  const latest = await ctx.get('/api/notes');
-  assert.equal(latest.status, 200);
-  assert.equal(latest.body.sort, 'latest');
-  assert.equal(latest.body.total, 6);
+  const fetchAll = async (qs) => {
+    const all = [];
+    let offset = 0;
+    let firstBody = null;
+    while (true) {
+      const sep = qs ? '&' : '';
+      const res = await ctx.get(`/api/notes?${qs}${sep}limit=50&offset=${offset}`);
+      assert.equal(res.status, 200);
+      if (!firstBody) firstBody = res.body;
+      all.push(...res.body.notes);
+      if (!res.body.hasMore) break;
+      offset = res.body.nextOffset;
+    }
+    return { firstBody, notes: all };
+  };
+
+  const latestDefault = await ctx.get('/api/notes');
+  assert.equal(latestDefault.status, 200);
+  assert.equal(latestDefault.body.sort, 'latest');
+  assert.equal(latestDefault.body.total, 54);
+  assert.equal(latestDefault.body.notes.length, 20);
+
+  const latestAll = await fetchAll('sort=latest');
+  assert.equal(latestAll.notes.length, 54);
+  for (let i = 1; i < latestAll.notes.length; i += 1) {
+    const prev = latestAll.notes[i - 1];
+    const curr = latestAll.notes[i];
+    assert.ok(
+      prev.createdAt > curr.createdAt || (prev.createdAt === curr.createdAt && prev.id > curr.id),
+      `latest order violated between ${prev.id} and ${curr.id}`
+    );
+  }
+  const origLatest = latestAll.notes.filter((n) => n.id <= 6);
   assert.deepEqual(
-    latest.body.notes.map((n) => n.id),
+    origLatest.map((n) => n.id),
     [6, 5, 4, 3, 2, 1]
   );
-  assert.ok(latest.body.notes[0].createdAt > latest.body.notes[5].createdAt);
-  assert.equal(latest.body.notes[5].likeCount, 58);
-  assert.equal(latest.body.notes[0].likeCount, 9);
+  assert.equal(origLatest[5].likeCount, 58);
+  assert.equal(origLatest[0].likeCount, 9);
 
-  const popular = await ctx.get('/api/notes?sort=popular');
-  const hot = await ctx.get('/api/notes?sort=hot');
-  assert.deepEqual(popular.body.notes.map((n) => n.id), [1, 3, 2, 4, 5, 6]);
-  assert.deepEqual(hot.body.notes.map((n) => n.id), popular.body.notes.map((n) => n.id));
+  const popularAll = await fetchAll('sort=popular');
+  const hotAll = await fetchAll('sort=hot');
+  assert.equal(popularAll.notes.length, 54);
   assert.deepEqual(
-    popular.body.notes.map((n) => n.likeCount),
-    [58, 42, 42, 27, 19, 9]
+    hotAll.notes.map((n) => n.id),
+    popularAll.notes.map((n) => n.id)
   );
+  for (let i = 1; i < popularAll.notes.length; i += 1) {
+    const prev = popularAll.notes[i - 1];
+    const curr = popularAll.notes[i];
+    assert.ok(
+      prev.likeCount > curr.likeCount ||
+        (prev.likeCount === curr.likeCount &&
+          (prev.createdAt > curr.createdAt || (prev.createdAt === curr.createdAt && prev.id > curr.id))),
+      `popular order violated between ${prev.id} and ${curr.id}`
+    );
+  }
+  // Original notes 1..6 retain exact popular order with tie-breaker (note 3 & note 2 both 42 likes)
+  const origPopular = popularAll.notes.filter((n) => n.id <= 6);
+  assert.deepEqual(origPopular.map((n) => n.id), [1, 3, 2, 4, 5, 6]);
+  assert.deepEqual(origPopular.map((n) => n.likeCount), [58, 42, 42, 27, 19, 9]);
 
   const invalidSort = await ctx.get('/api/notes?sort=weird');
   assert.equal(invalidSort.body.sort, 'latest');
-  assert.deepEqual(invalidSort.body.notes.map((n) => n.id), [6, 5, 4, 3, 2, 1]);
+  assert.deepEqual(
+    invalidSort.body.notes.map((n) => n.id),
+    latestDefault.body.notes.map((n) => n.id)
+  );
 });
 
 test('GET /api/notes filters by tag case-insensitively and matches exact tag', async (t) => {
   const ctx = await withApp(t);
-  const llm = await ctx.get('/api/notes?tag=LLM');
-  assert.deepEqual(llm.body.notes.map((n) => n.id), [6, 2, 1]);
+  const expectedLlmIds = ctx.app.db
+    .prepare(
+      `SELECT n.id FROM notes n
+       JOIN note_tags nt ON nt.note_id = n.id
+       WHERE nt.tag_norm = 'llm'
+       ORDER BY n.created_at DESC, n.id DESC`
+    )
+    .all()
+    .map((r) => r.id);
+
+  const llm = await ctx.get('/api/notes?tag=LLM&limit=50');
+  assert.equal(llm.body.total, expectedLlmIds.length);
+  assert.deepEqual(llm.body.notes.map((n) => n.id), expectedLlmIds);
+  assert.deepEqual(llm.body.notes.filter((n) => n.id <= 6).map((n) => n.id), [6, 2, 1]);
   assert.equal(llm.body.tag, 'LLM');
 
-  const lower = await ctx.get('/api/notes?tag=%20llm%20');
-  assert.deepEqual(lower.body.notes.map((n) => n.id), [6, 2, 1]);
+  const lower = await ctx.get('/api/notes?tag=%20llm%20&limit=50');
+  assert.deepEqual(lower.body.notes.map((n) => n.id), expectedLlmIds);
 
   const partial = await ctx.get('/api/notes?tag=LL');
   assert.equal(partial.body.total, 0);
@@ -403,7 +460,7 @@ test('GET /api/notes normalizes internal and edge whitespace in tag filters', as
   const whitespaceOnly = await auth.get('/api/notes?tag=%20%09%20%20');
   assert.equal(whitespaceOnly.status, 200);
   assert.equal(whitespaceOnly.body.tag, '');
-  assert.equal(whitespaceOnly.body.total, 7);
+  assert.equal(whitespaceOnly.body.total, 55);
 });
 
 test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest and popular sorts', async (t) => {
@@ -415,24 +472,27 @@ test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest
     return res.body.note.id;
   };
 
-  const pctId = await publish('Discount', 'Guaranteed 100% literal match.', ['Notes']);
-  const underId = await publish('Pattern', 'Contains literal a_b pair.', ['Notes']);
-  const decoyId = await publish('Decoy', 'Contains axb and 100x_ok only.', ['Notes']);
-  const slashId = await publish('Windows', 'Store files at C:\\temp.', ['Notes']);
-  const escPctId = await publish('EscapedPct', 'Syntax uses \\% token.', ['Notes']);
-  const escUnderId = await publish('EscapedUnder', 'Syntax uses \\_ token.', ['Notes']);
-  const escSlashId = await publish('EscapedSlash', 'Syntax uses \\\\ token.', ['Notes']);
-  const compoundId = await publish('Compound', 'Exact string 100%_\\ok here.', ['Notes']);
-  const titleWildId = await publish('Title 50%_\\x', 'plain body', ['Notes']);
-  const tagWildId = await publish('Tag carrier', 'plain body', ['tag%a_b\\z']);
+  const scopeTag = 'LikeEscapeScope';
+  const pctId = await publish('Discount', 'Guaranteed 100% literal match.', [scopeTag]);
+  const underId = await publish('Pattern', 'Contains literal a_b pair.', [scopeTag]);
+  const decoyId = await publish('Decoy', 'Contains axb and 100x_ok only.', [scopeTag]);
+  const slashId = await publish('Windows', 'Store files at C:\\temp.', [scopeTag]);
+  const escPctId = await publish('EscapedPct', 'Syntax uses \\% token.', [scopeTag]);
+  const escUnderId = await publish('EscapedUnder', 'Syntax uses \\_ token.', [scopeTag]);
+  const escSlashId = await publish('EscapedSlash', 'Syntax uses \\\\ token.', [scopeTag]);
+  const compoundId = await publish('Compound', 'Exact string 100%_\\ok here.', [scopeTag]);
+  const titleWildId = await publish('Title 50%_\\x', 'plain body', [scopeTag]);
+  const tagWildId = await publish('Tag carrier', 'plain body', [scopeTag, 'tag%a_b\\z']);
 
-  // Give compoundId and titleWildId distinct like counts so popular sort differs from latest.
+  // Give pctId and tagWildId distinct like counts so popular sort differs from latest.
   await auth.post(`/api/notes/${pctId}/like`, {}, { headers });
   await auth.post(`/api/notes/${tagWildId}/like`, {}, { headers });
 
   for (const sort of ['latest', 'popular']) {
     const check = async (q, expectedIds, label = q) => {
-      const res = await auth.get(`/api/notes?sort=${sort}&q=${encodeURIComponent(q)}`);
+      const res = await auth.get(
+        `/api/notes?sort=${sort}&tag=${encodeURIComponent(scopeTag)}&q=${encodeURIComponent(q)}`
+      );
       assert.equal(res.status, 200, `${sort}:${label}`);
       assert.equal(res.body.sort, sort, `${sort}:${label}`);
       assert.equal(res.body.q, q.trim(), `${sort}:${label}`);
@@ -444,11 +504,16 @@ test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest
       return res.body.notes;
     };
 
-    // Single wildcards / escape char.
+    // Single wildcards / escape char (scoped to synthetic notes, plus unscoped non-wildcard guard).
     const pctNotes = await check('%', [pctId, escPctId, compoundId, titleWildId, tagWildId]);
     assert.equal(pctNotes.some((n) => n.id === decoyId || n.id === underId), false);
+    const unscopedPct = await auth.get(`/api/notes?sort=${sort}&limit=50&q=${encodeURIComponent('%')}`);
+    assert.equal(unscopedPct.status, 200);
+    assert.equal(unscopedPct.body.notes.some((n) => n.id === decoyId || n.id === underId), false);
 
-    const underNotes = await auth.get(`/api/notes?sort=${sort}&q=${encodeURIComponent('_')}`);
+    const underNotes = await auth.get(
+      `/api/notes?sort=${sort}&tag=${encodeURIComponent(scopeTag)}&q=${encodeURIComponent('_')}`
+    );
     assert.equal(underNotes.status, 200);
     const underIds = underNotes.body.notes.map((n) => n.id);
     for (const id of [underId, decoyId, escUnderId, compoundId, titleWildId, tagWildId]) {
@@ -480,21 +545,54 @@ test('GET /api/notes escapes SQLite LIKE wildcards and backslashes across latest
 
 test('GET /api/notes searches title, content and tags case-insensitively', async (t) => {
   const ctx = await withApp(t);
-  const byTitle = await ctx.get('/api/notes?q=%20kv-cache%20');
-  assert.deepEqual(byTitle.body.notes.map((n) => n.id), [2]);
+  const byTitle = await ctx.get('/api/notes?q=%20kv-cache%20&limit=50');
+  assert.ok(byTitle.body.notes.some((n) => n.id === 2));
+  assert.ok(
+    byTitle.body.notes.every(
+      (n) =>
+        n.title.toLowerCase().includes('kv-cache') ||
+        n.content.toLowerCase().includes('kv-cache') ||
+        n.tags.some((tag) => tag.toLowerCase().includes('kv-cache'))
+    )
+  );
 
-  const byContent = await ctx.get('/api/notes?q=epoll');
-  assert.deepEqual(byContent.body.notes.map((n) => n.id), [3]);
+  const byContent = await ctx.get('/api/notes?q=epoll&limit=50');
+  assert.ok(byContent.body.notes.some((n) => n.id === 3));
+  assert.ok(
+    byContent.body.notes.every(
+      (n) =>
+        n.title.toLowerCase().includes('epoll') ||
+        n.content.toLowerCase().includes('epoll') ||
+        n.tags.some((tag) => tag.toLowerCase().includes('epoll'))
+    )
+  );
 
-  const byTag = await ctx.get('/api/notes?q=pytorch');
-  assert.deepEqual(byTag.body.notes.map((n) => n.id), [5, 1]);
+  const byTag = await ctx.get('/api/notes?q=pytorch&limit=50');
+  assert.ok(byTag.body.notes.some((n) => n.id === 5));
+  assert.ok(byTag.body.notes.some((n) => n.id === 1));
+  assert.ok(
+    byTag.body.notes.every(
+      (n) =>
+        n.title.toLowerCase().includes('pytorch') ||
+        n.content.toLowerCase().includes('pytorch') ||
+        n.tags.some((tag) => tag.toLowerCase().includes('pytorch'))
+    )
+  );
 
-  const byContentUnique = await ctx.get('/api/notes?q=Inductor');
-  assert.deepEqual(byContentUnique.body.notes.map((n) => n.id), [5]);
+  const byContentUnique = await ctx.get('/api/notes?q=TorchDynamo');
+  assert.ok(byContentUnique.body.notes.some((n) => n.id === 5));
+  assert.ok(
+    byContentUnique.body.notes.every(
+      (n) =>
+        n.title.toLowerCase().includes('torchdynamo') ||
+        n.content.toLowerCase().includes('torchdynamo') ||
+        n.tags.some((tag) => tag.toLowerCase().includes('torchdynamo'))
+    )
+  );
 
   const blank = await ctx.get('/api/notes?q=%20%20%20');
   assert.equal(blank.body.q, '');
-  assert.equal(blank.body.total, 6);
+  assert.equal(blank.body.total, 54);
 
   const none = await ctx.get('/api/notes?q=这个关键词一定不存在');
   assert.equal(none.body.total, 0);
@@ -503,12 +601,26 @@ test('GET /api/notes searches title, content and tags case-insensitively', async
 
 test('GET /api/notes intersects tag, q and sort', async (t) => {
   const ctx = await withApp(t);
-  const res = await ctx.get('/api/notes?tag=llm&q=attention&sort=popular');
+  const res = await ctx.get('/api/notes?tag=llm&q=attention&sort=popular&limit=50');
   assert.equal(res.body.sort, 'popular');
   assert.equal(res.body.tag, 'llm');
   assert.equal(res.body.q, 'attention');
-  assert.equal(res.body.total, 2);
-  assert.deepEqual(res.body.notes.map((n) => n.id), [1, 2]);
+  assert.ok(res.body.total >= 2);
+  assert.equal(res.body.notes.length, res.body.total);
+  for (const note of res.body.notes) {
+    assert.ok(note.tags.some((tag) => tag.toLowerCase() === 'llm'));
+    assert.ok(
+      note.title.toLowerCase().includes('attention') ||
+        note.content.toLowerCase().includes('attention') ||
+        note.tags.some((tag) => tag.toLowerCase().includes('attention'))
+    );
+  }
+  for (let i = 1; i < res.body.notes.length; i += 1) {
+    assert.ok(res.body.notes[i - 1].likeCount >= res.body.notes[i].likeCount);
+  }
+  const idx1 = res.body.notes.findIndex((n) => n.id === 1);
+  const idx2 = res.body.notes.findIndex((n) => n.id === 2);
+  assert.ok(idx1 >= 0 && idx2 > idx1);
 
   const narrow = await ctx.get('/api/notes?tag=llm&q=缩放点积&sort=popular');
   assert.equal(narrow.body.total, 1);
@@ -537,23 +649,33 @@ test('GET /api/tags returns presets first then custom tags by count and name', a
   const res = await ctx.get('/api/tags');
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.presetTags, ['LLM', 'Systems', 'Algorithms', 'Papers']);
-  assert.deepEqual(res.body.recommendedTags, [
-    'LLM', 'Systems', 'Algorithms', 'Papers',
-    'PyTorch', 'Distributed', 'Compiler', 'CUDA',
-  ]);
+  assert.equal(RECOMMENDED_TAGS.length, 13);
+  assert.deepEqual(res.body.recommendedTags, RECOMMENDED_TAGS);
+
+  const dbCountByNorm = new Map(
+    ctx.app.db
+      .prepare('SELECT tag_norm, COUNT(*) AS c FROM note_tags GROUP BY tag_norm')
+      .all()
+      .map((r) => [r.tag_norm, r.c])
+  );
   assert.deepEqual(res.body.tags.slice(0, 4), [
-    { name: 'LLM', count: 3, isPreset: true },
-    { name: 'Systems', count: 2, isPreset: true },
-    { name: 'Algorithms', count: 1, isPreset: true },
-    { name: 'Papers', count: 2, isPreset: true },
+    { name: 'LLM', count: dbCountByNorm.get('llm'), isPreset: true },
+    { name: 'Systems', count: dbCountByNorm.get('systems'), isPreset: true },
+    { name: 'Algorithms', count: dbCountByNorm.get('algorithms'), isPreset: true },
+    { name: 'Papers', count: dbCountByNorm.get('papers'), isPreset: true },
   ]);
   const custom = res.body.tags.slice(4);
-  assert.ok(custom.every((x) => x.isPreset === false));
-  assert.deepEqual(
-    custom.map((x) => x.name),
-    [...custom.map((x) => x.name)].sort((a, b) => a.localeCompare(b))
-  );
-  assert.ok(custom.every((x) => x.count === 1));
+  assert.equal(custom.length, RECOMMENDED_TAGS.length - 4);
+  assert.ok(custom.every((x) => x.isPreset === false && x.count >= 5));
+  for (let i = 1; i < custom.length; i += 1) {
+    const prev = custom[i - 1];
+    const curr = custom[i];
+    if (prev.count === curr.count) {
+      assert.ok(prev.name.toLowerCase().localeCompare(curr.name.toLowerCase()) <= 0);
+    } else {
+      assert.ok(prev.count > curr.count);
+    }
+  }
 });
 
 test('user like/unlike toggles exactly once without double counting', async (t) => {
@@ -568,7 +690,7 @@ test('user like/unlike toggles exactly once without double counting', async (t) 
   assert.equal(detail.body.note.liked, true);
   assert.equal(detail.body.note.likeCount, 59);
 
-  const list = await auth.get('/api/notes?tag=LLM', { headers });
+  const list = await auth.get('/api/notes?tag=LLM&limit=50', { headers });
   assert.equal(list.body.notes.find((n) => n.id === 1).liked, true);
 
   const second = await auth.post('/api/notes/1/like', {}, { headers });

@@ -286,8 +286,10 @@ test('6. tie-breaker is strictly deterministic: like_count DESC, created_at DESC
   assert.deepEqual(symRanked.map((r) => r.note.id), [20, 10]);
 });
 
-test('7-9. HTTP API integration: seed matrix, fallback, wildcards, regex chars, unicode, and backwards compatibility', async (t) => {
+test('7-9. HTTP API integration: controlled 6-note matrix, fallback, wildcards, regex chars, unicode, and backwards compatibility', async (t) => {
   const ctx = await withApp(t);
+  // Isolate the exact original 6-note benchmark matrix for deterministic MRR=1.0 and exact-set checks.
+  ctx.app.db.prepare('DELETE FROM notes WHERE id > 6').run();
 
   // Empty & whitespace queries with sort=relevant fall back deterministically to latest order.
   const emptyRel = await ctx.get('/api/notes?sort=relevant&q=');
@@ -509,4 +511,96 @@ test('7-9. HTTP API integration: seed matrix, fallback, wildcards, regex chars, 
   const unknown = await ctx.get('/api/notes?sort=relevance');
   assert.equal(unknown.body.sort, 'latest');
   assert.deepEqual(unknown.body.notes.map((n) => n.id), latest.body.notes.map((n) => n.id));
+});
+
+test('10. HTTP API integration on full 54-note seeded catalog: fallback, bilingual relevance MRR, tag intersection, SQLi & unicode', async (t) => {
+  const ctx = await withApp(t);
+
+  // Empty & whitespace queries with sort=relevant fall back to latest order over all 54 notes.
+  const latest = await ctx.get('/api/notes?sort=latest');
+  const emptyRel = await ctx.get('/api/notes?sort=relevant&q=');
+  assert.equal(emptyRel.status, 200);
+  assert.deepEqual(Object.keys(emptyRel.body).sort(), ['notes', 'q', 'sort', 'tag', 'total']);
+  assert.equal(emptyRel.body.sort, 'relevant');
+  assert.equal(emptyRel.body.q, '');
+  assert.equal(emptyRel.body.total, 54);
+  assert.equal(emptyRel.body.notes.length, 20);
+  assert.deepEqual(
+    emptyRel.body.notes.map((n) => n.id),
+    latest.body.notes.map((n) => n.id)
+  );
+
+  // Full 54-note bilingual relevance matrix (both original and expanded CS·AI topics).
+  const catalogCases = [
+    { q: 'epoll 高并发', expectFirst: 3 },
+    { q: 'Transformer 注意力', expectFirst: 1 },
+    { q: 'KV-Cache 显存', expectFirst: 2 },
+    { q: 'Ring AllReduce', expectFirst: 6 },
+    { q: 'FlashAttention', expectFirst: 7 },
+    { q: 'PagedAttention', expectFirst: 8 },
+    { q: 'Raft', expectFirst: 10 },
+    { q: 'DeepSeek MLA', expectFirst: 13 },
+    { q: 'eBPF', expectFirst: 17 },
+    { q: 'Triton', expectFirst: 23 },
+  ];
+
+  let rrSum = 0;
+  for (const sc of catalogCases) {
+    const res = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent(sc.q)}`);
+    assert.equal(res.status, 200, sc.q);
+    const ids = res.body.notes.map((n) => n.id);
+    const rank = ids.indexOf(sc.expectFirst);
+    assert.notEqual(rank, -1, `Query "${sc.q}" missing expected id ${sc.expectFirst} in [${ids}]`);
+    rrSum += 1 / (rank + 1);
+    assert.equal(ids[0], sc.expectFirst, `Query "${sc.q}" got [${ids.slice(0, 5)}]`);
+  }
+  assert.equal(rrSum / catalogCases.length, 1);
+
+  // Deterministic tie-breaking stability on repeated multi-hit queries.
+  const run1 = (await ctx.get('/api/notes?sort=relevant&q=LLM')).body.notes.map((n) => n.id);
+  const run2 = (await ctx.get('/api/notes?sort=relevant&q=LLM')).body.notes.map((n) => n.id);
+  assert.equal(run1.length, 20);
+  assert.deepEqual(run1, run2);
+
+  // Tag intersection with sort=relevant on 54-note catalog.
+  const tagIntersect = await ctx.get(`/api/notes?sort=relevant&tag=llm&q=${encodeURIComponent('显存')}`);
+  assert.equal(tagIntersect.status, 200);
+  assert.ok(tagIntersect.body.total >= 2);
+  assert.ok(tagIntersect.body.notes.every((n) => n.tags.some((tag) => tag.toLowerCase() === 'llm')));
+  assert.ok(tagIntersect.body.notes.some((n) => n.id === 2));
+
+  const tagEmpty = await ctx.get(`/api/notes?sort=relevant&tag=Algorithms&q=${encodeURIComponent('epoll')}`);
+  assert.deepEqual(tagEmpty.body, { notes: [], total: 0, sort: 'relevant', tag: 'Algorithms', q: 'epoll' });
+
+  // SQLi safety at 54-note scale.
+  const sqliDrop = await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent("'; DROP TABLE notes; --")}`);
+  assert.equal(sqliDrop.status, 200);
+  assert.equal(ctx.app.db.prepare('SELECT COUNT(*) AS c FROM notes').get().c, 54);
+
+  // Regex/special tokens & NFC/NFD Unicode search on 54-note catalog.
+  const cookie = await createAuthorCookie(ctx, 'catalog_edge_user');
+  const specialNote = await ctx.post(
+    '/api/notes',
+    {
+      title: 'Catalog Literal Specials',
+      content: 'Unique marker expr (foo), index [bar], and Café.',
+      tags: ['Systems'],
+    },
+    cookie
+  );
+  assert.equal(specialNote.status, 201);
+  const specialId = specialNote.body.note.id;
+
+  assert.deepEqual(
+    (await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent('(foo)')}`)).body.notes.map((n) => n.id),
+    [specialId]
+  );
+  assert.deepEqual(
+    (await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent('[bar]')}`)).body.notes.map((n) => n.id),
+    [specialId]
+  );
+  assert.deepEqual(
+    (await ctx.get(`/api/notes?sort=relevant&q=${encodeURIComponent('cafe\u0301')}`)).body.notes.map((n) => n.id),
+    [specialId]
+  );
 });

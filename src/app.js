@@ -317,7 +317,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
     'SELECT tag FROM note_tags WHERE note_id = ? ORDER BY position ASC'
   );
   const selectUserById = db.prepare(
-    'SELECT id, username, created_at FROM users WHERE id = ?'
+    'SELECT id, username, bio, created_at FROM users WHERE id = ?'
   );
   const selectFollowRow = db.prepare(
     'SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?'
@@ -1114,7 +1114,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               id: targetUser.id,
               username: targetUser.username,
               createdAt: targetUser.created_at,
-              bio: null,
+              bio: targetUser.bio ?? null,
               isSelf,
               isFollowing,
               stats: {

@@ -573,7 +573,7 @@ test('likes and bookmarks remain strictly separate and formatNote works on all l
   // Verify GET /api/notes across latest, popular, relevant, and blank relevant
   for (const qs of [
     '',
-    '?sort=popular',
+    '?sort=popular&q=xyzbmsep',
     '?sort=relevant&q=xyzbmsep',
     '?sort=relevant&q=%20%20',
   ]) {

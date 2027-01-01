@@ -4,241 +4,67 @@ import { hashPassword } from './auth.js';
 import { extractPlainSummary } from './markdown.js';
 import { runInTransaction } from './db.js';
 import { ensureUploadsDir, generateEditorialPng } from './images.js';
+import { renderTechDiagramPng } from './seed-assets.js';
+import {
+  PRESET_TAGS,
+  RECOMMENDED_TAGS,
+  MAIN_CS_TAGS,
+  SEED_AUTHORS,
+  ORIGINAL_SEED_NOTES,
+  ORIGINAL_SEED_NOTE_IMAGES,
+  COMMUNITY_SEED_NOTES,
+  SEED_FOLLOWS,
+  SEED_BOOKMARK_FOLDERS,
+  SEED_BOOKMARKS,
+  SEED_COMMENTS,
+  SEED_NOTIFICATIONS,
+} from './seed-catalog.js';
 
-export const PRESET_TAGS = ['LLM', 'Systems', 'Algorithms', 'Papers'];
-export const RECOMMENDED_TAGS = [
-  'LLM',
-  'Systems',
-  'Algorithms',
-  'Papers',
-  'PyTorch',
-  'Distributed',
-  'Compiler',
-  'CUDA',
-];
-
-const SEED_AUTHORS = [
-  { username: 'tensor_wu', password: 'blacknote123' },
-  { username: 'kernel_zhou', password: 'blacknote123' },
-  { username: 'ada_chen', password: 'blacknote123' },
-  { username: 'lin_note', password: 'blacknote123' },
-];
-
-const SEED_NOTES = [
-  {
-    authorIndex: 0,
-    title: '从零推导 Transformer 的自注意力机制',
-    createdAt: '2026-10-05T09:00:00.000Z',
-    likeCount: 58,
-    tags: ['LLM', 'Transformer', 'Papers'],
-    content: `# 自注意力到底在算什么
-
-给定输入序列 \`X ∈ R^{n×d}\`，通过三组线性投影得到 \`Q\`、\`K\`、\`V\`，缩放点积注意力定义为 \`softmax(QK^T / sqrt(d_k))V\`。
-
-## 关键直觉
-
-- \`Q\` 表示「我想查询什么」，\`K\` 表示「我能提供什么」，\`V\` 是真正被聚合的信息。
-- 除以 \`sqrt(d_k)\` 是为了防止点积方差随维度增大，导致 softmax 饱和、梯度消失。
-- 多头注意力让模型在不同子空间并行关注句法、指代与位置关系。
-
-## PyTorch 最小实现
-
-\`\`\`python
-import torch
-import torch.nn.functional as F
-
-def scaled_dot_attention(q, k, v, mask=None):
-    d_k = q.size(-1)
-    scores = q @ k.transpose(-2, -1) / (d_k ** 0.5)
-    if mask is not None:
-        scores = scores.masked_fill(mask == 0, -1e9)
-    return F.softmax(scores, dim=-1) @ v
-\`\`\`
-
-建议结合原论文 [Attention Is All You Need](https://arxiv.org/abs/1706.03762) 对照阅读，重点关注复杂度 \`O(n^2 d)\` 的来源。`,
-  },
-  {
-    authorIndex: 1,
-    title: 'KV-Cache 显存账本：MQA、GQA 与 PagedAttention',
-    createdAt: '2026-10-18T14:30:00.000Z',
-    likeCount: 42,
-    tags: ['LLM', 'KV-Cache', 'Systems'],
-    content: `# 解码阶段的显存瓶颈
-
-自回归生成时每步只计算一个新 token，但如果不缓存历史 \`K\` / \`V\`，每步都要重算整个前缀，复杂度退化为 \`O(n^2)\`。
-
-## 显存估算
-
-- 单 token KV 大小：\`2 × layers × heads × head_dim × dtype_bytes\`。
-- 以 \`Llama-3-8B\` 为例，\`32\` 层、\`8\` 个 KV 头、\`head_dim=128\`、\`fp16\`，每 token 约 \`128 KB\`。
-- 并发 \`64\` 条 \`4096\` 长度请求，仅 KV 就超过 \`32 GB\`。
-
-## 常用优化路线
-
-- \`MQA\`：所有查询头共享一组 KV，显存最小但表达能力受损。
-- \`GQA\`：把查询头分组，每组共享 KV，是当前主流折中方案。
-- \`PagedAttention\`：借鉴操作系统分页，按 block 管理 KV，消除连续内存碎片。
-
-\`\`\`python
-def kv_bytes(layers, kv_heads, head_dim, seq_len, batch, dtype_bytes=2):
-    return 2 * layers * kv_heads * head_dim * seq_len * batch * dtype_bytes
-
-print(kv_bytes(32, 8, 128, 4096, 64) / 1024**3, "GiB")
-\`\`\`
-
-工程上还要为 \`max_seq_len\` 预留显存余量，避免长上下文请求触发 OOM。`,
-  },
-  {
-    authorIndex: 1,
-    title: 'Linux epoll 与高并发网络服务设计笔记',
-    createdAt: '2026-11-02T11:15:00.000Z',
-    likeCount: 42,
-    tags: ['Systems', 'Linux'],
-    content: `# 为什么是 epoll
-
-\`select\` / \`poll\` 每次调用都要把全部 fd 集合在用户态与内核态之间拷贝，并返回后线性扫描，连接数上升时开销为 \`O(n)\`。
-
-## epoll 的三个接口
-
-- \`epoll_create1(0)\`：创建内核事件表。
-- \`epoll_ctl\` ：注册 \`EPOLLIN\` / \`EPOLLOUT\` 等关注事件，避免重复传递 fd 集合。
-- \`epoll_wait\` ：只返回就绪事件，复杂度接近 \`O(ready)\`。
-
-## LT 与 ET
-
-- 水平触发 \`LT\`：只要缓冲区可读就持续通知，编程简单，容易漏掉非阻塞读写循环。
-- 边缘触发 \`ET\`：状态变化时才通知一次，必须配合 \`EPOLLET\` 与「读空 / 写满」循环。
-
-\`\`\`c
-int epfd = epoll_create1(0);
-struct epoll_event ev = { .events = EPOLLIN | EPOLLET, .data.fd = listen_fd };
-epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
-
-while (1) {
-    int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
-    for (int i = 0; i < n; i++) accept_and_handle(events[i].data.fd);
-}
-\`\`\`
-
-生产服务还要处理 \`EAGAIN\`、半关闭连接与惊群问题，必要时使用 \`SO_REUSEPORT\`。`,
-  },
-  {
-    authorIndex: 2,
-    title: '动态规划与单调栈：常用算法模板整理',
-    createdAt: '2026-11-16T08:20:00.000Z',
-    likeCount: 27,
-    tags: ['Algorithms'],
-    content: `# 状态定义比转移方程更重要
-
-做 DP 题时先明确「状态表示什么」以及「答案落在哪个状态」，再推导转移与边界条件。
-
-## 常用套路
-
-- 线性 DP：\`dp[i]\` 表示以 \`i\` 结尾的最优解，注意初始化 \`dp[0]\`。
-- 区间 DP：按区间长度枚举 \`len\`，再枚举左端点 \`l\`，保证子区间已计算。
-- 单调栈：维护严格递增 / 递减下标栈，用于「下一个更大元素」「最大矩形」等问题。
-
-## 最大矩形模板
-
-\`\`\`python
-def largest_rectangle(heights):
-    stack, ans = [], 0
-    for i, h in enumerate(heights + [0]):
-        while stack and heights[stack[-1]] > h:
-            height = heights[stack.pop()]
-            left = stack[-1] if stack else -1
-            ans = max(ans, height * (i - left - 1))
-        stack.append(i)
-    return ans
-\`\`\`
-
-复杂度为 \`O(n)\`，每个柱子恰好入栈、出栈一次；哨兵 \`0\` 可以省去结尾的清空循环。`,
-  },
-  {
-    authorIndex: 3,
-    title: '读 PyTorch 2.x 编译栈：TorchDynamo 与 Inductor',
-    createdAt: '2026-12-08T16:45:00.000Z',
-    likeCount: 19,
-    tags: ['Papers', 'PyTorch', 'Compiler'],
-    content: `# 从 Eager 到 Compile
-
-PyTorch 2.x 的关键不是抛弃动态图，而是在 Python 字节码层面捕获可编译的子图，把热点算子交给后端融合。
-
-## 三层架构
-
-- \`TorchDynamo\`：通过 PEP 523 钩子拦截帧执行，遇到不支持的 Python 特性就 graph break，回退到 Eager。
-- \`AOTAutograd\`：在前向图基础上生成反向图，统一做编译优化。
-- \`TorchInductor\`：把 ATen 算子 lowers 到 \`triton\` 内核或 C++ 代码，自动做算子融合与内存规划。
-
-## 排障清单
-
-- 用 \`torch._dynamo.explain\` 查看 graph break 的具体原因。
-- 避免在热点路径里打印 Tensor 或读取 \`tensor.item()\`，它们会强制同步并触发断图。
-- 固定输入 shape 或使用 \`dynamic=True\` 减少重编译次数。
-
-\`\`\`python
-import torch
-
-@torch.compile(mode="reduce-overhead")
-def step(x, w):
-    return torch.relu(x @ w + 0.1)
-
-x = torch.randn(64, 256, device="cuda")
-w = torch.randn(256, 128, device="cuda")
-print(step(x, w).shape)
-\`\`\`
-
-想深入细节可参考 [PyTorch 2 Compiler 文档](https://pytorch.org/docs/stable/torch.compiler.html)。`,
-  },
-  {
-    authorIndex: 0,
-    title: '分布式训练中的 AllReduce 与通信计算重叠',
-    createdAt: '2026-12-20T10:10:00.000Z',
-    likeCount: 9,
-    tags: ['Distributed', 'LLM', 'CUDA'],
-    content: `# 通信为什么成为瓶颈
-
-数据并行下每张卡完成反向传播后需要同步梯度，\`AllReduce\` 的耗时随参数量和卡数增长，带宽受限时 GPU 会空转等待。
-
-## 优化要点
-
-- \`Ring AllReduce\`：把数据切成 \`N\` 块，分 \`reduce-scatter\` 与 \`all-gather\` 两阶段，带宽利用率接近最优。
-- \`Bucket 梯度\`：按桶聚合梯度，桶满即触发通信，和反向计算重叠。
-- \`ZeRO / FSDP\`：切分优化器状态、梯度与参数，降低单卡显存峰值。
-- 使用 \`NCCL\` 并绑定正确网卡，跨节点注意 \`IB\` 与 \`GPU\` 的 NUMA 亲和性。
-
-\`\`\`python
-import torch
-import torch.distributed as dist
-
-def sync_bucket(grads):
-    flat = torch.cat([g.reshape(-1) for g in grads])
-    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-    flat.div_(dist.get_world_size())
-    offset = 0
-    for g in grads:
-        n = g.numel()
-        g.copy_(flat[offset:offset + n].view_as(g))
-        offset += n
-\`\`\`
-
-真实项目建议直接使用 \`DistributedDataParallel\` 或 \`FSDP\` 的内置分桶逻辑，上面的伪代码仅用于说明梯度分桶与通信调度的思路。`,
-  },
-];
-
-const SEED_NOTE_IMAGES = {
-  0: [
-    { filename: 'seed-note-1-a.png', width: 600, height: 800, variant: 0 },
-    { filename: 'seed-note-1-b.png', width: 600, height: 800, variant: 1 },
-    { filename: 'seed-note-1-c.png', width: 600, height: 800, variant: 2 },
-  ],
-  1: [{ filename: 'seed-note-2-a.png', width: 640, height: 640, variant: 3 }],
-  3: [{ filename: 'seed-note-4-a.png', width: 800, height: 480, variant: 4 }],
-  5: [
-    { filename: 'seed-note-6-a.png', width: 600, height: 760, variant: 5 },
-    { filename: 'seed-note-6-b.png', width: 600, height: 760, variant: 6 },
-  ],
+export {
+  PRESET_TAGS,
+  RECOMMENDED_TAGS,
+  MAIN_CS_TAGS,
+  SEED_AUTHORS,
+  ORIGINAL_SEED_NOTES,
+  COMMUNITY_SEED_NOTES,
 };
+
+const DEFAULT_BOOKMARK_FOLDER_NAME = '默认收藏';
+const PASSWORD_HASH_CACHE = new Map();
+const SEED_IMAGE_BUFFER_CACHE = new Map();
+
+function getSeedPasswordHash(password) {
+  let cached = PASSWORD_HASH_CACHE.get(password);
+  if (!cached) {
+    cached = hashPassword(password);
+    PASSWORD_HASH_CACHE.set(password, cached);
+  }
+  return cached;
+}
+
+function getOriginalSeedImageBuffer(spec) {
+  const key = `orig:${spec.filename}:${spec.width}x${spec.height}:${spec.variant}`;
+  let cached = SEED_IMAGE_BUFFER_CACHE.get(key);
+  if (!cached) {
+    cached = generateEditorialPng({
+      width: spec.width,
+      height: spec.height,
+      variant: spec.variant,
+    });
+    SEED_IMAGE_BUFFER_CACHE.set(key, cached);
+  }
+  return cached;
+}
+
+function getCommunitySeedImageBuffer(spec) {
+  const key = `comm:${spec.filename}`;
+  let cached = SEED_IMAGE_BUFFER_CACHE.get(key);
+  if (!cached) {
+    cached = renderTechDiagramPng(spec);
+    SEED_IMAGE_BUFFER_CACHE.set(key, cached);
+  }
+  return cached;
+}
 
 function resolveSeedUploadsDir(db, options = {}) {
   if (options.uploadsDir) return path.resolve(options.uploadsDir);
@@ -253,116 +79,560 @@ function resolveSeedUploadsDir(db, options = {}) {
   return path.join(process.cwd(), 'data', 'uploads');
 }
 
-export function seedIfEmpty(db, options = {}) {
-  const row = db.prepare(
-    'SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM notes) + (SELECT COUNT(*) FROM note_likes) AS total'
-  ).get();
-  if (Number(row.total) > 0) return { seeded: false };
-
+export function seedCommunityCatalog(db, options = {}) {
   const uploadsDir = ensureUploadsDir(resolveSeedUploadsDir(db, options));
-  const preparedImages = new Map();
-  const writtenFiles = [];
+  const createdFiles = [];
+  const overwrittenFiles = [];
+
+  const ensureSeedImageFile = (filename, buffer) => {
+    const filePath = path.join(uploadsDir, filename);
+    let existed = false;
+    let needsWrite = true;
+    try {
+      const stat = fs.statSync(filePath);
+      existed = true;
+      if (stat.size === buffer.length) {
+        needsWrite = false;
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (needsWrite) {
+      if (existed) {
+        overwrittenFiles.push({
+          filePath,
+          previousBuffer: fs.readFileSync(filePath),
+        });
+      } else {
+        createdFiles.push(filePath);
+      }
+      fs.writeFileSync(filePath, buffer);
+    }
+    return filePath;
+  };
+
+  const now = new Date().toISOString();
+
+  const selectUserByLowerName = db.prepare(
+    'SELECT id, username, bio FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1'
+  );
+  const insertUser = db.prepare(
+    'INSERT INTO users (username, password_hash, bio, created_at) VALUES (?, ?, ?, ?)'
+  );
+  const backfillUserBio = db.prepare(
+    'UPDATE users SET bio = ? WHERE id = ? AND bio IS NULL'
+  );
+
+  const selectNoteByTitleAndAuthor = db.prepare(
+    'SELECT id, author_id, created_at FROM notes WHERE title = ? AND LOWER(author_username) = LOWER(?) LIMIT 1'
+  );
+  const insertNote = db.prepare(
+    `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  const insertTag = db.prepare(
+    'INSERT OR IGNORE INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
+  );
+  const insertLike = db.prepare(
+    'INSERT OR IGNORE INTO note_likes (note_id, actor_key, created_at) VALUES (?, ?, ?)'
+  );
+  const selectImageCountForNote = db.prepare(
+    'SELECT COUNT(*) AS count FROM note_images WHERE note_id = ?'
+  );
+  const selectImageByNoteAndFilename = db.prepare(
+    'SELECT 1 FROM note_images WHERE note_id = ? AND filename = ? LIMIT 1'
+  );
+  const insertImage = db.prepare(
+    `INSERT INTO note_images (
+       note_id, uploader_id, filename, url, mime_type, size_bytes,
+       width, height, position, is_seed, created_at
+     ) VALUES (?, ?, ?, ?, 'image/png', ?, ?, ?, ?, 1, ?)`
+  );
+
+  const insertFollow = db.prepare(
+    'INSERT OR IGNORE INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)'
+  );
+
+  const insertDefaultFolder = db.prepare(
+    `INSERT OR IGNORE INTO bookmark_folders (user_id, name, name_norm, is_default, created_at)
+     VALUES (?, ?, ?, 1, ?)`
+  );
+  const insertCustomFolder = db.prepare(
+    `INSERT OR IGNORE INTO bookmark_folders (user_id, name, name_norm, is_default, created_at)
+     VALUES (?, ?, ?, 0, ?)`
+  );
+  const selectFolderByUserAndNorm = db.prepare(
+    'SELECT id FROM bookmark_folders WHERE user_id = ? AND name_norm = ? LIMIT 1'
+  );
+  const selectDefaultFolderByUser = db.prepare(
+    'SELECT id FROM bookmark_folders WHERE user_id = ? AND is_default = 1 LIMIT 1'
+  );
+  const insertBookmark = db.prepare(
+    'INSERT OR IGNORE INTO note_bookmarks (note_id, user_id, folder_id, created_at) VALUES (?, ?, ?, ?)'
+  );
+
+  const selectCommentByMatch = db.prepare(
+    `SELECT id, root_id, author_id, author_username
+     FROM comments
+     WHERE note_id = ? AND author_id = ? AND content = ?
+     LIMIT 1`
+  );
+  const insertComment = db.prepare(
+    `INSERT INTO comments (
+       note_id, parent_id, root_id, reply_to_user_id, reply_to_username,
+       author_id, author_username, content, like_count, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  );
+  const insertCommentLike = db.prepare(
+    'INSERT OR IGNORE INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)'
+  );
+  const syncCommentLikeCount = db.prepare(
+    `UPDATE comments
+     SET like_count = (SELECT COUNT(*) FROM comment_likes WHERE comment_id = ?)
+     WHERE id = ?
+       AND like_count != (SELECT COUNT(*) FROM comment_likes WHERE comment_id = ?)`
+  );
+
+  const selectNotifNoteLike = db.prepare(
+    `SELECT 1 FROM notifications
+     WHERE recipient_id = ? AND note_id = ? AND type = 'note_like'
+     LIMIT 1`
+  );
+  const selectNotifNoteBookmark = db.prepare(
+    `SELECT 1 FROM notifications
+     WHERE recipient_id = ? AND note_id = ? AND actor_id = ? AND type = 'note_bookmark'
+     LIMIT 1`
+  );
+  const selectNotifFollow = db.prepare(
+    `SELECT 1 FROM notifications
+     WHERE recipient_id = ? AND actor_id = ? AND type = 'follow'
+     LIMIT 1`
+  );
+  const selectNotifCommentOrReply = db.prepare(
+    `SELECT 1 FROM notifications
+     WHERE recipient_id = ? AND type = ? AND actor_id = ? AND note_id IS ? AND comment_id IS ?
+     LIMIT 1`
+  );
+  const insertNotification = db.prepare(
+    `INSERT OR IGNORE INTO notifications (
+       recipient_id, type, actor_id, actor_username, actor_count,
+       note_id, comment_id, is_read, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  const inserted = {
+    users: 0,
+    notes: 0,
+    images: 0,
+    follows: 0,
+    folders: 0,
+    bookmarks: 0,
+    comments: 0,
+    commentLikes: 0,
+    notifications: 0,
+  };
 
   try {
-    for (const [noteIdxStr, specs] of Object.entries(SEED_NOTE_IMAGES)) {
-      const noteIdx = Number(noteIdxStr);
-      const entries = [];
-      for (const spec of specs) {
-        const buffer = generateEditorialPng({
-          width: spec.width,
-          height: spec.height,
-          variant: spec.variant,
-        });
-        const filePath = path.join(uploadsDir, spec.filename);
-        fs.writeFileSync(filePath, buffer);
-        writtenFiles.push(filePath);
-        entries.push({
-          filename: spec.filename,
-          url: `/uploads/${spec.filename}`,
-          width: spec.width,
-          height: spec.height,
-          size: buffer.length,
-        });
-      }
-      preparedImages.set(noteIdx, entries);
-    }
-
-    const now = new Date().toISOString();
-    const insertUser = db.prepare(
-      'INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)'
-    );
-    const insertNote = db.prepare(
-      `INSERT INTO notes (title, content, summary, author_id, author_username, like_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-    const insertTag = db.prepare(
-      'INSERT INTO note_tags (note_id, tag, tag_norm, position) VALUES (?, ?, ?, ?)'
-    );
-    const insertLike = db.prepare(
-      'INSERT INTO note_likes (note_id, actor_key, created_at) VALUES (?, ?, ?)'
-    );
-    const insertImage = db.prepare(
-      `INSERT INTO note_images (
-         note_id, uploader_id, filename, url, mime_type, size_bytes,
-         width, height, position, is_seed, created_at
-       ) VALUES (?, ?, ?, ?, 'image/png', ?, ?, ?, ?, 1, ?)`
-    );
-
     runInTransaction(db, () => {
-      const authorIds = SEED_AUTHORS.map((author) => {
-        const info = insertUser.run(author.username, hashPassword(author.password), now);
-        return Number(info.lastInsertRowid);
-      });
+      // 1. Ensure all 15 seeded authors exist (never overwrite password or non-null bio)
+      const authorByLower = new Map();
+      const allSeedAuthorIds = [];
+      for (const author of SEED_AUTHORS) {
+        const lower = author.username.toLowerCase();
+        const existing = selectUserByLowerName.get(author.username);
+        if (existing) {
+          if ((existing.bio === null || existing.bio === undefined) && author.bio) {
+            backfillUserBio.run(author.bio, existing.id);
+          }
+          const rec = { id: Number(existing.id), username: existing.username };
+          authorByLower.set(lower, rec);
+          allSeedAuthorIds.push(rec.id);
+        } else {
+          const info = insertUser.run(
+            author.username,
+            getSeedPasswordHash(author.password),
+            author.bio ?? null,
+            now
+          );
+          const rec = { id: Number(info.lastInsertRowid), username: author.username };
+          inserted.users += 1;
+          authorByLower.set(lower, rec);
+          allSeedAuthorIds.push(rec.id);
+        }
+      }
 
-      SEED_NOTES.forEach((note, noteIndex) => {
-        const authorId = authorIds[note.authorIndex];
-        const authorUsername = SEED_AUTHORS[note.authorIndex].username;
+      const noteByKey = new Map();
+
+      // 2. Ensure original 6 classic notes FIRST (preserve existing legacy records losslessly)
+      ORIGINAL_SEED_NOTES.forEach((note, noteIndex) => {
+        const seedAuthor = SEED_AUTHORS[note.authorIndex];
+        const authorInfo = authorByLower.get(seedAuthor.username.toLowerCase());
+        const existing = selectNoteByTitleAndAuthor.get(note.title, authorInfo.username);
+        const origSpecs = ORIGINAL_SEED_NOTE_IMAGES[noteIndex] || [];
+
+        if (existing) {
+          const noteId = Number(existing.id);
+          const imgCount = Number(selectImageCountForNote.get(noteId).count);
+          if (imgCount === 0 && origSpecs.length > 0) {
+            origSpecs.forEach((spec, position) => {
+              const buffer = getOriginalSeedImageBuffer(spec);
+              ensureSeedImageFile(spec.filename, buffer);
+              insertImage.run(
+                noteId,
+                existing.author_id,
+                spec.filename,
+                `/uploads/${spec.filename}`,
+                buffer.length,
+                spec.width,
+                spec.height,
+                position,
+                existing.created_at
+              );
+              inserted.images += 1;
+            });
+          }
+          noteByKey.set(`orig:${noteIndex + 1}`, {
+            id: noteId,
+            createdAt: existing.created_at,
+          });
+          return;
+        }
+
         const summary = extractPlainSummary(note.content);
         const info = insertNote.run(
           note.title,
           note.content,
           summary,
-          authorId,
-          authorUsername,
+          authorInfo.id,
+          authorInfo.username,
           note.likeCount,
           note.createdAt
         );
         const noteId = Number(info.lastInsertRowid);
+        inserted.notes += 1;
 
         note.tags.forEach((tag, position) => {
           insertTag.run(noteId, tag, tag.toLowerCase(), position);
         });
 
-        for (let k = 0; k < note.likeCount; k += 1) {
-          insertLike.run(noteId, `seed:${k + 1}`, note.createdAt);
+        for (let k = 1; k <= note.likeCount; k += 1) {
+          insertLike.run(noteId, `seed:${k}`, note.createdAt);
         }
 
-        const images = preparedImages.get(noteIndex) || [];
-        images.forEach((img, position) => {
+        origSpecs.forEach((spec, position) => {
+          const buffer = getOriginalSeedImageBuffer(spec);
+          ensureSeedImageFile(spec.filename, buffer);
           insertImage.run(
             noteId,
-            authorId,
-            img.filename,
-            img.url,
-            img.size,
-            img.width,
-            img.height,
+            authorInfo.id,
+            spec.filename,
+            `/uploads/${spec.filename}`,
+            buffer.length,
+            spec.width,
+            spec.height,
             position,
             note.createdAt
           );
+          inserted.images += 1;
+        });
+
+        noteByKey.set(`orig:${noteIndex + 1}`, {
+          id: noteId,
+          createdAt: note.createdAt,
         });
       });
+
+      // 3. Ensure all 48 community seed notes
+      COMMUNITY_SEED_NOTES.forEach((note, noteIndex) => {
+        const authorInfo = authorByLower.get(note.authorUsername.toLowerCase());
+        const existing = selectNoteByTitleAndAuthor.get(note.title, authorInfo.username);
+
+        let noteId;
+        let noteAuthorId;
+        let noteCreatedAt;
+
+        if (existing) {
+          noteId = Number(existing.id);
+          noteAuthorId = Number(existing.author_id);
+          noteCreatedAt = existing.created_at;
+        } else {
+          const summary = extractPlainSummary(note.content);
+          const info = insertNote.run(
+            note.title,
+            note.content,
+            summary,
+            authorInfo.id,
+            authorInfo.username,
+            note.likeCount,
+            note.createdAt
+          );
+          noteId = Number(info.lastInsertRowid);
+          noteAuthorId = authorInfo.id;
+          noteCreatedAt = note.createdAt;
+          inserted.notes += 1;
+
+          note.tags.forEach((tag, position) => {
+            insertTag.run(noteId, tag, tag.toLowerCase(), position);
+          });
+
+          const otherAuthorIds = allSeedAuthorIds.filter((id) => id !== authorInfo.id);
+          const userLikeCount = Math.min(
+            otherAuthorIds.length,
+            note.likeCount,
+            Math.max(1, Math.min(6, Math.floor(note.likeCount / 8) + 2))
+          );
+          const start = otherAuthorIds.length > 0 ? (noteIndex * 5) % otherAuthorIds.length : 0;
+          for (let j = 0; j < userLikeCount; j += 1) {
+            const likerId = otherAuthorIds[(start + j) % otherAuthorIds.length];
+            insertLike.run(noteId, `user:${likerId}`, note.createdAt);
+          }
+          const seedLikeCount = note.likeCount - userLikeCount;
+          for (let k = 1; k <= seedLikeCount; k += 1) {
+            insertLike.run(noteId, `seed:${k}`, note.createdAt);
+          }
+        }
+
+        const images = Array.isArray(note.images) ? note.images : [];
+        images.forEach((imgSpec, position) => {
+          const buffer = getCommunitySeedImageBuffer(imgSpec);
+          ensureSeedImageFile(imgSpec.filename, buffer);
+          const imgExists = selectImageByNoteAndFilename.get(noteId, imgSpec.filename);
+          if (!imgExists) {
+            insertImage.run(
+              noteId,
+              noteAuthorId,
+              imgSpec.filename,
+              `/uploads/${imgSpec.filename}`,
+              buffer.length,
+              imgSpec.width,
+              imgSpec.height,
+              position,
+              noteCreatedAt
+            );
+            inserted.images += 1;
+          }
+        });
+
+        noteByKey.set(note.slug, {
+          id: noteId,
+          createdAt: noteCreatedAt,
+        });
+      });
+
+      // 4. Ensure SEED_FOLLOWS
+      for (const [followerUsername, followingUsername] of SEED_FOLLOWS) {
+        const follower = authorByLower.get(followerUsername.toLowerCase());
+        const following = authorByLower.get(followingUsername.toLowerCase());
+        if (!follower || !following || follower.id === following.id) continue;
+        const info = insertFollow.run(follower.id, following.id, now);
+        if (Number(info.changes) > 0) inserted.follows += 1;
+      }
+
+      // 5. Ensure SEED_BOOKMARK_FOLDERS (including default folder for referenced users)
+      const bookmarkUserSet = new Set();
+      for (const folder of SEED_BOOKMARK_FOLDERS) {
+        bookmarkUserSet.add(folder.username.toLowerCase());
+      }
+      for (const bm of SEED_BOOKMARKS) {
+        bookmarkUserSet.add(bm.username.toLowerCase());
+      }
+      for (const lowerUsername of bookmarkUserSet) {
+        const user = authorByLower.get(lowerUsername);
+        if (!user) continue;
+        const info = insertDefaultFolder.run(
+          user.id,
+          DEFAULT_BOOKMARK_FOLDER_NAME,
+          DEFAULT_BOOKMARK_FOLDER_NAME.toLowerCase(),
+          now
+        );
+        if (Number(info.changes) > 0) inserted.folders += 1;
+      }
+      for (const folder of SEED_BOOKMARK_FOLDERS) {
+        const user = authorByLower.get(folder.username.toLowerCase());
+        if (!user) continue;
+        const name = String(folder.name).trim();
+        if (!name) continue;
+        const info = insertCustomFolder.run(user.id, name, name.toLowerCase(), now);
+        if (Number(info.changes) > 0) inserted.folders += 1;
+      }
+
+      // 6. Ensure SEED_BOOKMARKS
+      for (const bm of SEED_BOOKMARKS) {
+        const user = authorByLower.get(bm.username.toLowerCase());
+        const noteInfo = noteByKey.get(bm.noteKey);
+        if (!user || !noteInfo) continue;
+        const folderName = String(bm.folderName || DEFAULT_BOOKMARK_FOLDER_NAME).trim();
+        let folderRow = selectFolderByUserAndNorm.get(user.id, folderName.toLowerCase());
+        if (!folderRow && folderName === DEFAULT_BOOKMARK_FOLDER_NAME) {
+          folderRow = selectDefaultFolderByUser.get(user.id);
+        }
+        if (!folderRow) continue;
+        const info = insertBookmark.run(noteInfo.id, user.id, folderRow.id, noteInfo.createdAt || now);
+        if (Number(info.changes) > 0) inserted.bookmarks += 1;
+      }
+
+      // 7. Ensure SEED_COMMENTS in array order + comment_likes
+      const commentByKey = new Map();
+      for (const comment of SEED_COMMENTS) {
+        const noteInfo = noteByKey.get(comment.noteKey);
+        const author = authorByLower.get(comment.authorUsername.toLowerCase());
+        if (!noteInfo || !author) continue;
+
+        const existing = selectCommentByMatch.get(noteInfo.id, author.id, comment.content);
+        let commentRec;
+
+        if (existing) {
+          commentRec = {
+            id: Number(existing.id),
+            root_id: existing.root_id === null ? null : Number(existing.root_id),
+            author_id: Number(existing.author_id),
+            author_username: existing.author_username,
+          };
+        } else {
+          let parentId = null;
+          let rootId = null;
+          let replyToUserId = null;
+          let replyToUsername = null;
+          if (comment.replyToCommentKey) {
+            const parent = commentByKey.get(comment.replyToCommentKey);
+            if (parent) {
+              parentId = parent.id;
+              rootId = parent.root_id ?? parent.id;
+              replyToUserId = parent.author_id;
+              replyToUsername = parent.author_username;
+            }
+          }
+          const info = insertComment.run(
+            noteInfo.id,
+            parentId,
+            rootId,
+            replyToUserId,
+            replyToUsername,
+            author.id,
+            author.username,
+            comment.content,
+            comment.createdAt
+          );
+          const commentId = Number(info.lastInsertRowid);
+          inserted.comments += 1;
+          commentRec = {
+            id: commentId,
+            root_id: rootId,
+            author_id: author.id,
+            author_username: author.username,
+          };
+        }
+
+        commentByKey.set(comment.idKey, commentRec);
+
+        const likedBy = Array.isArray(comment.likedBy) ? comment.likedBy : [];
+        for (const likerUsername of likedBy) {
+          const liker = authorByLower.get(likerUsername.toLowerCase());
+          if (!liker) continue;
+          const likeInfo = insertCommentLike.run(commentRec.id, liker.id, comment.createdAt);
+          if (Number(likeInfo.changes) > 0) inserted.commentLikes += 1;
+        }
+        syncCommentLikeCount.run(commentRec.id, commentRec.id, commentRec.id);
+      }
+
+      // 8. Ensure SEED_NOTIFICATIONS idempotently
+      for (const notif of SEED_NOTIFICATIONS) {
+        const recipient = authorByLower.get(notif.recipientUsername.toLowerCase());
+        const actor = authorByLower.get(notif.actorUsername.toLowerCase());
+        if (!recipient || !actor) continue;
+        const noteId = notif.noteKey ? (noteByKey.get(notif.noteKey)?.id ?? null) : null;
+        const commentId = notif.commentKey ? (commentByKey.get(notif.commentKey)?.id ?? null) : null;
+        if (notif.noteKey && noteId === null) continue;
+        if (notif.commentKey && commentId === null) continue;
+
+        let exists = null;
+        if (notif.type === 'note_like') {
+          exists = selectNotifNoteLike.get(recipient.id, noteId);
+        } else if (notif.type === 'note_bookmark') {
+          exists = selectNotifNoteBookmark.get(recipient.id, noteId, actor.id);
+        } else if (notif.type === 'follow') {
+          exists = selectNotifFollow.get(recipient.id, actor.id);
+        } else {
+          exists = selectNotifCommentOrReply.get(
+            recipient.id,
+            notif.type,
+            actor.id,
+            noteId,
+            commentId
+          );
+        }
+        if (exists) continue;
+
+        const info = insertNotification.run(
+          recipient.id,
+          notif.type,
+          actor.id,
+          actor.username,
+          Math.max(1, Number(notif.actorCount) || 1),
+          noteId,
+          commentId,
+          notif.isRead ? 1 : 0,
+          notif.createdAt,
+          notif.updatedAt || notif.createdAt
+        );
+        if (Number(info.changes) > 0) inserted.notifications += 1;
+      }
     });
   } catch (err) {
-    for (const filePath of writtenFiles) {
+    for (const filePath of createdFiles) {
       try {
         fs.unlinkSync(filePath);
       } catch {
         // Ignore rollback cleanup errors.
       }
     }
+    for (const { filePath, previousBuffer } of overwrittenFiles) {
+      try {
+        fs.writeFileSync(filePath, previousBuffer);
+      } catch {
+        // Ignore rollback restore errors.
+      }
+    }
     throw err;
   }
 
-  return { seeded: true };
+  const totalInserted = Object.values(inserted).reduce((sum, count) => sum + count, 0);
+  return { seeded: totalInserted > 0, inserted };
+}
+
+const COMMUNITY_TITLE_PLACEHOLDERS = COMMUNITY_SEED_NOTES.map(() => '?').join(', ');
+const COMMUNITY_TITLES = COMMUNITY_SEED_NOTES.map((note) => note.title);
+
+export function seedIfEmpty(db, options = {}) {
+  const row = db
+    .prepare(
+      'SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM notes) AS notes, (SELECT COUNT(*) FROM note_likes) AS likes'
+    )
+    .get();
+  const total = Number(row.users) + Number(row.notes) + Number(row.likes);
+  if (total === 0) {
+    seedCommunityCatalog(db, options);
+    return { seeded: true };
+  }
+
+  // Upgrade un-upgraded legacy 6-note seed DB losslessly
+  const noteCount = Number(row.notes);
+  if (noteCount > 0 && noteCount <= ORIGINAL_SEED_NOTES.length) {
+    const hasTensorWu = db
+      .prepare("SELECT 1 FROM users WHERE LOWER(username) = 'tensor_wu' LIMIT 1")
+      .get();
+    if (hasTensorWu) {
+      const communityMatches = db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM notes WHERE title IN (${COMMUNITY_TITLE_PLACEHOLDERS})`
+        )
+        .get(...COMMUNITY_TITLES);
+      if (Number(communityMatches.count) === 0) {
+        seedCommunityCatalog(db, options);
+        return { seeded: true };
+      }
+    }
+  }
+
+  return { seeded: false };
 }

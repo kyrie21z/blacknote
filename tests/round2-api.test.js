@@ -379,7 +379,13 @@ test('GET /api/notes pagination defaults, clamping, slicing, and 400 validation'
   const ctx = await withApp(t);
   const author = await ctx.registerUser('pager');
 
-  // Seed has 6 notes; add 25 more -> total 31 notes
+  const initial = await ctx.get('/api/notes');
+  assert.equal(initial.status, 200);
+  const baseTotal = initial.body.total;
+  assert.equal(baseTotal, 54);
+
+  // Add 25 more notes -> total baseTotal + 25 (79)
+  const expectedTotal = baseTotal + 25;
   for (let i = 1; i <= 25; i += 1) {
     const res = await ctx.post(
       '/api/notes',
@@ -394,31 +400,49 @@ test('GET /api/notes pagination defaults, clamping, slicing, and 400 validation'
   assert.equal(p1.status, 200);
   assert.equal(p1.body.limit, 20);
   assert.equal(p1.body.offset, 0);
-  assert.equal(p1.body.total, 31);
+  assert.equal(p1.body.total, expectedTotal);
   assert.equal(p1.body.notes.length, 20);
   assert.equal(p1.body.hasMore, true);
   assert.equal(p1.body.nextOffset, 20);
 
-  // Page 2
-  const p2 = await ctx.get('/api/notes?offset=20');
-  assert.equal(p2.status, 200);
-  assert.equal(p2.body.limit, 20);
-  assert.equal(p2.body.offset, 20);
-  assert.equal(p2.body.notes.length, 11);
-  assert.equal(p2.body.hasMore, false);
-  assert.equal(p2.body.nextOffset, null);
+  // Walk remaining pages with default limit=20 and verify zero duplicates
+  const seenIds = new Set(p1.body.notes.map((n) => n.id));
+  let nextOffset = p1.body.nextOffset;
+  while (nextOffset !== null) {
+    const page = await ctx.get(`/api/notes?offset=${nextOffset}`);
+    assert.equal(page.status, 200);
+    assert.equal(page.body.limit, 20);
+    assert.equal(page.body.offset, nextOffset);
+    assert.equal(page.body.total, expectedTotal);
+    for (const note of page.body.notes) {
+      assert.equal(seenIds.has(note.id), false, `duplicate note ${note.id}`);
+      seenIds.add(note.id);
+    }
+    if (page.body.hasMore) {
+      assert.equal(page.body.nextOffset, nextOffset + page.body.notes.length);
+      nextOffset = page.body.nextOffset;
+    } else {
+      assert.equal(page.body.nextOffset, null);
+      nextOffset = null;
+    }
+  }
+  assert.equal(seenIds.size, expectedTotal);
 
-  // No duplicate IDs across pages
-  const p1Ids = new Set(p1.body.notes.map((n) => n.id));
-  assert.ok(p2.body.notes.every((n) => !p1Ids.has(n.id)));
-
-  // limit=100 clamps to 50
+  // limit=100 clamps to 50 and hasMore=true when total > 50
   const clamped = await ctx.get('/api/notes?limit=100');
   assert.equal(clamped.status, 200);
   assert.equal(clamped.body.limit, 50);
-  assert.equal(clamped.body.notes.length, 31);
-  assert.equal(clamped.body.hasMore, false);
-  assert.equal(clamped.body.nextOffset, null);
+  assert.equal(clamped.body.total, expectedTotal);
+  assert.equal(clamped.body.notes.length, 50);
+  assert.equal(clamped.body.hasMore, true);
+  assert.equal(clamped.body.nextOffset, 50);
+
+  const clampedPage2 = await ctx.get('/api/notes?limit=100&offset=50');
+  assert.equal(clampedPage2.status, 200);
+  assert.equal(clampedPage2.body.limit, 50);
+  assert.equal(clampedPage2.body.notes.length, expectedTotal - 50);
+  assert.equal(clampedPage2.body.hasMore, false);
+  assert.equal(clampedPage2.body.nextOffset, null);
 
   // Pagination works with sort=relevant&q=...
   const relP1 = await ctx.get('/api/notes?sort=relevant&q=PageItem&limit=10&offset=0');
@@ -450,20 +474,18 @@ test('GET /api/tags returns hotTags ordered by count DESC, name ASC, max 10, cou
   const ctx = await withApp(t);
   const author = await ctx.registerUser('tagger');
 
-  // Add 12 custom tags with varying counts
+  // Compute max seeded tag count dynamically so HotOne/HotTwo cleanly outrank all seeded tags
+  const baselineTags = await ctx.get('/api/tags');
+  assert.equal(baselineTags.status, 200);
+  const maxSeedTagCount = Math.max(...baselineTags.body.tags.map((x) => x.count));
+  const hotOneCount = maxSeedTagCount + 2;
+  const hotTwoCount = maxSeedTagCount + 1;
+
   const customTags = [
     ['TagZ', 1],
     ['TagA', 1],
-    ['HotOne', 5],
-    ['HotTwo', 4],
-    ['HotThree', 3],
-    ['HotFour', 2],
-    ['HotFive', 2],
-    ['HotSix', 2],
-    ['HotSeven', 2],
-    ['HotEight', 2],
-    ['HotNine', 2],
-    ['HotTen', 2],
+    ['HotOne', hotOneCount],
+    ['HotTwo', hotTwoCount],
   ];
   for (const [tag, count] of customTags) {
     for (let i = 0; i < count; i += 1) {
@@ -491,9 +513,9 @@ test('GET /api/tags returns hotTags ordered by count DESC, name ASC, max 10, cou
   assert.equal(hot.length, 10);
   assert.ok(hot.every((x) => x.count > 0));
   assert.equal(hot[0].name, 'HotOne');
-  assert.equal(hot[0].count, 5);
+  assert.equal(hot[0].count, hotOneCount);
   assert.equal(hot[1].name, 'HotTwo');
-  assert.equal(hot[1].count, 4);
+  assert.equal(hot[1].count, hotTwoCount);
 
   // Verify strict ordering: count DESC, name ASC (case-insensitive)
   for (let i = 1; i < hot.length; i += 1) {
@@ -515,26 +537,30 @@ test('deleting a note updates following feed, bookmarks, likes, profile stats, a
   const author = await ctx.registerUser('del_author');
   const reader = await ctx.registerUser('del_reader');
 
+  const baselineTags = await ctx.get('/api/tags');
+  const baseSystemsCount = baselineTags.body.hotTags.find((tag) => tag.name === 'Systems').count;
+  const baseLlmCount = baselineTags.body.hotTags.find((tag) => tag.name === 'LLM').count;
+
   await ctx.post(`/api/users/${author.user.id}/follow`, {}, { headers: reader.headers });
 
-  // Publish note with unique tag that sorts into top hotTags
+  // Publish note with unique tag + hot tag to verify both tag removal and hotTags decrement
   const created = await ctx.post(
     '/api/notes',
-    { title: 'Ephemeral Note', content: 'to be deleted', tags: ['AAUniqueHotTag'] },
+    { title: 'Ephemeral Note', content: 'to be deleted', tags: ['AAUniqueHotTag', 'Systems'] },
     { headers: author.headers }
   );
   assert.equal(created.status, 201);
   const noteId = created.body.note.id;
 
-  // Also publish a second note with shared tag to verify count decrement on delete
+  // Also publish two notes with shared tag + hot tag to verify count decrement on delete
   const shared1 = await ctx.post(
     '/api/notes',
-    { title: 'Shared Note 1', content: 'keep me', tags: ['AARetainedTag'] },
+    { title: 'Shared Note 1', content: 'keep me', tags: ['AARetainedTag', 'LLM'] },
     { headers: author.headers }
   );
   const shared2 = await ctx.post(
     '/api/notes',
-    { title: 'Shared Note 2', content: 'delete me', tags: ['AARetainedTag'] },
+    { title: 'Shared Note 2', content: 'delete me', tags: ['AARetainedTag', 'LLM'] },
     { headers: author.headers }
   );
   assert.equal(shared1.status, 201);
@@ -556,8 +582,10 @@ test('deleting a note updates following feed, bookmarks, likes, profile stats, a
     1
   );
   const tagsBefore = await ctx.get('/api/tags');
-  assert.ok(tagsBefore.body.hotTags.some((tag) => tag.name === 'AAUniqueHotTag' && tag.count === 1));
-  assert.ok(tagsBefore.body.hotTags.some((tag) => tag.name === 'AARetainedTag' && tag.count === 2));
+  assert.ok(tagsBefore.body.tags.some((tag) => tag.name === 'AAUniqueHotTag' && tag.count === 1));
+  assert.ok(tagsBefore.body.tags.some((tag) => tag.name === 'AARetainedTag' && tag.count === 2));
+  assert.ok(tagsBefore.body.hotTags.some((tag) => tag.name === 'Systems' && tag.count === baseSystemsCount + 1));
+  assert.ok(tagsBefore.body.hotTags.some((tag) => tag.name === 'LLM' && tag.count === baseLlmCount + 2));
 
   // Author deletes both target notes
   const deleted = await ctx.del(`/api/notes/${noteId}`, { headers: author.headers });
@@ -581,5 +609,7 @@ test('deleting a note updates following feed, bookmarks, likes, profile stats, a
   const tagsAfter = await ctx.get('/api/tags');
   assert.ok(!tagsAfter.body.hotTags.some((tag) => tag.name === 'AAUniqueHotTag'));
   assert.ok(!tagsAfter.body.tags.some((tag) => tag.name === 'AAUniqueHotTag'));
-  assert.ok(tagsAfter.body.hotTags.some((tag) => tag.name === 'AARetainedTag' && tag.count === 1));
+  assert.ok(tagsAfter.body.tags.some((tag) => tag.name === 'AARetainedTag' && tag.count === 1));
+  assert.ok(tagsAfter.body.hotTags.some((tag) => tag.name === 'Systems' && tag.count === baseSystemsCount));
+  assert.ok(tagsAfter.body.hotTags.some((tag) => tag.name === 'LLM' && tag.count === baseLlmCount + 1));
 });

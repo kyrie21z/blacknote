@@ -20,6 +20,7 @@ export function openDatabase(dbPath) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE COLLATE NOCASE,
       password_hash TEXT NOT NULL,
+      bio TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -167,6 +168,11 @@ export function openDatabase(dbPath) {
   const noteColumns = db.prepare('PRAGMA table_info(notes)').all();
   if (!noteColumns.some((col) => col.name === 'updated_at')) {
     db.exec('ALTER TABLE notes ADD COLUMN updated_at TEXT');
+  }
+
+  const userColumns = db.prepare('PRAGMA table_info(users)').all();
+  if (!userColumns.some((col) => col.name === 'bio')) {
+    db.exec('ALTER TABLE users ADD COLUMN bio TEXT');
   }
 
   return db;
