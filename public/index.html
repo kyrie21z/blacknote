@@ -228,13 +228,44 @@
       <div class="modal-header">
         <span class="modal-kicker">NOTE / DETAIL</span>
         <div class="modal-header-actions">
+          <button class="btn btn-ghost detail-typo-btn" type="button" id="toggle-typo-popover-btn" data-testid="toggle-typo-popover-btn" aria-expanded="false" aria-controls="detail-typo-popover" aria-label="排版偏好" hidden>Aa 排版</button>
+          <button class="btn btn-ghost detail-zen-btn" type="button" id="toggle-zen-mode-btn" data-testid="toggle-zen-mode-btn" aria-pressed="false" aria-label="进入禅模式" hidden>禅模式</button>
           <button class="btn btn-ghost detail-copy-link-btn" type="button" id="copy-note-link-btn" data-testid="copy-note-link-btn" aria-label="复制链接" hidden>复制链接</button>
           <button class="btn btn-ghost detail-export-btn" type="button" id="open-export-card-btn" data-testid="open-export-card-btn" aria-label="导出卡片" hidden>导出卡片</button>
           <button class="modal-close" type="button" data-testid="detail-close-btn" id="detail-close-btn" aria-label="关闭详情">×</button>
         </div>
       </div>
+      <div class="detail-typo-anchor">
+        <div class="detail-typo-popover" id="detail-typo-popover" data-testid="detail-typo-popover" role="region" aria-label="排版偏好" hidden>
+          <div class="typo-control-row">
+            <span class="typo-control-label">字号</span>
+            <div class="typo-option-group" role="group" aria-label="字号设置">
+              <button class="typo-option-btn" type="button" id="typo-size-sm" data-typo-size="sm" data-testid="typo-size-sm" aria-pressed="false">小</button>
+              <button class="typo-option-btn is-active" type="button" id="typo-size-md" data-typo-size="md" data-testid="typo-size-md" aria-pressed="true">中</button>
+              <button class="typo-option-btn" type="button" id="typo-size-lg" data-typo-size="lg" data-testid="typo-size-lg" aria-pressed="false">大</button>
+            </div>
+          </div>
+          <div class="typo-control-row">
+            <span class="typo-control-label">行距</span>
+            <div class="typo-option-group" role="group" aria-label="行距设置">
+              <button class="typo-option-btn" type="button" id="typo-leading-compact" data-typo-leading="compact" data-testid="typo-leading-compact" aria-pressed="false">紧凑</button>
+              <button class="typo-option-btn is-active" type="button" id="typo-leading-normal" data-typo-leading="normal" data-testid="typo-leading-normal" aria-pressed="true">标准</button>
+              <button class="typo-option-btn" type="button" id="typo-leading-relaxed" data-typo-leading="relaxed" data-testid="typo-leading-relaxed" aria-pressed="false">宽松</button>
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="detail-layout">
         <div class="detail-content-col" id="detail-scroll">
+          <div class="detail-reading-progress" id="detail-reading-progress" data-testid="detail-reading-progress" hidden>
+            <div class="detail-reading-progress-track" aria-hidden="true">
+              <div class="detail-reading-progress-bar" id="detail-reading-progress-bar" data-testid="detail-reading-progress-bar" style="width: 0%;"></div>
+            </div>
+            <div class="detail-reading-progress-meta">
+              <span class="detail-reading-time-label" id="detail-reading-time-label" data-testid="detail-reading-time-label"></span>
+              <span class="detail-reading-progress-pct" id="detail-reading-progress-pct" data-testid="detail-reading-progress-pct">0%</span>
+            </div>
+          </div>
           <div class="detail-carousel" id="detail-carousel" data-testid="detail-carousel" hidden>
             <div class="detail-carousel-stage">
               <button class="carousel-img-btn" type="button" id="detail-carousel-img-btn" data-testid="detail-carousel-img-btn" aria-label="放大查看图片">
