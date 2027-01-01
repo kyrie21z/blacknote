@@ -34,8 +34,28 @@ import {
   validateBookmarkUpdateInput,
 } from './validation.js';
 import { extractPlainSummary } from './markdown.js';
-import { escapeLike, parseQuery, buildSqlLikeFilter, rankNotes } from './search.js';
+import {
+  escapeLike,
+  parseQuery,
+  scoreNote,
+  parseSearchDsl,
+  syncNoteFts,
+  deleteNoteFts,
+  ensureNotesFtsSynced,
+  searchNotesHybrid,
+} from './search.js';
 import { rankForYouNotes } from './recommend.js';
+import { createRealtimeHub } from './realtime.js';
+import {
+  getBlockRelation,
+  setUserBlock,
+  getTotalDmUnread,
+  listConversations,
+  getConversationMessages,
+  getMessageByIdAuthorized,
+  sendDirectMessage,
+  markConversationRead,
+} from './dm.js';
 import {
   syncNoteLinks,
   wouldCreateQuoteCycle,
@@ -333,6 +353,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const db = openDatabase(dbPath);
   const resolvedUploadsDir = ensureUploadsDir(resolveUploadsDir(dbPath, uploadsDir));
   seedIfEmpty(db, { uploadsDir: resolvedUploadsDir });
+  ensureNotesFtsSynced(db);
+  const realtimeHub = createRealtimeHub();
   const staticRoot = path.resolve(publicDir || path.join(process.cwd(), 'public'));
 
   const selectNoteById = db.prepare('SELECT * FROM notes WHERE id = ?');
@@ -672,6 +694,128 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   const selectNotificationExistsForRecipient = db.prepare(
     'SELECT 1 FROM notifications WHERE id = ? AND recipient_id = ?'
   );
+  const selectNotificationByIdEnriched = db.prepare(
+    `SELECT n.*, no.title AS note_title, c.content AS comment_content, COALESCE(c.root_id, c.id) AS comment_root_id
+     FROM notifications n
+     LEFT JOIN notes no ON no.id = n.note_id
+     LEFT JOIN comments c ON c.id = n.comment_id
+     WHERE n.id = ?
+     LIMIT 1`
+  );
+  const selectNoteLikeNotificationEnriched = db.prepare(
+    `SELECT n.*, no.title AS note_title, NULL AS comment_content, NULL AS comment_root_id
+     FROM notifications n
+     LEFT JOIN notes no ON no.id = n.note_id
+     WHERE n.recipient_id = ? AND n.note_id = ? AND n.type = 'note_like'
+     LIMIT 1`
+  );
+  const selectNoteBookmarkNotificationEnriched = db.prepare(
+    `SELECT n.*, no.title AS note_title, NULL AS comment_content, NULL AS comment_root_id
+     FROM notifications n
+     LEFT JOIN notes no ON no.id = n.note_id
+     WHERE n.recipient_id = ? AND n.note_id = ? AND n.actor_id = ? AND n.type = 'note_bookmark'
+     LIMIT 1`
+  );
+  const selectFollowNotificationEnriched = db.prepare(
+    `SELECT n.*, NULL AS note_title, NULL AS comment_content, NULL AS comment_root_id
+     FROM notifications n
+     WHERE n.recipient_id = ? AND n.actor_id = ? AND n.type = 'follow'
+     LIMIT 1`
+  );
+  const selectCommentNotificationRecipients = db.prepare(
+    'SELECT DISTINCT recipient_id FROM notifications WHERE comment_id = ?'
+  );
+  const selectRootCommentNotificationRecipients = db.prepare(
+    `SELECT DISTINCT recipient_id
+     FROM notifications
+     WHERE comment_id = ?
+        OR comment_id IN (SELECT id FROM comments WHERE root_id = ?)`
+  );
+  const selectSuggestUsersAll = db.prepare(
+    `SELECT u.id, u.username, u.bio, COUNT(n.id) AS post_count
+     FROM users u
+     LEFT JOIN notes n ON n.author_id = u.id
+     GROUP BY u.id
+     ORDER BY post_count DESC, LOWER(u.username) ASC, u.id ASC
+     LIMIT ?`
+  );
+  const selectSuggestUsersFiltered = db.prepare(
+    `SELECT u.id, u.username, u.bio, COUNT(n.id) AS post_count
+     FROM users u
+     LEFT JOIN notes n ON n.author_id = u.id
+     WHERE LOWER(u.username) LIKE ? ESCAPE '\\'
+     GROUP BY u.id
+     ORDER BY
+       CASE WHEN LOWER(u.username) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END ASC,
+       post_count DESC,
+       LOWER(u.username) ASC,
+       u.id ASC
+     LIMIT ?`
+  );
+  const selectSuggestTagsAll = db.prepare(
+    `SELECT tag_norm, MIN(tag) AS name, COUNT(*) AS count
+     FROM note_tags
+     GROUP BY tag_norm
+     ORDER BY count DESC, LOWER(name) ASC, name ASC`
+  );
+  const selectSuggestTagsFiltered = db.prepare(
+    `SELECT tag_norm, MIN(tag) AS name, COUNT(*) AS count
+     FROM note_tags
+     WHERE tag_norm LIKE ? ESCAPE '\\'
+     GROUP BY tag_norm
+     ORDER BY
+       CASE WHEN tag_norm LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END ASC,
+       count DESC,
+       LOWER(name) ASC,
+       name ASC`
+  );
+
+  function parseSuggestLimit(reqUrl) {
+    const raw = reqUrl.searchParams.get('limit');
+    if (raw === null || raw === '') return 8;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return 8;
+    return Math.min(12, Math.max(1, parsed));
+  }
+
+  function emitUnreadSync(userId, reason, extra = {}) {
+    const uid = Number(userId);
+    if (!Number.isSafeInteger(uid) || uid <= 0) return;
+    const notificationUnreadCount = Math.max(
+      0,
+      Number(selectUnreadNotificationCount.get(uid)?.count ?? 0)
+    );
+    const dmUnreadCount = getTotalDmUnread(db, uid);
+    realtimeHub.publishToUser(uid, 'unread_sync', {
+      notificationUnreadCount,
+      dmUnreadCount,
+      reason,
+      ...extra,
+    });
+  }
+
+  function emitNotificationEvent(recipientId, notificationRow, reason = 'notification') {
+    const uid = Number(recipientId);
+    if (!Number.isSafeInteger(uid) || uid <= 0 || !notificationRow) return;
+    const notification =
+      typeof notificationRow.isRead === 'boolean' && typeof notificationRow.message === 'string'
+        ? notificationRow
+        : formatNotification(notificationRow);
+    const unreadCount = Math.max(
+      0,
+      Number(selectUnreadNotificationCount.get(uid)?.count ?? 0)
+    );
+    realtimeHub.publishToUser(uid, 'notification', {
+      notification,
+      unreadCount,
+    });
+    const dmUnreadCount = getTotalDmUnread(db, uid);
+    realtimeHub.publishToUser(uid, 'unread_sync', {
+      notificationUnreadCount: unreadCount,
+      dmUnreadCount,
+      reason,
+    });
+  }
 
   function syncNoteLikeNotification(noteId, authorId, { isNewLike, actorId, actorUsername, now } = {}) {
     const likers = selectLoggedInNoteLikers.all(noteId, authorId);
@@ -1088,9 +1232,308 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
       }
 
       if (method === 'POST' && pathname === '/api/auth/logout') {
-        deleteSession(db, cookies[SESSION_COOKIE]);
+        const sessionToken = cookies[SESSION_COOKIE];
+        if (sessionToken) {
+          realtimeHub.disconnectSession(sessionToken);
+        }
+        deleteSession(db, sessionToken);
         newCookies.push(expiredSessionCookie());
         sendJson(res, 200, { ok: true }, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/events/stream') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后建立实时通知连接' }, newCookies);
+          return;
+        }
+        realtimeHub.subscribe(req, res, {
+          userId: sessionUser.id,
+          sessionToken: cookies[SESSION_COOKIE] || null,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/suggest/users') {
+        const rawQ = String(url.searchParams.get('q') || '').trim().replace(/^@+/, '');
+        const limit = parseSuggestLimit(url);
+        let rows;
+        if (!rawQ) {
+          rows = selectSuggestUsersAll.all(limit);
+        } else {
+          const escaped = escapeLike(rawQ.toLowerCase());
+          rows = selectSuggestUsersFiltered.all(`%${escaped}%`, `${escaped}%`, limit);
+        }
+        const users = rows.map((row) => ({
+          id: Number(row.id),
+          username: row.username,
+          bio: row.bio ?? null,
+          postCount: Number(row.post_count ?? 0),
+        }));
+        sendJson(res, 200, { users, q: rawQ }, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/suggest/tags') {
+        const rawQ = String(url.searchParams.get('q') || '').trim().replace(/^#+/, '');
+        const limit = parseSuggestLimit(url);
+        const qLower = rawQ.toLowerCase();
+        let rows;
+        if (!rawQ) {
+          rows = selectSuggestTagsAll.all();
+        } else {
+          const escaped = escapeLike(qLower);
+          rows = selectSuggestTagsFiltered.all(`%${escaped}%`, `${escaped}%`);
+        }
+
+        const tagMap = new Map();
+        for (const row of rows) {
+          tagMap.set(row.tag_norm, {
+            name: PRESET_BY_NORM.get(row.tag_norm) || row.name,
+            count: Number(row.count ?? 0),
+            norm: row.tag_norm,
+          });
+        }
+        for (const presetOrRec of [...PRESET_TAGS, ...RECOMMENDED_TAGS]) {
+          const norm = presetOrRec.toLowerCase();
+          if (tagMap.has(norm)) continue;
+          if (!qLower || norm.includes(qLower)) {
+            tagMap.set(norm, {
+              name: PRESET_BY_NORM.get(norm) || presetOrRec,
+              count: 0,
+              norm,
+            });
+          }
+        }
+
+        const sortedTags = Array.from(tagMap.values()).sort((a, b) => {
+          if (qLower) {
+            const aPrefix = a.norm.startsWith(qLower) ? 0 : 1;
+            const bPrefix = b.norm.startsWith(qLower) ? 0 : 1;
+            if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+          }
+          if (b.count !== a.count) return b.count - a.count;
+          const cmpLower = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+          if (cmpLower !== 0) return cmpLower;
+          return a.name.localeCompare(b.name);
+        });
+
+        const tags = sortedTags.slice(0, limit).map(({ name, count }) => ({ name, count }));
+        sendJson(res, 200, { tags, q: rawQ }, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/dm/conversations') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看私信' }, newCookies);
+          return;
+        }
+        const data = listConversations(db, sessionUser.id);
+        sendJson(res, 200, data, newCookies);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/dm/unread-count') {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看私信' }, newCookies);
+          return;
+        }
+        const unreadCount = getTotalDmUnread(db, sessionUser.id);
+        sendJson(res, 200, { unreadCount }, newCookies);
+        return;
+      }
+
+      const dmConvMessagesMatch = /^\/api\/dm\/conversations\/([^/]+)\/messages$/.exec(pathname);
+      if (method === 'GET' && dmConvMessagesMatch) {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看私信' }, newCookies);
+          return;
+        }
+        const targetUserId = parsePositiveId(dmConvMessagesMatch[1]);
+        if (!targetUserId) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const opts = {};
+        if (url.searchParams.has('limit')) {
+          opts.limit = url.searchParams.get('limit');
+        }
+        if (url.searchParams.has('beforeId')) {
+          opts.beforeId = url.searchParams.get('beforeId');
+        }
+        const result = getConversationMessages(db, sessionUser.id, targetUserId, opts);
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            peer: result.peer,
+            messages: result.messages,
+            hasMore: result.hasMore,
+            isBlockedByMe: result.isBlockedByMe,
+            hasBlockedMe: result.hasBlockedMe,
+            unreadCount: result.unreadCount,
+          },
+          newCookies
+        );
+        return;
+      }
+
+      if (method === 'POST' && dmConvMessagesMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再发送私信' }, newCookies);
+          return;
+        }
+        const targetUserId = parsePositiveId(dmConvMessagesMatch[1]);
+        if (!targetUserId) {
+          req.resume();
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.ok) {
+          sendJson(res, body.status, { error: body.error }, newCookies);
+          return;
+        }
+        const result = sendDirectMessage(db, {
+          senderId: sessionUser.id,
+          recipientId: targetUserId,
+          body: body.data?.body,
+          clientMsgId: body.data?.clientMsgId ?? null,
+        });
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        if (!result.deduped) {
+          realtimeHub.publishToUser(targetUserId, 'dm', {
+            message: result.message,
+            peer: { id: sessionUser.id, username: sessionUser.username },
+            unreadCount: result.recipientUnreadCount,
+          });
+          emitUnreadSync(targetUserId, 'dm_received', {
+            peerId: sessionUser.id,
+            messageId: result.message.id,
+          });
+          emitUnreadSync(sessionUser.id, 'dm_sent', {
+            peerId: targetUserId,
+            messageId: result.message.id,
+          });
+        }
+        sendJson(
+          res,
+          result.deduped ? 200 : 201,
+          {
+            message: result.message,
+            deduped: result.deduped,
+            unreadCount: result.senderTotalUnread,
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const dmConvReadMatch = /^\/api\/dm\/conversations\/([^/]+)\/read$/.exec(pathname);
+      if (method === 'POST' && dmConvReadMatch) {
+        req.resume();
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再操作私信' }, newCookies);
+          return;
+        }
+        const targetUserId = parsePositiveId(dmConvReadMatch[1]);
+        if (!targetUserId) {
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        const result = markConversationRead(db, sessionUser.id, targetUserId);
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        emitUnreadSync(sessionUser.id, 'dm_read', {
+          peerId: targetUserId,
+          readAt: result.readAt,
+        });
+        if (result.updatedCount > 0) {
+          emitUnreadSync(targetUserId, 'dm_read', {
+            peerId: sessionUser.id,
+            readAt: result.readAt,
+          });
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            updatedCount: result.updatedCount,
+            readAt: result.readAt,
+            totalUnread: result.totalUnread,
+          },
+          newCookies
+        );
+        return;
+      }
+
+      const dmMessageIdMatch = /^\/api\/dm\/messages\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && dmMessageIdMatch) {
+        if (!sessionUser) {
+          sendJson(res, 401, { error: '请先登录后再查看私信' }, newCookies);
+          return;
+        }
+        const result = getMessageByIdAuthorized(db, dmMessageIdMatch[1], sessionUser.id);
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(res, 200, { message: result.message }, newCookies);
+        return;
+      }
+
+      const userBlockMatch = /^\/api\/users\/([^/]+)\/block$/.exec(pathname);
+      if ((method === 'POST' || method === 'DELETE') && userBlockMatch) {
+        if (!sessionUser) {
+          req.resume();
+          sendJson(res, 401, { error: '请先登录后再操作拉黑设置' }, newCookies);
+          return;
+        }
+        const targetUserId = parsePositiveId(userBlockMatch[1]);
+        if (!targetUserId) {
+          req.resume();
+          sendJson(res, 404, { error: '用户不存在' }, newCookies);
+          return;
+        }
+        let shouldBlock = method === 'POST';
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          if (!body.ok) {
+            sendJson(res, body.status, { error: body.error }, newCookies);
+            return;
+          }
+          if (typeof body.data?.blocked === 'boolean') {
+            shouldBlock = body.data.blocked;
+          }
+        } else {
+          req.resume();
+        }
+        const result = setUserBlock(db, sessionUser.id, targetUserId, shouldBlock);
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error }, newCookies);
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            blocked: result.blocked,
+            targetUser: result.targetUser,
+          },
+          newCookies
+        );
         return;
       }
 
@@ -1216,6 +1659,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           return;
         }
         const now = new Date().toISOString();
+        let followNotifRow = null;
+        let followNotifRetracted = false;
         runInTransaction(db, () => {
           if (method === 'POST') {
             const info = insertFollow.run(sessionUser.id, targetUserId, now);
@@ -1227,12 +1672,22 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
                 now,
                 now
               );
+              followNotifRow = selectFollowNotificationEnriched.get(
+                targetUserId,
+                sessionUser.id
+              );
             }
           } else {
             deleteFollow.run(sessionUser.id, targetUserId);
-            deleteFollowNotification.run(targetUserId, sessionUser.id);
+            const delInfo = deleteFollowNotification.run(targetUserId, sessionUser.id);
+            followNotifRetracted = Number(delInfo.changes) > 0;
           }
         });
+        if (followNotifRow) {
+          emitNotificationEvent(targetUserId, followNotifRow, 'follow');
+        } else if (followNotifRetracted) {
+          emitUnreadSync(targetUserId, 'unfollow');
+        }
         const followerCount = selectFollowerCountByUser.get(targetUserId).count;
         const followingCount = selectFollowingCountByUser.get(targetUserId).count;
         const actorFollowingCount = selectFollowingCountByUser.get(sessionUser.id).count;
@@ -1296,6 +1751,10 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
         const isFollowing = Boolean(
           sessionUser && !isSelf && selectFollowRow.get(sessionUser.id, targetUser.id)
         );
+        const blockRelation =
+          sessionUser && !isSelf
+            ? getBlockRelation(db, sessionUser.id, targetUser.id)
+            : { blockedByA: false, blockedByB: false, anyBlocked: false };
 
         let total;
         let rows;
@@ -1325,6 +1784,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               bio: targetUser.bio ?? null,
               isSelf,
               isFollowing,
+              isBlockedByMe: blockRelation.blockedByA,
+              hasBlockedMe: blockRelation.blockedByB,
               stats: {
                 followingCount,
                 followerCount,
@@ -1380,22 +1841,17 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           ? `user:${sessionUser.id}`
           : `visitor:${ensureVisitor()}`;
 
-        const where = [];
-        const params = [];
+        const baseWhereClauses = [];
+        const baseParams = [];
         let followingCount = 0;
         if (feed === 'following') {
           followingCount = selectFollowingCountByUser.get(sessionUser.id).count;
-          where.push(
+          baseWhereClauses.push(
             'EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = n.author_id) AND n.author_id != ?'
           );
-          params.push(sessionUser.id, sessionUser.id);
+          baseParams.push(sessionUser.id, sessionUser.id);
         }
-        if (tag) {
-          where.push(
-            'EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND nt.tag_norm = ?)'
-          );
-          params.push(tag.toLowerCase());
-        }
+        const tagNorm = tag ? tag.toLowerCase() : '';
 
         const sendNotesResponse = (notes, total) => {
           if (sort === 'relevant' && !hasRound2Params) {
@@ -1420,9 +1876,22 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sendJson(res, 200, payload, newCookies);
         };
 
-        if (sort === 'relevant' && q) {
-          const parsedQuery = parseQuery(q);
-          if (parsedQuery.tokens.length === 0) {
+        if (q) {
+          const parsedDsl = parseSearchDsl(q);
+          const isDegeneratePunctOnly =
+            !parsedDsl.hasDsl &&
+            parsedDsl.phrases.length === 0 &&
+            parseQuery(parsedDsl.textQuery).tokens.length === 0;
+
+          if (sort === 'relevant' && isDegeneratePunctOnly) {
+            const where = [...baseWhereClauses];
+            const params = [...baseParams];
+            if (tagNorm) {
+              where.push(
+                'EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND nt.tag_norm = ?)'
+              );
+              params.push(tagNorm);
+            }
             const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
             const total = db
               .prepare(`SELECT COUNT(*) AS count FROM notes n${whereSql}`)
@@ -1437,42 +1906,106 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             return;
           }
 
-          const likeFilter = buildSqlLikeFilter(parsedQuery.tokens);
-          if (likeFilter.canPreFilter) {
-            where.push(likeFilter.clause);
-            params.push(...likeFilter.params);
+          const hybrid = searchNotesHybrid(db, {
+            rawQuery: q,
+            baseWhereClauses,
+            baseParams,
+            explicitTag: tagNorm || null,
+            sort: sort === 'for_you' ? 'latest' : sort,
+            hydrateTagsFn: getTagsForNoteIds,
+          });
+
+          let candidateRows = hybrid.rows;
+          if (sort === 'relevant' && hybrid.scored.length > 1) {
+            const parsedText = parsedDsl.textQuery ? parseQuery(parsedDsl.textQuery) : null;
+            let maxBm25 = 0;
+            for (const item of hybrid.scored) {
+              if (item.bm25Score > maxBm25) maxBm25 = item.bm25Score;
+            }
+            const bm25TierOf = (bm25) => {
+              if (!(maxBm25 > 0) || !(bm25 > 0)) return -999;
+              return Math.round(Math.log2(bm25 / maxBm25));
+            };
+            const decorated = hybrid.scored.map((item) => {
+              const baseScore =
+                parsedText && parsedText.tokens.length > 0
+                  ? scoreNote(item.note, parsedText).score
+                  : 0;
+              const coreScore =
+                Math.round(
+                  (baseScore +
+                    (item.codeSymbolBoost || 0) +
+                    (item.phraseBonus || 0) +
+                    (item.cjkBigramScore || 0)) *
+                    1e6
+                ) / 1e6;
+              return {
+                note: item.note,
+                coreScore,
+                bm25Tier: bm25TierOf(item.bm25Score || 0),
+              };
+            });
+            decorated.sort((a, b) => {
+              if (b.coreScore !== a.coreScore) return b.coreScore - a.coreScore;
+              if (b.bm25Tier !== a.bm25Tier) return b.bm25Tier - a.bm25Tier;
+              const likeDiff = (b.note.like_count ?? 0) - (a.note.like_count ?? 0);
+              if (likeDiff !== 0) return likeDiff;
+              const timeA = String(a.note.created_at ?? '');
+              const timeB = String(b.note.created_at ?? '');
+              if (timeB !== timeA) return timeB < timeA ? -1 : 1;
+              return (b.note.id ?? 0) - (a.note.id ?? 0);
+            });
+            candidateRows = decorated.map((entry) => entry.note);
+          } else if (
+            sort !== 'relevant' &&
+            !parsedDsl.hasDsl &&
+            parsedDsl.phrases.length === 0 &&
+            candidateRows.length > 0
+          ) {
+            const needle = q.normalize('NFC').toLowerCase();
+            candidateRows = candidateRows.filter((row) => {
+              const title = String(row.title ?? '').normalize('NFC').toLowerCase();
+              if (title.includes(needle)) return true;
+              const content = String(row.content ?? '').normalize('NFC').toLowerCase();
+              if (content.includes(needle)) return true;
+              const tags = Array.isArray(row.tags) ? row.tags : [];
+              return tags.some((t) => String(t).normalize('NFC').toLowerCase().includes(needle));
+            });
           }
 
-          const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
-          const rows = db
-            .prepare(
-              `SELECT n.* FROM notes n${whereSql} ORDER BY n.created_at DESC, n.id DESC`
-            )
-            .all(...params);
-          if (rows.length === 0) {
-            sendNotesResponse([], 0);
+          if (sort === 'for_you') {
+            const ranked = rankForYouNotes(db, {
+              candidateRows,
+              userId: sessionUser?.id ?? null,
+              limit,
+              offset,
+            });
+            const hydrated = hydrateNotes(ranked.rows, sessionUser, actorKey);
+            const notes = hydrated.map((n) => {
+              const reason = ranked.reasonByNoteId.get(n.id) || '精选推荐';
+              return {
+                ...n,
+                recommendReason: reason,
+                recommend_reason: reason,
+              };
+            });
+            sendNotesResponse(notes, ranked.total);
             return;
           }
-          const candidateTagsByNote = getTagsForNoteIds(rows.map((r) => r.id));
-          const candidates = rows.map((row) => ({
-            ...row,
-            tags: candidateTagsByNote.get(row.id) || [],
-          }));
-          const ranked = rankNotes(candidates, q);
-          const total = ranked.length;
-          const pageRows = ranked.slice(offset, offset + limit).map(({ note }) => note);
+
+          const pageRows = candidateRows.slice(offset, offset + limit);
           const notes = hydrateNotes(pageRows, sessionUser, actorKey);
-          sendNotesResponse(notes, total);
+          sendNotesResponse(notes, candidateRows.length);
           return;
         }
 
-        if (q) {
-          const needle = `%${escapeLike(q.toLowerCase())}%`;
+        const where = [...baseWhereClauses];
+        const params = [...baseParams];
+        if (tagNorm) {
           where.push(
-            `(LOWER(n.title) LIKE ? ESCAPE '\\' OR LOWER(n.content) LIKE ? ESCAPE '\\' OR
-              EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND LOWER(nt.tag) LIKE ? ESCAPE '\\'))`
+            'EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = n.id AND nt.tag_norm = ?)'
           );
-          params.push(needle, needle, needle);
+          params.push(tagNorm);
         }
 
         if (sort === 'for_you') {
@@ -1628,9 +2161,12 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             createdAt
           );
           const commentId = Number(info.lastInsertRowid);
+          let notifRow = null;
+          let notifRecipientId = null;
+          let notifReason = null;
           if (parentId === null) {
             if (note.author_id !== sessionUser.id) {
-              insertCommentNotification.run(
+              const notifInfo = insertCommentNotification.run(
                 note.author_id,
                 'comment',
                 sessionUser.id,
@@ -1640,9 +2176,12 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
                 createdAt,
                 createdAt
               );
+              notifRecipientId = note.author_id;
+              notifReason = 'comment';
+              notifRow = selectNotificationByIdEnriched.get(Number(notifInfo.lastInsertRowid));
             }
           } else if (replyToUserId !== null && replyToUserId !== sessionUser.id) {
-            insertCommentNotification.run(
+            const notifInfo = insertCommentNotification.run(
               replyToUserId,
               'reply',
               sessionUser.id,
@@ -1652,13 +2191,25 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               createdAt,
               createdAt
             );
+            notifRecipientId = replyToUserId;
+            notifReason = 'reply';
+            notifRow = selectNotificationByIdEnriched.get(Number(notifInfo.lastInsertRowid));
           }
           const row = selectCommentById.get(commentId);
           const commentCount = selectCommentCountForNote.get(noteId).count;
           const comment = formatComment(row, false, true, rootId === null);
-          return { status: 201, payload: { comment, commentCount } };
+          return {
+            status: 201,
+            payload: { comment, commentCount },
+            notifRow,
+            notifRecipientId,
+            notifReason,
+          };
         });
 
+        if (result.notifRow && result.notifRecipientId) {
+          emitNotificationEvent(result.notifRecipientId, result.notifRow, result.notifReason);
+        }
         sendJson(res, result.status, result.payload, newCookies);
         return;
       }
@@ -1849,18 +2400,32 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           const deletedBookmarkCount = selectBookmarkCountByFolder.get(folderId).count;
           const affectedNotes = selectNoteIdsInBookmarkFolder.all(folderId, sessionUser.id);
           deleteBookmarkFolderById.run(folderId, sessionUser.id);
+          const retractedAuthorIds = new Set();
           for (const item of affectedNotes) {
             if (item.author_id === sessionUser.id) continue;
             const remaining = selectUserBookmarkFoldersForNote.all(item.note_id, sessionUser.id).length;
             if (remaining === 0) {
-              deleteNoteBookmarkNotification.run(item.author_id, item.note_id, sessionUser.id);
+              const delInfo = deleteNoteBookmarkNotification.run(
+                item.author_id,
+                item.note_id,
+                sessionUser.id
+              );
+              if (Number(delInfo.changes) > 0) {
+                retractedAuthorIds.add(item.author_id);
+              }
             }
           }
           return {
             status: 200,
             payload: { ok: true, folderId, deletedBookmarkCount },
+            retractedAuthorIds: Array.from(retractedAuthorIds),
           };
         });
+        if (result.retractedAuthorIds?.length) {
+          for (const authorId of result.retractedAuthorIds) {
+            emitUnreadSync(authorId, 'bookmark_retracted');
+          }
+        }
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
         return;
@@ -1993,6 +2558,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             }
           }
           const hasBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
+          let bookmarkNotifRow = null;
+          let retractedRecipientId = null;
           if (note.author_id !== sessionUser.id) {
             if (!hadBookmarks && hasBookmarks) {
               upsertNoteBookmarkNotification.run(
@@ -2003,17 +2570,40 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
                 createdAt,
                 createdAt
               );
+              bookmarkNotifRow = selectNoteBookmarkNotificationEnriched.get(
+                note.author_id,
+                noteId,
+                sessionUser.id
+              );
             } else if (hadBookmarks && !hasBookmarks) {
-              deleteNoteBookmarkNotification.run(note.author_id, noteId, sessionUser.id);
+              const delInfo = deleteNoteBookmarkNotification.run(
+                note.author_id,
+                noteId,
+                sessionUser.id
+              );
+              if (Number(delInfo.changes) > 0) {
+                retractedRecipientId = note.author_id;
+              }
             }
           }
 
           return {
             status: 200,
             payload: getBookmarkStateForNoteUser(noteId, sessionUser.id),
+            bookmarkNotifRow,
+            retractedRecipientId,
           };
         });
 
+        if (result.bookmarkNotifRow) {
+          emitNotificationEvent(
+            result.bookmarkNotifRow.recipient_id,
+            result.bookmarkNotifRow,
+            'note_bookmark'
+          );
+        } else if (result.retractedRecipientId) {
+          emitUnreadSync(result.retractedRecipientId, 'bookmark_retracted');
+        }
         sendJson(res, result.status, result.payload, newCookies);
         return;
       }
@@ -2048,15 +2638,27 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             deleteUserBookmarksForNote.run(noteId, sessionUser.id);
           }
           const hasBookmarks = selectUserBookmarkFoldersForNote.all(noteId, sessionUser.id).length > 0;
+          let retractedRecipientId = null;
           if (hadBookmarks && !hasBookmarks && note.author_id !== sessionUser.id) {
-            deleteNoteBookmarkNotification.run(note.author_id, noteId, sessionUser.id);
+            const delInfo = deleteNoteBookmarkNotification.run(
+              note.author_id,
+              noteId,
+              sessionUser.id
+            );
+            if (Number(delInfo.changes) > 0) {
+              retractedRecipientId = note.author_id;
+            }
           }
 
           return {
             status: 200,
             payload: getBookmarkStateForNoteUser(noteId, sessionUser.id),
+            retractedRecipientId,
           };
         });
+        if (result.retractedRecipientId) {
+          emitUnreadSync(result.retractedRecipientId, 'bookmark_retracted');
+        }
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
         return;
@@ -2386,6 +2988,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             insertTag.run(noteId, tag, tag.toLowerCase(), position);
           });
           syncNoteLinks(db, noteId, content, updatedAt);
+          syncNoteFts(db, noteId);
 
           const updatedRow = selectNoteById.get(noteId);
           const actorKey = `user:${sessionUser.id}`;
@@ -2435,6 +3038,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           }
           const imageFiles = selectImageFilesByNote.all(noteId);
           deleteNoteById.run(noteId);
+          deleteNoteFts(db, noteId);
           return { status: 200, payload: { ok: true, noteId }, cleanup: imageFiles };
         });
 
@@ -2530,6 +3134,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             });
           }
           syncNoteLinks(db, id, content, createdAt);
+          syncNoteFts(db, id);
 
           const row = selectNoteById.get(id);
           const actorKey = `user:${sessionUser.id}`;
@@ -2578,6 +3183,8 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             db.prepare('UPDATE notes SET like_count = like_count + 1 WHERE id = ?').run(noteId);
             liked = true;
           }
+          let likeNotifRow = null;
+          let unlikeRecipientId = null;
           if (sessionUser && note.author_id !== sessionUser.id) {
             syncNoteLikeNotification(noteId, note.author_id, {
               isNewLike: liked,
@@ -2585,16 +3192,30 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               actorUsername: sessionUser.username,
               now: createdAt,
             });
+            if (liked) {
+              likeNotifRow = selectNoteLikeNotificationEnriched.get(note.author_id, noteId);
+            } else {
+              unlikeRecipientId = note.author_id;
+            }
           }
           const updated = db.prepare('SELECT like_count FROM notes WHERE id = ?').get(noteId);
-          return { noteId, liked, likeCount: updated.like_count };
+          return {
+            payload: { noteId, liked, likeCount: updated.like_count },
+            likeNotifRow,
+            unlikeRecipientId,
+          };
         });
 
         if (!result) {
           sendJson(res, 404, { error: '笔记不存在' }, newCookies);
           return;
         }
-        sendJson(res, 200, result, newCookies);
+        if (result.likeNotifRow) {
+          emitNotificationEvent(result.likeNotifRow.recipient_id, result.likeNotifRow, 'note_like');
+        } else if (result.unlikeRecipientId) {
+          emitUnreadSync(result.unlikeRecipientId, 'note_unlike');
+        }
+        sendJson(res, 200, result.payload, newCookies);
         return;
       }
 
@@ -2670,6 +3291,11 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
             comment.root_id === null
               ? 1 + selectReplyCountByRoot.get(comment.id).count
               : 1;
+          const affectedRecipients = (
+            comment.root_id === null
+              ? selectRootCommentNotificationRecipients.all(comment.id, comment.id)
+              : selectCommentNotificationRecipients.all(comment.id)
+          ).map((r) => Number(r.recipient_id));
           deleteCommentById.run(comment.id);
           const commentCount = selectCommentCountForNote.get(comment.note_id).count;
           return {
@@ -2681,8 +3307,14 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
               deletedCount,
               commentCount,
             },
+            affectedRecipients,
           };
         });
+        if (result.affectedRecipients?.length) {
+          for (const recipientId of result.affectedRecipients) {
+            emitUnreadSync(recipientId, 'comment_deleted');
+          }
+        }
         req.resume();
         sendJson(res, result.status, result.payload, newCookies);
         return;
@@ -2746,6 +3378,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           return;
         }
         const info = markAllNotificationsRead.run(sessionUser.id);
+        emitUnreadSync(sessionUser.id, 'notifications_read_all');
         sendJson(
           res,
           200,
@@ -2784,6 +3417,7 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
           sendJson(res, 404, { error: '通知不存在' }, newCookies);
           return;
         }
+        emitUnreadSync(sessionUser.id, 'notification_read', { notificationId });
         sendJson(res, 200, result, newCookies);
         return;
       }
@@ -2877,7 +3511,9 @@ export function createApp({ dbPath, publicDir, uploadsDir } = {}) {
   return {
     server,
     db,
+    realtimeHub,
     async close() {
+      realtimeHub.close();
       if (server.listening) {
         await new Promise((resolve, reject) => {
           server.close((err) => (err ? reject(err) : resolve()));

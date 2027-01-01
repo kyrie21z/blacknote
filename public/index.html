@@ -69,6 +69,19 @@
             </div>
             <div class="hot-tags-list" id="hot-tags-list" data-testid="hot-tags-list"></div>
           </div>
+          <div class="search-dropdown-section search-dsl-hints" id="search-dsl-hints" data-testid="search-dsl-hints">
+            <div class="search-dropdown-head">
+              <span class="search-dropdown-title">高级筛选语法</span>
+            </div>
+            <div class="search-dsl-list" id="search-dsl-list" data-testid="search-dsl-list">
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="from:@">from:@</button>
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="tag:LLM">tag:LLM</button>
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="has:image">has:image</button>
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="has:code">has:code</button>
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="since:2026-12-01">since:2026-12-01</button>
+              <button class="search-dsl-chip" type="button" data-testid="search-dsl-chip" data-snippet="&quot;精确短语&quot;">"精确短语"</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -130,6 +143,23 @@
           <span class="notif-label">消息</span>
           <span class="notif-dot" id="notif-unread-dot" data-testid="notif-unread-dot" aria-hidden="true" hidden></span>
           <span class="notif-count" id="notif-unread-count" data-testid="notif-unread-count" hidden>0</span>
+        </button>
+        <button
+          class="btn btn-ghost dm-entry-btn"
+          type="button"
+          id="open-dm-btn"
+          data-testid="open-dm-btn"
+          aria-label="私信"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+        >
+          <svg class="dm-envelope-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+            <path d="M22 6l-10 7L2 6"></path>
+          </svg>
+          <span class="dm-label">私信</span>
+          <span class="dm-dot" id="dm-unread-dot" data-testid="dm-unread-dot" aria-hidden="true" hidden></span>
+          <span class="dm-count" id="dm-unread-count" data-testid="dm-unread-count" hidden>0</span>
         </button>
         <button class="btn btn-primary" type="button" data-testid="open-compose-btn" id="open-compose-btn">发布笔记<span class="draft-indicator" id="compose-draft-badge" data-testid="compose-draft-badge" hidden>草稿</span></button>
         <div class="auth-area" id="auth-area">
@@ -525,7 +555,11 @@
               <span class="profile-stat">获赞 <strong id="profile-stat-likes" data-testid="profile-stat-likes">0</strong></span>
             </div>
           </div>
-          <button class="btn btn-primary profile-follow-btn" type="button" id="profile-follow-btn" data-testid="profile-follow-btn" hidden>关注</button>
+          <div class="profile-header-actions" id="profile-header-actions">
+            <button class="btn btn-primary profile-follow-btn" type="button" id="profile-follow-btn" data-testid="profile-follow-btn" hidden>关注</button>
+            <button class="btn btn-outline profile-dm-btn" type="button" id="profile-dm-btn" data-testid="profile-dm-btn" hidden>发私信</button>
+            <button class="btn btn-ghost profile-block-btn" type="button" id="profile-block-btn" data-testid="profile-block-btn" aria-pressed="false" hidden>拉黑</button>
+          </div>
         </div>
         <div class="profile-tabs" role="tablist" aria-label="主页内容">
           <button class="profile-tab is-active" type="button" id="profile-tab-posts" data-testid="profile-tab-posts" data-tab="posts" role="tab" aria-selected="true">发布</button>
@@ -661,11 +695,66 @@
     </div>
   </div>
 
+  <!-- Direct Messages Modal -->
+  <div class="modal-overlay dm-modal" data-testid="dm-modal" id="dm-modal" role="dialog" aria-modal="true" aria-label="私信" hidden>
+    <div class="modal-panel dm-panel" id="dm-panel">
+      <div class="modal-header">
+        <span class="modal-kicker">DIRECT / MESSAGES</span>
+        <button class="modal-close" type="button" data-testid="dm-close-btn" id="dm-close-btn" aria-label="关闭私信">×</button>
+      </div>
+      <div class="dm-layout">
+        <aside class="dm-sidebar" id="dm-sidebar" aria-label="私信会话列表">
+          <div class="dm-sidebar-head">
+            <span class="dm-sidebar-title">会话</span>
+            <span class="dm-sidebar-unread" id="dm-sidebar-unread" hidden></span>
+          </div>
+          <div class="dm-conv-list" id="dm-conv-list" data-testid="dm-conv-list"></div>
+        </aside>
+        <section class="dm-chat-pane" id="dm-chat-pane" aria-label="私信对话">
+          <div class="dm-chat-header" id="dm-chat-header">
+            <div class="dm-chat-header-left">
+              <button class="btn btn-ghost dm-mobile-back-btn" type="button" id="dm-mobile-back-btn" data-testid="dm-mobile-back-btn" aria-label="返回会话列表">← 返回会话</button>
+              <div class="dm-peer-meta" id="dm-peer-meta">
+                <span class="dm-peer-name" id="dm-peer-name" data-testid="dm-peer-name">选择会话</span>
+                <span class="dm-peer-bio" id="dm-peer-bio"></span>
+              </div>
+            </div>
+            <button class="btn btn-ghost dm-block-btn" type="button" id="dm-block-btn" data-testid="dm-block-btn" aria-pressed="false" hidden>拉黑</button>
+          </div>
+          <div class="dm-status-banner" id="dm-status-banner" data-testid="dm-status-banner" role="alert" hidden></div>
+          <div class="dm-messages" id="dm-messages" data-testid="dm-messages"></div>
+          <form class="dm-form" id="dm-form" data-testid="dm-form" hidden>
+            <textarea
+              class="dm-input"
+              id="dm-input"
+              data-testid="dm-input"
+              rows="1"
+              maxlength="2000"
+              placeholder="输入私信内容，Enter 发送 / Shift+Enter 换行..."
+              aria-label="私信内容"
+            ></textarea>
+            <button class="btn btn-primary dm-send-btn" type="submit" id="dm-send-btn" data-testid="dm-send-btn">发送</button>
+          </form>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- Bookmark Status Toast -->
   <div class="bookmark-toast" id="bookmark-toast" data-testid="bookmark-toast" role="status" aria-live="polite" hidden>
     <span class="bookmark-toast-text" id="bookmark-toast-text"></span>
     <button class="bookmark-toast-action" type="button" id="bookmark-toast-action" data-testid="bookmark-toast-action" hidden>更改收藏夹</button>
   </div>
+
+  <!-- Shared Cursor-Following Mention / Tag Autocomplete Popover -->
+  <div
+    class="mention-autocomplete"
+    id="mention-autocomplete"
+    data-testid="mention-autocomplete"
+    role="listbox"
+    aria-label="自动补全建议"
+    hidden
+  ></div>
 
   <script type="module" src="/app.js"></script>
 </body>

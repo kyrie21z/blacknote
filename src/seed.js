@@ -4,6 +4,7 @@ import { hashPassword } from './auth.js';
 import { extractPlainSummary } from './markdown.js';
 import { runInTransaction } from './db.js';
 import { syncNoteLinks } from './links.js';
+import { ensureNotesFtsSynced } from './search.js';
 import { ensureUploadsDir, generateEditorialPng } from './images.js';
 import { renderTechDiagramPng } from './seed-assets.js';
 import {
@@ -20,6 +21,7 @@ import {
   SEED_BOOKMARKS,
   SEED_COMMENTS,
   SEED_NOTIFICATIONS,
+  SEED_DM_CONVERSATIONS,
 } from './seed-catalog.js';
 
 export {
@@ -30,6 +32,7 @@ export {
   ORIGINAL_SEED_NOTES,
   COMMUNITY_SEED_NOTES,
   WAVE2_SEED_NOTES,
+  SEED_DM_CONVERSATIONS,
 };
 
 const DEFAULT_BOOKMARK_FOLDER_NAME = '默认收藏';
@@ -240,6 +243,15 @@ export function seedCommunityCatalog(db, options = {}) {
        note_id, comment_id, is_read, created_at, updated_at
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  const selectDmByMatch = db.prepare(
+    `SELECT 1 FROM dm_messages
+     WHERE sender_id = ? AND recipient_id = ? AND body = ?
+     LIMIT 1`
+  );
+  const insertDmMessage = db.prepare(
+    `INSERT INTO dm_messages (sender_id, recipient_id, body, client_msg_id, read_at, created_at)
+     VALUES (?, ?, ?, NULL, ?, ?)`
+  );
 
   const inserted = {
     users: 0,
@@ -251,6 +263,7 @@ export function seedCommunityCatalog(db, options = {}) {
     comments: 0,
     commentLikes: 0,
     notifications: 0,
+    dmMessages: 0,
   };
 
   try {
@@ -701,7 +714,28 @@ export function seedCommunityCatalog(db, options = {}) {
         );
         if (Number(info.changes) > 0) inserted.notifications += 1;
       }
+
+      // 9. Ensure SEED_DM_CONVERSATIONS idempotently
+      for (const conv of SEED_DM_CONVERSATIONS) {
+        for (const msg of conv.messages || []) {
+          const sender = authorByLower.get(String(msg.senderUsername || '').toLowerCase());
+          const recipient = authorByLower.get(String(msg.recipientUsername || '').toLowerCase());
+          if (!sender || !recipient || sender.id === recipient.id) continue;
+          const exists = selectDmByMatch.get(sender.id, recipient.id, msg.body);
+          if (exists) continue;
+          const info = insertDmMessage.run(
+            sender.id,
+            recipient.id,
+            msg.body,
+            msg.readAt ?? null,
+            msg.createdAt
+          );
+          if (Number(info.changes) > 0) inserted.dmMessages += 1;
+        }
+      }
     });
+
+    ensureNotesFtsSynced(db);
   } catch (err) {
     for (const filePath of createdFiles) {
       try {

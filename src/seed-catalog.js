@@ -4542,3 +4542,118 @@ $$
 把算法层的 KV 压缩和系统层的编译调度放在同一张图里审视，很多看似矛盾的指标就会立刻对齐。`,
   },
 ];
+
+export const SEED_DM_CONVERSATIONS = [
+  {
+    key: 'dm-fa3-fp8-kv',
+    participants: ['tensor_wu', 'vllm_xu'],
+    topic: 'FlashAttention-3 WGMMA warp specialization + FP8 KV-Cache calibration',
+    messages: [
+      {
+        senderUsername: 'tensor_wu',
+        recipientUsername: 'vllm_xu',
+        createdAt: '2026-12-30T14:12:00.000Z',
+        readAt: '2026-12-30T14:18:00.000Z',
+        body: '你们在 Hopper 上切 FlashAttention-3 的 WGMMA warp specialization 时，producer/consumer warp group 是按 1+2 还是 1+3 拆的？我在 32k prefill 上看 TMA async load 基本已经把 HBM 延迟藏住了。',
+      },
+      {
+        senderUsername: 'vllm_xu',
+        recipientUsername: 'tensor_wu',
+        createdAt: '2026-12-30T14:25:00.000Z',
+        readAt: '2026-12-30T14:31:00.000Z',
+        body: '线上 32k batch=4 跑的 1 producer + 2 consumer，配 ping-pong softmax overlap，TTFT 直接降了 31%。不过最近接入 FP8 E4M3 KV-Cache 后，per-tensor static scale 在长程检索的 outlier channel 上还是有明显掉点。',
+      },
+      {
+        senderUsername: 'tensor_wu',
+        recipientUsername: 'vllm_xu',
+        createdAt: '2026-12-30T14:40:00.000Z',
+        readAt: '2026-12-30T14:46:00.000Z',
+        body: '建议对 K 切到 per-head + 128-token block dynamic scale，把 RoPE 之后的通道幅度统计吸收进 calibration set；consumer warp 在 mbar.try_wait 之后顺手把 block scale 载入寄存器，实测几乎零额外开销。',
+      },
+      {
+        senderUsername: 'vllm_xu',
+        recipientUsername: 'tensor_wu',
+        createdAt: '2026-12-30T16:05:00.000Z',
+        readAt: '2026-12-30T16:12:00.000Z',
+        body: '刚按这个方案跑完 200 条 ShareGPT + LongBench 校准，per-head block-128 scale 把 PPL 漂移从 +0.18 压到 +0.02 以内，Decode 阶段 KV HBM 带宽占用也降了 46%。',
+      },
+      {
+        senderUsername: 'vllm_xu',
+        recipientUsername: 'tensor_wu',
+        createdAt: '2026-12-31T09:15:00.000Z',
+        readAt: null,
+        body: '我把 FP8 KV-Cache calibration 脚本和 Nsight Compute 的 sm__pipe_tensor_cycles_active 对比数据整理好了，你有空帮我复核一下 block_size=16 下 PagedAttention 的 TMA descriptor 对齐吗？',
+      },
+    ],
+  },
+  {
+    key: 'dm-epoll-iouring-trace',
+    participants: ['kernel_zhou', 'ebpf_fang'],
+    topic: 'epoll EPOLLET tail latency vs io_uring registered buffers kernel trace',
+    messages: [
+      {
+        senderUsername: 'kernel_zhou',
+        recipientUsername: 'ebpf_fang',
+        createdAt: '2026-12-30T11:20:00.000Z',
+        readAt: '2026-12-30T11:26:00.000Z',
+        body: '这周压测网关 64k 长连接，epoll EPOLLET 在 180k QPS 下 P999 从 1.8ms 抖到 14ms，怀疑是单次 read() drain 饥饿叠了 ep_poll_callback 的锁争用。',
+      },
+      {
+        senderUsername: 'ebpf_fang',
+        recipientUsername: 'kernel_zhou',
+        createdAt: '2026-12-30T11:42:00.000Z',
+        readAt: '2026-12-30T11:45:00.000Z',
+        body: '我刚用 bpftrace 挂了 kprobe:ep_poll_callback 和 tracepoint:sched:sched_wakeup，火焰图里 22% 采样确实卡在 ep->wq.lock，另外软中断跨 NUMA 唤醒也拉长了尾延迟。',
+      },
+      {
+        senderUsername: 'ebpf_fang',
+        recipientUsername: 'kernel_zhou',
+        createdAt: '2026-12-30T11:55:00.000Z',
+        readAt: '2026-12-30T12:03:00.000Z',
+        body: '同机切到 io_uring + IORING_SETUP_SQPOLL + IORING_REGISTER_BUFFERS（配合 multishot recv），把每包 syscall 和重复页锁定拿掉之后，P999 稳定压回了 2.1ms。',
+      },
+      {
+        senderUsername: 'kernel_zhou',
+        recipientUsername: 'ebpf_fang',
+        createdAt: '2026-12-31T08:30:00.000Z',
+        readAt: null,
+        body: '收到，今晚我在测试机按这套 IORING_REGISTER_BUFFERS 固定缓冲池配置跑一轮 4k/64k 混合负载，跑完把 perf sched latency 和 eBPF 延迟直方图发你对照。',
+      },
+    ],
+  },
+  {
+    key: 'dm-triton-inductor-swizzle',
+    participants: ['cuda_he', 'lin_note'],
+    topic: 'Triton fused RMSNorm vs TorchInductor PTX SMEM bank conflict swizzle',
+    messages: [
+      {
+        senderUsername: 'lin_note',
+        recipientUsername: 'cuda_he',
+        createdAt: '2026-12-30T18:10:00.000Z',
+        readAt: '2026-12-30T18:19:00.000Z',
+        body: '昨天反汇编了 TorchInductor 生成的 fused RMSNorm + Residual Add PTX，hidden_size=4096 时单线程寄存器飙到 72 个，SM occupancy 直接掉到了 50% 以下。',
+      },
+      {
+        senderUsername: 'cuda_he',
+        recipientUsername: 'lin_note',
+        createdAt: '2026-12-30T18:34:00.000Z',
+        readAt: '2026-12-30T18:40:00.000Z',
+        body: '看了你贴的 SASS，Inductor 对 bfloat16 归约块默认按线性 stride 写 SMEM，32-bank 在 ld.shared.b128 阶段触发了 4-way bank conflict；补上 smem_addr ^= (row & 0x7) << 4 的 XOR swizzle 就能消掉。',
+      },
+      {
+        senderUsername: 'lin_note',
+        recipientUsername: 'cuda_he',
+        createdAt: '2026-12-30T19:15:00.000Z',
+        readAt: '2026-12-30T19:22:00.000Z',
+        body: '手写 Triton 版加了 tl.load(..., cache_modifier=".cg") 和显式 num_warps=8，H100 有效带宽从 1.82 TB/s 拉到 2.68 TB/s，比默认 Inductor 产物快了 1.38x。',
+      },
+      {
+        senderUsername: 'cuda_he',
+        recipientUsername: 'lin_note',
+        createdAt: '2026-12-31T10:05:00.000Z',
+        readAt: null,
+        body: '漂亮，可以再补一版 warp_shuffle 两级归约省掉一半 __syncthreads() 的 PTX diff，回头把 ncu 里的 l1tex__data_bank_conflicts_pipe_lsu_mem_shared 指标一起放进你那篇编译栈笔记。',
+      },
+    ],
+  },
+];

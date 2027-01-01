@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ensureNotesFtsSchema } from './search.js';
 
 export function resolveDbPath(dbPath) {
   return dbPath || process.env.BLACKNOTE_DB_PATH || path.join(process.cwd(), 'data', 'blacknote.db');
@@ -159,6 +160,25 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS dm_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      body TEXT NOT NULL,
+      client_msg_id TEXT,
+      read_at TEXT,
+      created_at TEXT NOT NULL,
+      CHECK (sender_id != recipient_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS user_blocks (
+      blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (blocker_id, blocked_id),
+      CHECK (blocker_id != blocked_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_popular ON notes(like_count DESC, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_notes_author_created ON notes(author_id, created_at DESC, id DESC);
@@ -213,6 +233,20 @@ export function openDatabase(dbPath) {
   if (!userColumns.some((col) => col.name === 'bio')) {
     db.exec('ALTER TABLE users ADD COLUMN bio TEXT');
   }
+
+  const dmColumns = db.prepare('PRAGMA table_info(dm_messages)').all();
+  if (!dmColumns.some((col) => col.name === 'client_msg_id')) {
+    db.exec('ALTER TABLE dm_messages ADD COLUMN client_msg_id TEXT');
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_dm_pair_time ON dm_messages(sender_id, recipient_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_dm_recipient_unread ON dm_messages(recipient_id, read_at, created_at DESC, id DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_sender_client_msg ON dm_messages(sender_id, client_msg_id) WHERE client_msg_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_id, blocker_id);
+  `);
+
+  ensureNotesFtsSchema(db);
 
   return db;
 }

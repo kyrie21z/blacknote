@@ -12,6 +12,13 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const NOTIF_PAGE_SIZE = 20;
 const NOTIF_POLL_INTERVAL_MS = 60000;
 const NOTIF_HIGHLIGHT_DURATION_MS = 2400;
+const REALTIME_CHANNEL_NAME = 'blacknote_realtime';
+const REALTIME_BACKOFF_INITIAL_MS = 1000;
+const REALTIME_BACKOFF_MAX_MS = 30000;
+const REALTIME_SEEN_LIMIT = 500;
+const MENTION_DEBOUNCE_MS = 80;
+const MENTION_LIMIT = 8;
+const REALTIME_TAB_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 const NOTIF_TYPE_LABELS = {
   note_like: '点赞',
   note_bookmark: '收藏',
@@ -148,6 +155,46 @@ const state = {
   commandPaletteReturnFocus: null,
   commandPaletteMru: [],
   commandPaletteLoading: false,
+  pendingDmOpen: false,
+  pendingDmPeer: null,
+  profileBlockInFlight: false,
+  dmModalOpen: false,
+  dmUnreadCount: 0,
+  dmUnreadSeq: 0,
+  dmConversations: [],
+  dmConvsLoading: false,
+  dmConvsSeq: 0,
+  dmActivePeerId: null,
+  dmActivePeer: null,
+  dmMessages: [],
+  dmHasMore: false,
+  dmIsBlockedByMe: false,
+  dmHasBlockedMe: false,
+  dmMsgsLoading: false,
+  dmMsgsLoadingMore: false,
+  dmMsgsSeq: 0,
+  dmSending: false,
+  dmBlockInFlight: false,
+  dmError: '',
+  dmMobileThreadView: false,
+  realtimeSource: null,
+  realtimeReconnectTimer: null,
+  realtimeRetryDelayMs: REALTIME_BACKOFF_INITIAL_MS,
+  realtimeLastEventId: null,
+  realtimeChannel: null,
+  realtimeSeenEventIds: new Set(),
+  mentionOpen: false,
+  mentionInputEl: null,
+  mentionTrigger: '',
+  mentionQuery: '',
+  mentionTokenStart: 0,
+  mentionTokenEnd: 0,
+  mentionHasFromPrefix: false,
+  mentionItems: [],
+  mentionActiveIndex: 0,
+  mentionSeq: 0,
+  mentionDebounceTimer: null,
+  mentionAbortController: null,
 };
 
 const els = {
@@ -155,6 +202,11 @@ const els = {
   openNotificationsBtn: $('open-notifications-btn'),
   notifUnreadDot: $('notif-unread-dot'),
   notifUnreadCount: $('notif-unread-count'),
+  openDmBtn: $('open-dm-btn'),
+  dmUnreadDot: $('dm-unread-dot'),
+  dmUnreadCount: $('dm-unread-count'),
+  dmModal: $('dm-modal'),
+  mentionAutocomplete: $('mention-autocomplete'),
   notificationsModal: $('notifications-modal'),
   notifFilterAll: $('notif-filter-all'),
   notifFilterUnread: $('notif-filter-unread'),
@@ -519,10 +571,13 @@ async function loadAuth() {
   updateDraftBadge();
   if (state.authenticated && state.user) {
     renderNotificationsBadge();
+    renderDmBadge();
     startNotifPolling();
     await loadUnreadCount();
+    loadDmUnreadCount();
   } else {
     resetNotificationsState();
+    resetDmState();
   }
 }
 
@@ -543,10 +598,13 @@ function resetUserScopedState() {
   state.profileLoading = false;
   state.profileError = '';
   state.profileFollowInFlight = false;
+  state.profileBlockInFlight = false;
   state.profileMutatedFollow = false;
   const profileModal = els.profileModal || $('profile-modal');
   if (profileModal) profileModal.hidden = true;
   resetNotificationsState();
+  resetDmState();
+  closeMentionAutocomplete();
   closeSearchDropdown();
 }
 
@@ -563,6 +621,8 @@ async function handleLogout() {
   state.pendingBookmarksView = false;
   state.pendingBookmarkNoteId = null;
   state.pendingFollowUserId = null;
+  state.pendingDmOpen = false;
+  state.pendingDmPeer = null;
   state.editingNoteId = null;
   state.editUploadedImageIds = new Set();
   state.composeImages = [];
@@ -711,7 +771,8 @@ function renderSearchDropdown() {
     }).join('');
   }
 
-  const hasContent = history.length > 0 || hotTags.length > 0;
+  const hasDslHints = Boolean($('search-dsl-hints'));
+  const hasContent = history.length > 0 || hotTags.length > 0 || hasDslHints;
   dropdown.hidden = !state.searchDropdownOpen || !hasContent;
 }
 
@@ -2119,7 +2180,8 @@ function finalizeCloseModal({ restoreFocus = false, triggerEl = null } = {}) {
     submitBtn.disabled = false;
     submitBtn.textContent = '发送';
   }
-  document.body.classList.remove('modal-open');
+  closeMentionAutocomplete();
+  syncBodyModalOpenClass();
   const focusTarget = restoreFocus ? (triggerEl || lastDetailTriggerEl) : null;
   lastDetailTriggerEl = null;
   if (restoreFocus && focusTarget) {
@@ -4029,6 +4091,8 @@ function renderProfileHeader() {
   const followersEl = $('profile-stat-followers');
   const likesEl = $('profile-stat-likes');
   const followBtn = $('profile-follow-btn');
+  const dmBtn = $('profile-dm-btn');
+  const blockBtn = $('profile-block-btn');
 
   if (errorEl) {
     errorEl.textContent = state.profileError || '';
@@ -4044,6 +4108,8 @@ function renderProfileHeader() {
     if (followersEl) followersEl.textContent = '0';
     if (likesEl) likesEl.textContent = '0';
     if (followBtn) followBtn.hidden = true;
+    if (dmBtn) dmBtn.hidden = true;
+    if (blockBtn) blockBtn.hidden = true;
     return;
   }
 
@@ -4076,6 +4142,21 @@ function renderProfileHeader() {
       followBtn.classList.toggle('is-following', isFollowing);
       followBtn.setAttribute('aria-pressed', String(isFollowing));
       followBtn.textContent = isFollowing ? '已关注' : '关注';
+    }
+  }
+  if (dmBtn) {
+    dmBtn.hidden = Boolean(profile.isSelf);
+  }
+  if (blockBtn) {
+    if (profile.isSelf) {
+      blockBtn.hidden = true;
+    } else {
+      const isBlocked = Boolean(profile.isBlockedByMe);
+      blockBtn.hidden = false;
+      blockBtn.disabled = Boolean(state.profileBlockInFlight);
+      blockBtn.classList.toggle('is-blocked', isBlocked);
+      blockBtn.setAttribute('aria-pressed', String(isBlocked));
+      blockBtn.textContent = isBlocked ? '已拉黑' : '拉黑';
     }
   }
 }
@@ -4253,11 +4334,10 @@ function closeProfileModal({ refreshFollowing = true } = {}) {
   const shouldRefresh = refreshFollowing && state.profileMutatedFollow && state.feed === 'following';
   state.profileModalOpen = false;
   state.profileFollowInFlight = false;
+  state.profileBlockInFlight = false;
   state.profileMutatedFollow = false;
   state.profileSeq += 1;
-  if (!state.activeModal && state.bookmarkModalNoteId === null && !state.lightboxOpen) {
-    document.body.classList.remove('modal-open');
-  }
+  syncBodyModalOpenClass();
   if (shouldRefresh) {
     loadNotes();
   }
@@ -4501,11 +4581,16 @@ function stopNotifPolling() {
     if (typeof clearInterval === 'function') clearInterval(state.notifPollTimer);
     state.notifPollTimer = null;
   }
+  stopRealtimeStream();
 }
 
 function startNotifPolling() {
   stopNotifPolling();
   if (!state.authenticated || !state.user) return;
+  if (hasNativeEventSource()) {
+    startRealtimeStream();
+    return;
+  }
   if (typeof setInterval !== 'function') return;
   state.notifPollTimer = setInterval(() => {
     if (!state.authenticated || !state.user) {
@@ -4542,9 +4627,7 @@ function resetNotificationsState() {
   if (modal) modal.hidden = true;
   if (state.activeModal === 'notifications') {
     state.activeModal = null;
-    if (!state.profileModalOpen && state.bookmarkModalNoteId === null && !state.lightboxOpen) {
-      document.body.classList.remove('modal-open');
-    }
+    syncBodyModalOpenClass();
   }
   renderNotificationsBadge();
   renderNotifications();
@@ -4785,6 +4868,7 @@ async function markNotificationRead(id) {
     } else {
       setNotifUnreadCount(state.notifUnreadCount - 1);
     }
+    broadcastRealtimeEvent('unread_sync', { notifUnreadCount: state.notifUnreadCount });
     if (state.notifFilter === 'unread') {
       state.notifItems = state.notifItems.filter((n) => String(n.id) !== key);
       state.notifTotal = Math.max(0, state.notifTotal - 1);
@@ -4828,6 +4912,7 @@ async function markAllNotificationsRead() {
     }
     state.notifItems = state.notifItems.map((item) => ({ ...item, isRead: true }));
     setNotifUnreadCount(result.data.unreadCount !== undefined ? result.data.unreadCount : 0);
+    broadcastRealtimeEvent('unread_sync', { notifUnreadCount: state.notifUnreadCount });
     if (state.notifFilter === 'unread') {
       state.notifItems = [];
       state.notifTotal = 0;
@@ -4984,6 +5069,8 @@ async function submitAuth(event) {
     const shouldOpenBookmarks = state.pendingBookmarksView;
     const pendingBookmarkId = state.pendingBookmarkNoteId;
     const pendingFollowId = state.pendingFollowUserId;
+    const shouldOpenDm = state.pendingDmOpen;
+    const pendingDmPeer = state.pendingDmPeer;
     state.pendingCompose = false;
     state.pendingQuoteNote = null;
     state.pendingContinueFromNote = null;
@@ -4991,6 +5078,8 @@ async function submitAuth(event) {
     state.pendingBookmarksView = false;
     state.pendingBookmarkNoteId = null;
     state.pendingFollowUserId = null;
+    state.pendingDmOpen = false;
+    state.pendingDmPeer = null;
 
     resetUserScopedState();
     if (prevUserId !== nextUserId) {
@@ -5006,8 +5095,10 @@ async function submitAuth(event) {
     setAuthError('');
     renderHeaderAuth();
     renderNotificationsBadge();
+    renderDmBadge();
     startNotifPolling();
     loadUnreadCount();
+    loadDmUnreadCount();
     renderSearchDropdown();
     updateDraftBadge();
     closeModal();
@@ -5021,6 +5112,7 @@ async function submitAuth(event) {
       else if (returnDetailId) openDetail(returnDetailId);
       if (pendingBookmarkId) await openBookmarkModal(pendingBookmarkId);
       if (pendingFollowId) await openProfileModal(pendingFollowId);
+      if (shouldOpenDm) await openDmModal({ peer: pendingDmPeer });
     }
   } catch (_) {
     setAuthError('网络请求失败，请稍后重试');
@@ -6068,7 +6160,7 @@ async function handleExportCardCopy() {
   }
 }
 
-function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false, commandPaletteOpen = false, deleteConfirmOpen = false) {
+function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, lightboxOpen = false, detailImageCount = 0, profileModalOpen = false, searchDropdownOpen = false, exportCardOpen = false, commandPaletteOpen = false, deleteConfirmOpen = false, dmModalOpen = false) {
   if (!event) return null;
   if (isCommandPaletteShortcutFallback(event)) {
     if (commandPaletteOpen) return 'toggle-command-palette';
@@ -6080,6 +6172,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     if (lightboxOpen) return 'close-lightbox';
     if (exportCardOpen) return 'close-export-card-modal';
     if (bookmarkModalOpen) return 'close-bookmark-modal';
+    if (dmModalOpen) return 'close-dm-modal';
     if (profileModalOpen) return 'close-profile-modal';
     if (activeModal) return 'close-modal';
     if (searchDropdownOpen) return 'close-search-dropdown';
@@ -6089,7 +6182,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     if (commandPaletteOpen) return null;
     if (event.ctrlKey || event.metaKey || event.altKey || isCommandPaletteImeComposingFallback(event)) return null;
     if (isEditableTarget(event.target)) return null;
-    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen && !exportCardOpen)) && Number(detailImageCount) > 1;
+    const canFlip = (lightboxOpen || (activeModal === 'detail' && !bookmarkModalOpen && !profileModalOpen && !exportCardOpen && !dmModalOpen)) && Number(detailImageCount) > 1;
     if (!canFlip) return null;
     return event.key === 'ArrowLeft' ? 'image-prev' : 'image-next';
   }
@@ -6097,7 +6190,7 @@ function resolveGlobalKeyAction(event, activeModal, bookmarkModalOpen = false, l
     if (event.ctrlKey || event.metaKey || event.altKey || isCommandPaletteImeComposingFallback(event)) {
       return null;
     }
-    if (commandPaletteOpen || activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen || exportCardOpen) return null;
+    if (commandPaletteOpen || activeModal || bookmarkModalOpen || lightboxOpen || profileModalOpen || exportCardOpen || dmModalOpen) return null;
     if (isEditableTarget(event.target)) return null;
     return 'focus-search';
   }
@@ -6681,6 +6774,7 @@ function openCommandPalette() {
   state.commandPaletteReturnFocus = (typeof document !== 'undefined' && document.activeElement)
     ? document.activeElement
     : null;
+  closeMentionAutocomplete();
   closeSearchDropdown();
   state.commandPaletteMru = readCmdMruSafe();
   state.commandPaletteQuery = '';
@@ -6739,16 +6833,7 @@ function closeCommandPalette({ restoreFocus = true } = {}) {
   }
   setCommandPaletteStatus('');
 
-  const anyOtherModalOpen = Boolean(
-    state.activeModal ||
-    state.profileModalOpen ||
-    state.bookmarkModalNoteId !== null ||
-    state.lightboxOpen ||
-    state.exportCardOpen
-  );
-  if (!anyOtherModalOpen && document.body && document.body.classList) {
-    document.body.classList.remove('modal-open');
-  }
+  syncBodyModalOpenClass();
 
   if (restoreFocus) {
     restoreFocusAfterCommandPalette(prevFocus);
@@ -6974,12 +7059,17 @@ function bindStaticListeners() {
     searchTimer = setTimeout(() => applySearch(els.searchInput.value), 250);
   });
   els.searchInput.addEventListener('keydown', (e) => {
+    if (state.mentionOpen && state.mentionInputEl === els.searchInput) {
+      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Escape') {
+        return;
+      }
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(searchTimer);
       closeSearchDropdown();
       applySearch(els.searchInput.value, { recordHistory: true });
-    } else if (e.key === 'Escape' && !state.commandPaletteOpen && !state.activeModal && !state.profileModalOpen) {
+    } else if (e.key === 'Escape' && !state.commandPaletteOpen && !state.activeModal && !state.profileModalOpen && !state.dmModalOpen) {
       if (state.searchDropdownOpen) {
         closeSearchDropdown();
       } else {
@@ -7002,6 +7092,12 @@ function bindStaticListeners() {
   const searchDropdown = els.searchDropdown || $('search-dropdown');
   if (searchDropdown) {
     searchDropdown.addEventListener('click', (e) => {
+      const dslBtn = e.target.closest('[data-testid="search-dsl-chip"]');
+      if (dslBtn) {
+        e.preventDefault();
+        insertSearchDslSnippet(dslBtn.dataset.snippet || '');
+        return;
+      }
       const historyBtn = e.target.closest('[data-testid="search-history-item"]');
       if (historyBtn) {
         const query = historyBtn.dataset.query || '';
@@ -7725,6 +7821,79 @@ function bindStaticListeners() {
   if (profileCloseBtn) profileCloseBtn.addEventListener('click', () => closeProfileModal());
   const profileFollowBtn = $('profile-follow-btn');
   if (profileFollowBtn) profileFollowBtn.addEventListener('click', toggleProfileFollow);
+  const profileDmBtn = $('profile-dm-btn');
+  if (profileDmBtn) profileDmBtn.addEventListener('click', handleProfileDmClick);
+  const profileBlockBtn = $('profile-block-btn');
+  if (profileBlockBtn) profileBlockBtn.addEventListener('click', toggleProfileBlock);
+
+  const openDmBtn = els.openDmBtn || $('open-dm-btn');
+  if (openDmBtn) openDmBtn.addEventListener('click', handleOpenDmEntryClick);
+  const dmModal = els.dmModal || $('dm-modal');
+  if (dmModal) {
+    dmModal.addEventListener('click', (e) => {
+      if (e.target === dmModal) closeDmModal();
+    });
+  }
+  const dmCloseBtn = $('dm-close-btn');
+  if (dmCloseBtn) dmCloseBtn.addEventListener('click', closeDmModal);
+  const dmMobileBackBtn = $('dm-mobile-back-btn');
+  if (dmMobileBackBtn) {
+    dmMobileBackBtn.addEventListener('click', () => {
+      state.dmMobileThreadView = false;
+      syncDmMobileViewClass();
+    });
+  }
+  const dmConvList = $('dm-conv-list');
+  if (dmConvList) {
+    dmConvList.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-testid="dm-conv-item"]');
+      if (!item) return;
+      const peerId = item.dataset.peerId;
+      if (!peerId) return;
+      const conv = state.dmConversations.find((c) => String(c.peer?.id ?? c.peerId) === String(peerId));
+      selectDmConversation(peerId, conv ? conv.peer : null);
+    });
+  }
+  const dmBlockBtn = $('dm-block-btn');
+  if (dmBlockBtn) dmBlockBtn.addEventListener('click', toggleDmPeerBlock);
+  const dmMessagesEl = $('dm-messages');
+  if (dmMessagesEl) {
+    dmMessagesEl.addEventListener('click', (e) => {
+      const moreBtn = e.target.closest('[data-testid="dm-load-more-btn"]');
+      if (moreBtn) {
+        loadOlderDmMessages();
+      }
+    });
+  }
+  const dmForm = $('dm-form');
+  if (dmForm) dmForm.addEventListener('submit', submitDmMessage);
+  const dmInput = $('dm-input');
+  if (dmInput) {
+    dmInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !isCommandPaletteImeComposingFallback(e)) {
+        e.preventDefault();
+        submitDmMessage(e);
+      }
+    });
+  }
+  bindMentionAutocomplete();
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', () => {
+      stopRealtimeStream();
+      closeRealtimeChannel();
+    });
+    window.addEventListener('focus', () => {
+      if (state.authenticated && state.user) loadDmUnreadCount();
+    });
+    window.addEventListener('resize', () => {
+      if (state.mentionOpen) positionMentionAutocomplete();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.authenticated && state.user) {
+      loadDmUnreadCount();
+    }
+  });
   ['profile-tab-posts', 'profile-tab-bookmarks', 'profile-tab-likes'].forEach((tabId) => {
     const tabBtn = $(tabId);
     if (!tabBtn) return;
@@ -7752,6 +7921,12 @@ function bindStaticListeners() {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (state.mentionOpen && e.key === 'Escape' && !isCommandPaletteImeComposingFallback(e)) {
+      e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      closeMentionAutocomplete();
+      return;
+    }
     if (state.commandPaletteOpen && e.key === 'Tab') {
       handleCommandPaletteTabTrap(e);
       return;
@@ -7772,7 +7947,8 @@ function bindStaticListeners() {
       state.searchDropdownOpen,
       state.exportCardOpen,
       state.commandPaletteOpen,
-      isDeleteConfirmOpen()
+      isDeleteConfirmOpen(),
+      state.dmModalOpen
     );
     if (action === 'toggle-command-palette') {
       e.preventDefault();
@@ -7791,6 +7967,9 @@ function bindStaticListeners() {
     } else if (action === 'close-bookmark-modal') {
       e.preventDefault();
       closeBookmarkModal();
+    } else if (action === 'close-dm-modal') {
+      e.preventDefault();
+      closeDmModal();
     } else if (action === 'close-profile-modal') {
       e.preventDefault();
       closeProfileModal();
@@ -7810,6 +7989,1581 @@ function bindStaticListeners() {
       e.preventDefault();
       els.searchInput.focus();
     }
+  });
+}
+
+/* ---------- Wave 3: Modal Body Sync ---------- */
+function isAnyModalOpen() {
+  return Boolean(
+    state.activeModal ||
+    state.profileModalOpen ||
+    state.bookmarkModalNoteId !== null ||
+    state.lightboxOpen ||
+    state.exportCardOpen ||
+    state.commandPaletteOpen ||
+    state.dmModalOpen
+  );
+}
+
+function syncBodyModalOpenClass() {
+  if (!document.body || !document.body.classList) return;
+  if (isAnyModalOpen()) {
+    document.body.classList.add('modal-open');
+  } else {
+    document.body.classList.remove('modal-open');
+  }
+}
+
+/* ---------- Wave 3 (F19): Realtime SSE + Exponential Backoff + BroadcastChannel ---------- */
+function hasNativeEventSource() {
+  return typeof EventSource === 'function';
+}
+
+function recordSeenRealtimeEvent(eventKey) {
+  const key = String(eventKey || '').trim();
+  if (!key) return false;
+  if (state.realtimeSeenEventIds.has(key)) return true;
+  if (state.realtimeSeenEventIds.size >= REALTIME_SEEN_LIMIT) {
+    const oldest = state.realtimeSeenEventIds.values().next().value;
+    if (oldest !== undefined) state.realtimeSeenEventIds.delete(oldest);
+  }
+  state.realtimeSeenEventIds.add(key);
+  return false;
+}
+
+function ensureRealtimeChannel() {
+  if (typeof BroadcastChannel !== 'function') return null;
+  if (state.realtimeChannel) return state.realtimeChannel;
+  try {
+    const ch = new BroadcastChannel(REALTIME_CHANNEL_NAME);
+    ch.onmessage = (evt) => {
+      const data = evt && evt.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.tabId === REALTIME_TAB_ID) return;
+      handleBroadcastRealtimeMessage(data);
+    };
+    state.realtimeChannel = ch;
+    return ch;
+  } catch (_) {
+    return null;
+  }
+}
+
+function closeRealtimeChannel() {
+  if (state.realtimeChannel) {
+    try {
+      state.realtimeChannel.close();
+    } catch (_) {
+      // Ignore BroadcastChannel close errors.
+    }
+    state.realtimeChannel = null;
+  }
+}
+
+function broadcastRealtimeEvent(type, payload = {}, eventId = null) {
+  const ch = ensureRealtimeChannel();
+  if (!ch) return;
+  try {
+    ch.postMessage({
+      type,
+      tabId: REALTIME_TAB_ID,
+      eventId: eventId != null ? String(eventId) : null,
+      payload,
+    });
+  } catch (_) {
+    // Ignore cross-tab postMessage errors.
+  }
+}
+
+function handleBroadcastRealtimeMessage(msg) {
+  if (!state.authenticated || !state.user) return;
+  const type = String(msg.type || '');
+  const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+  const eventId = msg.eventId || null;
+  if (type === 'notification') {
+    applyRealtimeNotificationPayload(payload, eventId, { fromBroadcast: true });
+  } else if (type === 'dm') {
+    applyRealtimeDmPayload(payload, eventId, { fromBroadcast: true });
+  } else if (type === 'unread_sync') {
+    applyRealtimeUnreadSyncPayload(payload, { fromBroadcast: true });
+  }
+}
+
+function stopRealtimeStream() {
+  if (state.realtimeReconnectTimer != null) {
+    clearTimeout(state.realtimeReconnectTimer);
+    state.realtimeReconnectTimer = null;
+  }
+  if (state.realtimeSource) {
+    try {
+      state.realtimeSource.close();
+    } catch (_) {
+      // Ignore close errors.
+    }
+    state.realtimeSource = null;
+  }
+  state.realtimeRetryDelayMs = REALTIME_BACKOFF_INITIAL_MS;
+}
+
+function parseSseData(raw) {
+  if (raw == null || raw === '') return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(String(raw));
+  } catch (_) {
+    return {};
+  }
+}
+
+function startRealtimeStream() {
+  if (!state.authenticated || !state.user) return;
+  if (!hasNativeEventSource()) return;
+  ensureRealtimeChannel();
+  if (state.realtimeSource) return;
+  if (state.realtimeReconnectTimer != null) {
+    clearTimeout(state.realtimeReconnectTimer);
+    state.realtimeReconnectTimer = null;
+  }
+
+  const streamUrl = state.realtimeLastEventId
+    ? `/api/events/stream?lastEventId=${encodeURIComponent(state.realtimeLastEventId)}`
+    : '/api/events/stream';
+
+  let source;
+  try {
+    source = new EventSource(streamUrl);
+  } catch (_) {
+    scheduleRealtimeReconnect();
+    return;
+  }
+  state.realtimeSource = source;
+
+  source.onopen = () => {
+    if (state.realtimeSource !== source) return;
+    state.realtimeRetryDelayMs = REALTIME_BACKOFF_INITIAL_MS;
+  };
+
+  source.addEventListener('notification', (evt) => {
+    if (state.realtimeSource !== source) return;
+    state.realtimeRetryDelayMs = REALTIME_BACKOFF_INITIAL_MS;
+    if (evt && evt.lastEventId) state.realtimeLastEventId = String(evt.lastEventId);
+    const payload = parseSseData(evt && evt.data);
+    applyRealtimeNotificationPayload(payload, evt && evt.lastEventId ? String(evt.lastEventId) : null, { fromBroadcast: false });
+  });
+
+  source.addEventListener('dm', (evt) => {
+    if (state.realtimeSource !== source) return;
+    state.realtimeRetryDelayMs = REALTIME_BACKOFF_INITIAL_MS;
+    if (evt && evt.lastEventId) state.realtimeLastEventId = String(evt.lastEventId);
+    const payload = parseSseData(evt && evt.data);
+    applyRealtimeDmPayload(payload, evt && evt.lastEventId ? String(evt.lastEventId) : null, { fromBroadcast: false });
+  });
+
+  source.addEventListener('unread_sync', (evt) => {
+    if (state.realtimeSource !== source) return;
+    state.realtimeRetryDelayMs = REALTIME_BACKOFF_INITIAL_MS;
+    if (evt && evt.lastEventId) state.realtimeLastEventId = String(evt.lastEventId);
+    const payload = parseSseData(evt && evt.data);
+    applyRealtimeUnreadSyncPayload(payload, { fromBroadcast: false });
+  });
+
+  source.onerror = () => {
+    if (state.realtimeSource !== source) return;
+    try {
+      source.close();
+    } catch (_) {
+      // Ignore close errors.
+    }
+    state.realtimeSource = null;
+    if (!state.authenticated || !state.user) {
+      stopRealtimeStream();
+      return;
+    }
+    verifySessionBeforeRealtimeReconnect();
+  };
+}
+
+async function verifySessionBeforeRealtimeReconnect() {
+  if (!state.authenticated || !state.user) {
+    stopRealtimeStream();
+    return;
+  }
+  try {
+    const res = await api('/api/auth/me');
+    if (res.status === 401 || (res.ok && res.data && res.data.authenticated === false)) {
+      handleNotifUnauthorized();
+      return;
+    }
+  } catch (_) {
+    // Network unreachable — proceed with exponential backoff reconnect.
+  }
+  if (!state.authenticated || !state.user) return;
+  scheduleRealtimeReconnect();
+}
+
+function scheduleRealtimeReconnect() {
+  if (!state.authenticated || !state.user || !hasNativeEventSource()) return;
+  if (state.realtimeReconnectTimer != null) return;
+  const delay = Math.min(REALTIME_BACKOFF_MAX_MS, Math.max(REALTIME_BACKOFF_INITIAL_MS, state.realtimeRetryDelayMs));
+  state.realtimeRetryDelayMs = Math.min(REALTIME_BACKOFF_MAX_MS, delay * 2);
+  state.realtimeReconnectTimer = setTimeout(() => {
+    state.realtimeReconnectTimer = null;
+    if (!state.authenticated || !state.user) return;
+    startRealtimeStream();
+  }, delay);
+}
+
+function applyRealtimeNotificationPayload(payload, eventId, { fromBroadcast = false } = {}) {
+  if (!state.authenticated || !state.user) return;
+  const notifObj = payload && payload.notification && typeof payload.notification === 'object'
+    ? payload.notification
+    : (payload && payload.id != null ? payload : null);
+  const dedupeKey = eventId
+    ? `notif:ev:${eventId}`
+    : (notifObj && notifObj.id != null ? `notif:id:${notifObj.id}` : '');
+  const alreadySeen = dedupeKey ? recordSeenRealtimeEvent(dedupeKey) : false;
+
+  if (payload && payload.unreadCount !== undefined) {
+    setNotifUnreadCount(payload.unreadCount);
+  } else if (payload && payload.notifUnreadCount !== undefined) {
+    setNotifUnreadCount(payload.notifUnreadCount);
+  } else if (!alreadySeen) {
+    setNotifUnreadCount(state.notifUnreadCount + 1);
+  }
+
+  if (state.activeModal === 'notifications') {
+    if (notifObj && notifObj.id != null) {
+      const exists = state.notifItems.some((item) => String(item.id) === String(notifObj.id));
+      if (!exists && (state.notifFilter === 'all' || !notifObj.isRead)) {
+        state.notifItems = [notifObj, ...state.notifItems];
+        state.notifTotal += 1;
+        state.notifOffset += 1;
+        renderNotifications();
+      }
+    } else {
+      loadNotifications({ reset: true, filter: state.notifFilter });
+    }
+  }
+
+  if (!alreadySeen && !fromBroadcast) {
+    broadcastRealtimeEvent('notification', payload, eventId);
+    if (state.activeModal !== 'notifications' && (typeof document === 'undefined' || !document.hidden)) {
+      const actor = notifObj && notifObj.actorUsername ? `@${notifObj.actorUsername}` : '';
+      const label = notifObj && notifObj.type ? (NOTIF_TYPE_LABELS[notifObj.type] || '动态') : '新通知';
+      showBookmarkToast(actor ? `${actor} 发来一条${label}通知` : '收到一条新通知');
+    }
+  }
+}
+
+function applyRealtimeDmPayload(payload, eventId, { fromBroadcast = false } = {}) {
+  if (!state.authenticated || !state.user) return;
+  const msg = payload && payload.message && typeof payload.message === 'object'
+    ? payload.message
+    : (payload && payload.body !== undefined ? payload : null);
+  if (!msg) return;
+
+  const dedupeKey = msg.id != null
+    ? `dm:id:${msg.id}`
+    : (eventId ? `dm:ev:${eventId}` : '');
+  const alreadySeen = dedupeKey ? recordSeenRealtimeEvent(dedupeKey) : false;
+
+  const myId = Number(state.user.id);
+  const senderId = Number(msg.senderId);
+  const recipientId = Number(msg.recipientId);
+  const isIncoming = senderId !== myId;
+  const peerId = isIncoming ? senderId : recipientId;
+  const peerInfo = (payload && payload.peer) || (payload && payload.sender && isIncoming ? payload.sender : null);
+  const isViewingThisPeer = Boolean(state.dmModalOpen && state.dmActivePeerId != null && Number(state.dmActivePeerId) === peerId);
+
+  if (payload && payload.totalUnread !== undefined) {
+    setDmUnreadCount(payload.totalUnread);
+  } else if (payload && payload.dmUnreadCount !== undefined) {
+    setDmUnreadCount(payload.dmUnreadCount);
+  } else if (!alreadySeen && isIncoming && !isViewingThisPeer) {
+    setDmUnreadCount(state.dmUnreadCount + 1);
+  }
+
+  upsertDmConversationWithMessage(peerId, msg, peerInfo, {
+    incrementUnread: !alreadySeen && isIncoming && !isViewingThisPeer,
+    resetUnread: isViewingThisPeer,
+  });
+
+  if (isViewingThisPeer) {
+    appendDmMessageIfNew(msg);
+    renderDmMessages({ stickToBottom: true });
+    if (isIncoming && !fromBroadcast) {
+      markDmConversationRead(peerId);
+    }
+  }
+  if (state.dmModalOpen) {
+    renderDmConversations();
+  }
+
+  if (!alreadySeen && !fromBroadcast) {
+    broadcastRealtimeEvent('dm', payload, eventId);
+    if (isIncoming && !isViewingThisPeer && (typeof document === 'undefined' || !document.hidden)) {
+      const peerName = peerInfo && peerInfo.username ? `@${peerInfo.username}` : '';
+      showBookmarkToast(peerName ? `收到来自 ${peerName} 的新私信` : '收到一条新私信');
+    }
+  }
+}
+
+function applyRealtimeUnreadSyncPayload(payload, { fromBroadcast = false } = {}) {
+  if (!state.authenticated || !state.user || !payload || typeof payload !== 'object') return;
+
+  const notifVal = payload.notifUnreadCount ?? payload.notificationsUnread ?? payload.notificationUnreadCount
+    ?? (payload.scope === 'notifications' ? payload.unreadCount : undefined);
+  if (notifVal !== undefined) {
+    setNotifUnreadCount(notifVal);
+  }
+
+  const dmVal = payload.dmUnreadCount ?? payload.dmUnread ?? payload.totalDmUnread ?? payload.totalUnread
+    ?? (payload.scope === 'dm' ? payload.unreadCount : undefined);
+  if (dmVal !== undefined) {
+    setDmUnreadCount(dmVal);
+  }
+
+  const readByPeerId = payload.readByUserId ?? payload.readerId ?? payload.peerId ?? null;
+  if (readByPeerId != null && (payload.readAt || payload.action === 'read' || payload.updatedCount > 0)) {
+    const receiptPeerNum = Number(readByPeerId);
+    if (state.dmActivePeerId != null && Number(state.dmActivePeerId) === receiptPeerNum) {
+      const readAtIso = payload.readAt || new Date().toISOString();
+      let changed = false;
+      state.dmMessages.forEach((m) => {
+        if (Number(m.senderId) === Number(state.user.id) && !m.readAt) {
+          m.readAt = readAtIso;
+          changed = true;
+        }
+      });
+      if (changed && state.dmModalOpen) {
+        renderDmMessages({ stickToBottom: false });
+      }
+    }
+  }
+
+  if (payload.conversationPeerId != null) {
+    const convPeerNum = Number(payload.conversationPeerId);
+    const conv = state.dmConversations.find((c) => Number(c.peer?.id ?? c.peerId) === convPeerNum);
+    if (conv && conv.unreadCount > 0) {
+      conv.unreadCount = 0;
+      if (state.dmModalOpen) renderDmConversations();
+    }
+  }
+
+  if (!fromBroadcast) {
+    broadcastRealtimeEvent('unread_sync', payload);
+  }
+}
+
+/* ---------- Wave 3 (F19): 1:1 Direct Messages & User Blocking ---------- */
+function syncDmEntryExpanded() {
+  const btn = els.openDmBtn || $('open-dm-btn');
+  if (!btn) return;
+  btn.setAttribute('aria-expanded', state.dmModalOpen ? 'true' : 'false');
+}
+
+function setDmUnreadCount(value) {
+  const num = Number(value);
+  state.dmUnreadCount = Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  renderDmBadge();
+}
+
+function renderDmBadge() {
+  const dot = els.dmUnreadDot || $('dm-unread-dot');
+  const countEl = els.dmUnreadCount || $('dm-unread-count');
+  const sidebarUnread = $('dm-sidebar-unread');
+  const isAuthed = Boolean(state.authenticated && state.user);
+  const unread = isAuthed ? Math.max(0, Number(state.dmUnreadCount) || 0) : 0;
+
+  syncDmEntryExpanded();
+  if (unread > 0) {
+    const label = unread > 99 ? '99+' : String(unread);
+    if (dot) dot.hidden = false;
+    if (countEl) {
+      countEl.hidden = false;
+      countEl.textContent = label;
+    }
+    if (sidebarUnread) {
+      sidebarUnread.hidden = false;
+      sidebarUnread.textContent = `${label} 未读`;
+    }
+  } else {
+    if (dot) dot.hidden = true;
+    if (countEl) {
+      countEl.hidden = true;
+      countEl.textContent = '0';
+    }
+    if (sidebarUnread) {
+      sidebarUnread.hidden = true;
+      sidebarUnread.textContent = '';
+    }
+  }
+}
+
+function syncDmMobileViewClass() {
+  const modal = els.dmModal || $('dm-modal');
+  if (!modal || !modal.classList) return;
+  modal.classList.toggle('is-thread-view', Boolean(state.dmMobileThreadView && state.dmActivePeerId != null));
+}
+
+function resetDmState() {
+  state.dmUnreadSeq += 1;
+  state.dmConvsSeq += 1;
+  state.dmMsgsSeq += 1;
+  state.dmModalOpen = false;
+  state.dmUnreadCount = 0;
+  state.dmConversations = [];
+  state.dmConvsLoading = false;
+  state.dmActivePeerId = null;
+  state.dmActivePeer = null;
+  state.dmMessages = [];
+  state.dmHasMore = false;
+  state.dmIsBlockedByMe = false;
+  state.dmHasBlockedMe = false;
+  state.dmMsgsLoading = false;
+  state.dmMsgsLoadingMore = false;
+  state.dmSending = false;
+  state.dmBlockInFlight = false;
+  state.dmError = '';
+  state.dmMobileThreadView = false;
+  state.realtimeLastEventId = null;
+  state.realtimeSeenEventIds.clear();
+  closeRealtimeChannel();
+
+  const modal = els.dmModal || $('dm-modal');
+  if (modal) {
+    modal.hidden = true;
+    if (modal.classList) modal.classList.remove('is-thread-view');
+  }
+  const input = $('dm-input');
+  if (input) input.value = '';
+  syncBodyModalOpenClass();
+  renderDmBadge();
+}
+
+async function loadDmUnreadCount() {
+  if (!state.authenticated || !state.user) {
+    setDmUnreadCount(0);
+    return;
+  }
+  const seq = ++state.dmUnreadSeq;
+  try {
+    const result = await api('/api/dm/unread-count');
+    if (seq !== state.dmUnreadSeq || !state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (result.ok && result.data) {
+      setDmUnreadCount(result.data.unreadCount ?? result.data.totalUnread ?? 0);
+    }
+  } catch (_) {
+    // Silent degradation on background unread probe.
+  }
+}
+
+function handleOpenDmEntryClick() {
+  if (!state.authenticated || !state.user) {
+    state.pendingCompose = false;
+    state.pendingDetailNoteId = null;
+    state.pendingBookmarksView = false;
+    state.pendingBookmarkNoteId = null;
+    state.pendingFollowUserId = null;
+    state.pendingDmOpen = true;
+    state.pendingDmPeer = null;
+    openAuthModal('请先登录后查看和发送私信');
+    return;
+  }
+  openDmModal();
+}
+
+function handleProfileDmClick() {
+  const profile = state.profileData;
+  if (!profile || profile.isSelf) return;
+  const peer = {
+    id: Number(profile.id),
+    username: profile.username || '',
+    bio: profile.bio || '',
+  };
+  if (!state.authenticated || !state.user) {
+    closeProfileModal({ refreshFollowing: false });
+    state.pendingCompose = false;
+    state.pendingDetailNoteId = null;
+    state.pendingBookmarksView = false;
+    state.pendingBookmarkNoteId = null;
+    state.pendingFollowUserId = null;
+    state.pendingDmOpen = true;
+    state.pendingDmPeer = peer;
+    openAuthModal('请先登录后再发送私信');
+    return;
+  }
+  closeProfileModal({ refreshFollowing: false });
+  openDmModal({ peer });
+}
+
+async function toggleProfileBlock() {
+  const profile = state.profileData;
+  if (!profile || profile.isSelf) return;
+  const targetId = String(profile.id);
+  if (!state.authenticated || !state.user) {
+    closeProfileModal({ refreshFollowing: false });
+    state.pendingFollowUserId = targetId;
+    openAuthModal('请先登录后再管理拉黑设置');
+    return;
+  }
+  if (state.profileBlockInFlight) return;
+  const currentlyBlocked = Boolean(profile.isBlockedByMe);
+  state.profileBlockInFlight = true;
+  state.profileError = '';
+  renderProfileHeader();
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(targetId)}/block`, currentlyBlocked
+      ? { method: 'DELETE' }
+      : { method: 'POST', body: JSON.stringify({ blocked: true }) });
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      openAuthModal('请先登录后再管理拉黑设置');
+      return;
+    }
+    if (!result.ok) {
+      state.profileError = formatServerError(result.data, '拉黑操作失败，请稍后重试');
+      renderProfileHeader();
+      return;
+    }
+    const nextBlocked = Boolean(result.data && result.data.blocked !== undefined ? result.data.blocked : !currentlyBlocked);
+    if (state.profileData && String(state.profileData.id) === targetId) {
+      state.profileData.isBlockedByMe = nextBlocked;
+    }
+    syncPeerBlockStateInDm(Number(targetId), nextBlocked);
+    showBookmarkToast(nextBlocked ? `已拉黑 @${profile.username}` : `已解除拉黑 @${profile.username}`);
+  } catch (_) {
+    state.profileError = '网络请求失败，请稍后重试';
+  } finally {
+    state.profileBlockInFlight = false;
+    renderProfileHeader();
+  }
+}
+
+function syncPeerBlockStateInDm(peerIdNum, isBlockedByMe) {
+  state.dmConversations.forEach((c) => {
+    if (Number(c.peer?.id ?? c.peerId) === peerIdNum) {
+      c.isBlockedByMe = Boolean(isBlockedByMe);
+    }
+  });
+  if (state.dmActivePeerId != null && Number(state.dmActivePeerId) === peerIdNum) {
+    state.dmIsBlockedByMe = Boolean(isBlockedByMe);
+    if (state.dmModalOpen) {
+      renderDmChatHeader();
+      renderDmStatusAndComposer();
+    }
+  }
+}
+
+async function openDmModal({ peer = null } = {}) {
+  if (!state.authenticated || !state.user) {
+    handleOpenDmEntryClick();
+    return;
+  }
+  const modal = els.dmModal || $('dm-modal');
+  if (!modal) return;
+
+  closeMentionAutocomplete();
+  closeSearchDropdown();
+  if (state.commandPaletteOpen) closeCommandPalette({ restoreFocus: false });
+
+  state.dmModalOpen = true;
+  state.dmError = '';
+  modal.hidden = false;
+  syncBodyModalOpenClass();
+  syncDmEntryExpanded();
+
+  if (peer && peer.id != null) {
+    state.dmActivePeerId = Number(peer.id);
+    state.dmActivePeer = {
+      id: Number(peer.id),
+      username: peer.username || '',
+      bio: peer.bio || '',
+    };
+    state.dmMobileThreadView = true;
+  } else {
+    state.dmMobileThreadView = false;
+  }
+  syncDmMobileViewClass();
+  renderDmChatHeader();
+  renderDmStatusAndComposer();
+
+  await loadDmConversations();
+
+  if (state.dmActivePeerId != null) {
+    await loadDmMessages(state.dmActivePeerId);
+    const input = $('dm-input');
+    if (input && !input.disabled && typeof input.focus === 'function') {
+      input.focus();
+    }
+  } else {
+    const isDesktop = typeof window === 'undefined' || !window.innerWidth || window.innerWidth >= 700;
+    if (isDesktop && state.dmConversations.length > 0) {
+      const first = state.dmConversations[0];
+      const firstPeer = first.peer || { id: first.peerId, username: '' };
+      await selectDmConversation(firstPeer.id, firstPeer);
+    } else {
+      renderDmMessages({ stickToBottom: false });
+    }
+  }
+}
+
+function closeDmModal() {
+  const modal = els.dmModal || $('dm-modal');
+  if (modal) {
+    modal.hidden = true;
+    if (modal.classList) modal.classList.remove('is-thread-view');
+  }
+  state.dmModalOpen = false;
+  state.dmMobileThreadView = false;
+  state.dmError = '';
+  syncDmEntryExpanded();
+  syncBodyModalOpenClass();
+}
+
+async function loadDmConversations() {
+  if (!state.authenticated || !state.user) return;
+  const seq = ++state.dmConvsSeq;
+  state.dmConvsLoading = true;
+  renderDmConversations();
+  try {
+    const result = await api('/api/dm/conversations');
+    if (seq !== state.dmConvsSeq || !state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.dmError = formatServerError(result.data, '加载私信会话失败');
+      return;
+    }
+    state.dmConversations = Array.isArray(result.data.conversations) ? result.data.conversations : [];
+    if (result.data.totalUnread !== undefined) {
+      setDmUnreadCount(result.data.totalUnread);
+    }
+    if (state.dmActivePeer && state.dmActivePeerId != null) {
+      const existing = state.dmConversations.find((c) => Number(c.peer?.id ?? c.peerId) === Number(state.dmActivePeerId));
+      if (existing) {
+        state.dmActivePeer = existing.peer || state.dmActivePeer;
+        state.dmIsBlockedByMe = Boolean(existing.isBlockedByMe);
+        state.dmHasBlockedMe = Boolean(existing.hasBlockedMe);
+      }
+    }
+  } catch (_) {
+    if (seq !== state.dmConvsSeq) return;
+    state.dmError = '网络请求失败，请稍后重试';
+  } finally {
+    if (seq === state.dmConvsSeq) {
+      state.dmConvsLoading = false;
+      renderDmConversations();
+      renderDmChatHeader();
+      renderDmStatusAndComposer();
+    }
+  }
+}
+
+function upsertDmConversationWithMessage(peerId, msg, peerInfo = null, { incrementUnread = false, resetUnread = false } = {}) {
+  const numPeerId = Number(peerId);
+  if (!Number.isFinite(numPeerId) || numPeerId <= 0) return;
+  const idx = state.dmConversations.findIndex((c) => Number(c.peer?.id ?? c.peerId) === numPeerId);
+  if (idx >= 0) {
+    const existing = state.dmConversations[idx];
+    const nextUnread = resetUnread
+      ? 0
+      : Math.max(0, Number(existing.unreadCount || 0) + (incrementUnread ? 1 : 0));
+    const updated = {
+      ...existing,
+      peer: peerInfo && peerInfo.username ? { ...existing.peer, ...peerInfo, id: numPeerId } : existing.peer,
+      lastMessage: msg,
+      unreadCount: nextUnread,
+    };
+    state.dmConversations.splice(idx, 1);
+    state.dmConversations.unshift(updated);
+  } else {
+    const fallbackPeer = (state.dmActivePeer && Number(state.dmActivePeer.id) === numPeerId)
+      ? state.dmActivePeer
+      : (peerInfo || { id: numPeerId, username: `user_${numPeerId}`, bio: '' });
+    state.dmConversations.unshift({
+      peerId: numPeerId,
+      peer: {
+        id: numPeerId,
+        username: fallbackPeer.username || `user_${numPeerId}`,
+        bio: fallbackPeer.bio || '',
+      },
+      lastMessage: msg,
+      unreadCount: resetUnread ? 0 : (incrementUnread ? 1 : 0),
+      isBlockedByMe: Boolean(state.dmActivePeerId === numPeerId && state.dmIsBlockedByMe),
+      hasBlockedMe: Boolean(state.dmActivePeerId === numPeerId && state.dmHasBlockedMe),
+    });
+  }
+}
+
+function appendDmMessageIfNew(msg) {
+  if (!msg || msg.id == null) return false;
+  const key = String(msg.id);
+  const existingIdx = state.dmMessages.findIndex((m) => String(m.id) === key);
+  if (existingIdx >= 0) {
+    state.dmMessages[existingIdx] = { ...state.dmMessages[existingIdx], ...msg };
+    return false;
+  }
+  state.dmMessages.push(msg);
+  return true;
+}
+
+async function selectDmConversation(peerId, peerHint = null) {
+  const numPeerId = Number(peerId);
+  if (!Number.isFinite(numPeerId) || numPeerId <= 0) return;
+  const conv = state.dmConversations.find((c) => Number(c.peer?.id ?? c.peerId) === numPeerId);
+  state.dmActivePeerId = numPeerId;
+  state.dmActivePeer = (conv && conv.peer) || peerHint || { id: numPeerId, username: '' };
+  state.dmIsBlockedByMe = Boolean(conv && conv.isBlockedByMe);
+  state.dmHasBlockedMe = Boolean(conv && conv.hasBlockedMe);
+  state.dmError = '';
+  state.dmMobileThreadView = true;
+  syncDmMobileViewClass();
+  renderDmConversations();
+  renderDmChatHeader();
+  renderDmStatusAndComposer();
+  await loadDmMessages(numPeerId);
+  const input = $('dm-input');
+  if (input && !input.disabled && typeof input.focus === 'function') {
+    input.focus();
+  }
+}
+
+async function loadDmMessages(peerId) {
+  if (!state.authenticated || !state.user) return;
+  const numPeerId = Number(peerId);
+  const seq = ++state.dmMsgsSeq;
+  state.dmMsgsLoading = true;
+  state.dmMessages = [];
+  state.dmHasMore = false;
+  renderDmMessages({ stickToBottom: false });
+
+  try {
+    const result = await api(`/api/dm/conversations/${encodeURIComponent(numPeerId)}/messages`);
+    if (seq !== state.dmMsgsSeq || !state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.dmError = formatServerError(result.data, '加载私信记录失败');
+      return;
+    }
+    if (result.data.peer) state.dmActivePeer = result.data.peer;
+    state.dmMessages = Array.isArray(result.data.messages) ? result.data.messages : [];
+    state.dmHasMore = Boolean(result.data.hasMore);
+    state.dmIsBlockedByMe = Boolean(result.data.isBlockedByMe);
+    state.dmHasBlockedMe = Boolean(result.data.hasBlockedMe);
+    state.dmError = '';
+
+    const conv = state.dmConversations.find((c) => Number(c.peer?.id ?? c.peerId) === numPeerId);
+    const hasUnread = Number(result.data.unreadCount || 0) > 0 || (conv && conv.unreadCount > 0);
+    if (hasUnread) {
+      markDmConversationRead(numPeerId);
+    }
+  } catch (_) {
+    if (seq !== state.dmMsgsSeq) return;
+    state.dmError = '网络请求失败，请稍后重试';
+  } finally {
+    if (seq === state.dmMsgsSeq) {
+      state.dmMsgsLoading = false;
+      renderDmChatHeader();
+      renderDmStatusAndComposer();
+      renderDmMessages({ stickToBottom: true });
+    }
+  }
+}
+
+async function loadOlderDmMessages() {
+  if (!state.authenticated || !state.user || state.dmActivePeerId == null) return;
+  if (state.dmMsgsLoadingMore || !state.dmHasMore || state.dmMessages.length === 0) return;
+  const peerId = Number(state.dmActivePeerId);
+  const oldestId = state.dmMessages[0] && state.dmMessages[0].id;
+  if (!oldestId) return;
+
+  const container = $('dm-messages');
+  const prevScrollHeight = container ? (container.scrollHeight || 0) : 0;
+  const prevScrollTop = container ? (container.scrollTop || 0) : 0;
+
+  state.dmMsgsLoadingMore = true;
+  renderDmMessages({ stickToBottom: false });
+
+  try {
+    const result = await api(`/api/dm/conversations/${encodeURIComponent(peerId)}/messages?beforeId=${encodeURIComponent(oldestId)}`);
+    if (!state.authenticated || Number(state.dmActivePeerId) !== peerId) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.dmError = formatServerError(result.data, '加载更早消息失败');
+      return;
+    }
+    const older = Array.isArray(result.data.messages) ? result.data.messages : [];
+    const seen = new Set(state.dmMessages.map((m) => String(m.id)));
+    const uniqueOlder = older.filter((m) => m && m.id != null && !seen.has(String(m.id)));
+    state.dmMessages = [...uniqueOlder, ...state.dmMessages];
+    state.dmHasMore = Boolean(result.data.hasMore);
+  } catch (_) {
+    state.dmError = '网络请求失败，请稍后重试';
+  } finally {
+    state.dmMsgsLoadingMore = false;
+    renderDmStatusAndComposer();
+    renderDmMessages({ stickToBottom: false });
+    if (container && typeof container.scrollHeight === 'number') {
+      const delta = container.scrollHeight - prevScrollHeight;
+      if (delta > 0) container.scrollTop = prevScrollTop + delta;
+    }
+  }
+}
+
+async function markDmConversationRead(peerId) {
+  if (!state.authenticated || !state.user) return;
+  const numPeerId = Number(peerId);
+  if (!Number.isFinite(numPeerId) || numPeerId <= 0) return;
+  try {
+    const result = await api(`/api/dm/conversations/${encodeURIComponent(numPeerId)}/read`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (!state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) return;
+    const conv = state.dmConversations.find((c) => Number(c.peer?.id ?? c.peerId) === numPeerId);
+    if (conv) conv.unreadCount = 0;
+    if (result.data && result.data.totalUnread !== undefined) {
+      setDmUnreadCount(result.data.totalUnread);
+    }
+    if (state.dmModalOpen) renderDmConversations();
+    broadcastRealtimeEvent('unread_sync', {
+      dmUnreadCount: state.dmUnreadCount,
+      conversationPeerId: numPeerId,
+      readAt: result.data && result.data.readAt ? result.data.readAt : new Date().toISOString(),
+    });
+  } catch (_) {
+    // Silent failure on mark read.
+  }
+}
+
+async function submitDmMessage(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (!state.authenticated || !state.user || state.dmActivePeerId == null) return;
+  if (state.dmSending || state.dmIsBlockedByMe || state.dmHasBlockedMe) return;
+
+  const input = $('dm-input');
+  if (!input) return;
+  const body = String(input.value || '').trim();
+  if (!body) return;
+
+  const peerId = Number(state.dmActivePeerId);
+  const clientMsgId = `dm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  state.dmSending = true;
+  state.dmError = '';
+  renderDmStatusAndComposer();
+
+  try {
+    const result = await api(`/api/dm/conversations/${encodeURIComponent(peerId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ body, clientMsgId }),
+    });
+    if (!state.authenticated || !state.user) return;
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.dmError = formatServerError(result.data, '发送私信失败，请稍后重试');
+      return;
+    }
+    input.value = '';
+    const msg = result.data && result.data.message;
+    if (msg) {
+      if (msg.id != null) recordSeenRealtimeEvent(`dm:id:${msg.id}`);
+      appendDmMessageIfNew(msg);
+      upsertDmConversationWithMessage(peerId, msg, state.dmActivePeer, { resetUnread: true });
+      broadcastRealtimeEvent('dm', { message: msg, peer: state.dmActivePeer, totalUnread: state.dmUnreadCount });
+    }
+    if (result.data && result.data.unreadCount !== undefined && result.data.totalUnread !== undefined) {
+      setDmUnreadCount(result.data.totalUnread);
+    }
+    renderDmConversations();
+    renderDmMessages({ stickToBottom: true });
+  } catch (_) {
+    state.dmError = '网络请求失败，请稍后重试';
+  } finally {
+    state.dmSending = false;
+    renderDmStatusAndComposer();
+    if (input && !input.disabled && typeof input.focus === 'function') {
+      input.focus();
+    }
+  }
+}
+
+async function toggleDmPeerBlock() {
+  if (!state.authenticated || !state.user || state.dmActivePeerId == null) return;
+  if (state.dmBlockInFlight) return;
+  const peerId = Number(state.dmActivePeerId);
+  const currentlyBlocked = Boolean(state.dmIsBlockedByMe);
+  state.dmBlockInFlight = true;
+  state.dmError = '';
+  renderDmChatHeader();
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(peerId)}/block`, currentlyBlocked
+      ? { method: 'DELETE' }
+      : { method: 'POST', body: JSON.stringify({ blocked: true }) });
+    if (result.status === 401) {
+      handleNotifUnauthorized();
+      return;
+    }
+    if (!result.ok) {
+      state.dmError = formatServerError(result.data, '拉黑操作失败，请稍后重试');
+      return;
+    }
+    const nextBlocked = Boolean(result.data && result.data.blocked !== undefined ? result.data.blocked : !currentlyBlocked);
+    syncPeerBlockStateInDm(peerId, nextBlocked);
+    if (state.profileData && Number(state.profileData.id) === peerId) {
+      state.profileData.isBlockedByMe = nextBlocked;
+      renderProfileHeader();
+    }
+  } catch (_) {
+    state.dmError = '网络请求失败，请稍后重试';
+  } finally {
+    state.dmBlockInFlight = false;
+    renderDmChatHeader();
+    renderDmStatusAndComposer();
+  }
+}
+
+function renderDmConversations() {
+  const listEl = $('dm-conv-list');
+  if (!listEl) return;
+
+  if (state.dmConvsLoading && state.dmConversations.length === 0) {
+    listEl.innerHTML = '<div class="dm-empty-state">加载会话中...</div>';
+    return;
+  }
+  if (state.dmConversations.length === 0) {
+    listEl.innerHTML = '<div class="dm-empty-state">暂无私信会话<br>可在作者主页点击「发私信」发起对话</div>';
+    return;
+  }
+
+  listEl.innerHTML = state.dmConversations.map((conv) => {
+    const peer = conv.peer || {};
+    const peerId = Number(peer.id ?? conv.peerId);
+    const active = state.dmActivePeerId != null && Number(state.dmActivePeerId) === peerId;
+    const username = peer.username || `user_${peerId}`;
+    const lastBody = conv.lastMessage && conv.lastMessage.body ? String(conv.lastMessage.body) : '';
+    const lastTime = conv.lastMessage && conv.lastMessage.createdAt ? formatDate(conv.lastMessage.createdAt) : '';
+    const unread = Math.max(0, Number(conv.unreadCount) || 0);
+    const unreadHtml = unread > 0
+      ? `<span class="dm-conv-unread">${unread > 99 ? '99+' : unread}</span>`
+      : '';
+    return (
+      `<button class="dm-conv-item${active ? ' is-active' : ''}" type="button" data-testid="dm-conv-item" data-peer-id="${escapeAttr(peerId)}">` +
+      `<span class="dm-conv-avatar" aria-hidden="true">${getAvatarInitial(username)}</span>` +
+      '<span class="dm-conv-main">' +
+      '<span class="dm-conv-top">' +
+      `<span class="dm-conv-name">@${safeText(username)}</span>` +
+      `<span class="dm-conv-time">${safeText(lastTime)}</span>` +
+      '</span>' +
+      '<span class="dm-conv-bottom">' +
+      `<span class="dm-conv-preview">${safeText(lastBody || '暂无消息')}</span>` +
+      unreadHtml +
+      '</span>' +
+      '</span>' +
+      '</button>'
+    );
+  }).join('');
+}
+
+function renderDmChatHeader() {
+  const nameEl = $('dm-peer-name');
+  const bioEl = $('dm-peer-bio');
+  const blockBtn = $('dm-block-btn');
+  const peer = state.dmActivePeer;
+  if (!peer || state.dmActivePeerId == null) {
+    if (nameEl) nameEl.textContent = '选择会话';
+    if (bioEl) bioEl.textContent = '';
+    if (blockBtn) blockBtn.hidden = true;
+    return;
+  }
+  if (nameEl) nameEl.textContent = `@${peer.username || ''}`;
+  if (bioEl) bioEl.textContent = peer.bio ? String(peer.bio) : '';
+  if (blockBtn) {
+    blockBtn.hidden = false;
+    blockBtn.disabled = Boolean(state.dmBlockInFlight);
+    blockBtn.classList.toggle('is-blocked', Boolean(state.dmIsBlockedByMe));
+    blockBtn.setAttribute('aria-pressed', String(Boolean(state.dmIsBlockedByMe)));
+    blockBtn.textContent = state.dmIsBlockedByMe ? '已拉黑' : '拉黑';
+  }
+}
+
+function renderDmStatusAndComposer() {
+  const bannerEl = $('dm-status-banner');
+  const formEl = $('dm-form');
+  const inputEl = $('dm-input');
+  const sendBtn = $('dm-send-btn');
+
+  let notice = state.dmError || '';
+  if (!notice && state.dmActivePeerId != null) {
+    if (state.dmIsBlockedByMe) notice = '你已拉黑对方，解除拉黑后可继续发送私信';
+    else if (state.dmHasBlockedMe) notice = '对方已设置拒收你的私信';
+  }
+  if (bannerEl) {
+    bannerEl.textContent = notice;
+    bannerEl.hidden = !notice;
+  }
+
+  const hasPeer = state.dmActivePeerId != null;
+  if (formEl) formEl.hidden = !hasPeer;
+  const blocked = Boolean(state.dmIsBlockedByMe || state.dmHasBlockedMe);
+  if (inputEl) {
+    inputEl.disabled = !hasPeer || blocked || Boolean(state.dmSending);
+  }
+  if (sendBtn) {
+    sendBtn.disabled = !hasPeer || blocked || Boolean(state.dmSending);
+    sendBtn.textContent = state.dmSending ? '发送中...' : '发送';
+  }
+}
+
+function renderDmMessages({ stickToBottom = false } = {}) {
+  const container = $('dm-messages');
+  if (!container) return;
+
+  if (state.dmActivePeerId == null) {
+    container.innerHTML = '<div class="dm-empty-state">在左侧选择一个会话，或从作者主页发起私信</div>';
+    return;
+  }
+  if (state.dmMsgsLoading && state.dmMessages.length === 0) {
+    container.innerHTML = '<div class="dm-empty-state">加载消息中...</div>';
+    return;
+  }
+  if (state.dmMessages.length === 0) {
+    container.innerHTML = '<div class="dm-empty-state">还没有消息，发送第一条私信开始交流</div>';
+    return;
+  }
+
+  const myId = state.user && state.user.id != null ? Number(state.user.id) : null;
+  const moreHtml = state.dmHasMore
+    ? `<div class="dm-load-more-wrap"><button class="btn btn-outline dm-load-more-btn" type="button" data-testid="dm-load-more-btn"${state.dmMsgsLoadingMore ? ' disabled' : ''}>${state.dmMsgsLoadingMore ? '加载中...' : '加载更早消息'}</button></div>`
+    : '';
+
+  const rowsHtml = state.dmMessages.map((msg) => {
+    const isMine = myId != null && Number(msg.senderId) === myId;
+    const timeText = formatTime(msg.createdAt);
+    const receiptHtml = isMine && msg.readAt
+      ? '<span class="dm-msg-receipt" data-testid="dm-msg-receipt">已读</span>'
+      : '';
+    return (
+      `<div class="dm-msg-row ${isMine ? 'is-mine' : 'is-peer'}" data-testid="dm-msg-row" data-msg-id="${escapeAttr(msg.id)}">` +
+      `<div class="dm-msg-bubble">${safeText(msg.body || '')}</div>` +
+      `<div class="dm-msg-meta"><span>${safeText(timeText)}</span>${receiptHtml}</div>` +
+      '</div>'
+    );
+  }).join('');
+
+  container.innerHTML = moreHtml + rowsHtml;
+  if (stickToBottom && typeof container.scrollHeight === 'number') {
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+/* ---------- Wave 3 (F20): Search DSL Helper Chips ---------- */
+function insertSearchDslSnippet(snippet) {
+  const input = els.searchInput || $('search-input');
+  if (!input || !snippet) return;
+  const current = String(input.value || '');
+  const needsSpace = current.length > 0 && !/\s$/.test(current);
+  const prefix = needsSpace ? `${current} ` : current;
+  let nextValue;
+  let caretStart;
+  let caretEnd;
+
+  if (snippet === 'from:@') {
+    nextValue = `${prefix}from:@`;
+    caretStart = nextValue.length;
+    caretEnd = nextValue.length;
+  } else if (snippet === '"精确短语"') {
+    nextValue = `${prefix}"精确短语"`;
+    caretStart = prefix.length + 1;
+    caretEnd = nextValue.length - 1;
+  } else {
+    nextValue = `${prefix}${snippet} `;
+    caretStart = nextValue.length;
+    caretEnd = nextValue.length;
+  }
+
+  input.value = nextValue;
+  updateSearchClear();
+  if (typeof input.focus === 'function') input.focus();
+  if (typeof input.setSelectionRange === 'function') {
+    try {
+      input.setSelectionRange(caretStart, caretEnd);
+    } catch (_) {
+      // Ignore selection range errors on unsupported inputs.
+    }
+  }
+
+  if (snippet === 'from:@') {
+    handleMentionInputChange(input);
+  } else if (snippet !== '"精确短语"') {
+    clearTimeout(searchTimer);
+    applySearch(input.value);
+  }
+}
+
+/* ---------- Wave 3 (F20): Cursor-Following @user / #tag Live Autocomplete ---------- */
+const mentionComposingInputs = new WeakSet();
+let mentionMirrorEl = null;
+
+function isMentionImeComposing(inputEl, event) {
+  if (inputEl && mentionComposingInputs.has(inputEl)) return true;
+  if (!event) return false;
+  return Boolean(event.isComposing === true || event.keyCode === 229 || event.which === 229);
+}
+
+function getMentionPopoverEl() {
+  let el = els.mentionAutocomplete || $('mention-autocomplete');
+  if (!el && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    el = document.createElement('div');
+    el.id = 'mention-autocomplete';
+    el.className = 'mention-autocomplete';
+    el.setAttribute('data-testid', 'mention-autocomplete');
+    el.setAttribute('role', 'listbox');
+    el.setAttribute('aria-label', '自动补全建议');
+    el.hidden = true;
+    if (document.body && typeof document.body.appendChild === 'function') {
+      document.body.appendChild(el);
+    }
+    els.mentionAutocomplete = el;
+  }
+  return el;
+}
+
+function detectMentionToken(inputEl) {
+  if (!inputEl) return null;
+  const value = String(inputEl.value || '');
+  const rawCaret = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : value.length;
+  const caret = Math.max(0, Math.min(rawCaret, value.length));
+  const before = value.slice(0, caret);
+
+  if (inputEl.id === 'search-input') {
+    const fromMatch = before.match(/(?:^|\s)(from:@)([^\s@#]{0,32})$/i);
+    if (fromMatch) {
+      const query = fromMatch[2] || '';
+      return {
+        trigger: '@',
+        query,
+        start: caret - query.length - 1,
+        end: caret,
+        hasFromPrefix: true,
+      };
+    }
+  }
+
+  const match = before.match(/(?:^|[\s([{"'（【「，。、；：！？,;:!?])([@#])([^\s@#]{0,32})$/);
+  if (!match) return null;
+  const trigger = match[1];
+  const query = match[2] || '';
+  return {
+    trigger,
+    query,
+    start: caret - query.length - 1,
+    end: caret,
+    hasFromPrefix: false,
+  };
+}
+
+function closeMentionAutocomplete() {
+  if (state.mentionDebounceTimer != null) {
+    clearTimeout(state.mentionDebounceTimer);
+    state.mentionDebounceTimer = null;
+  }
+  if (state.mentionAbortController) {
+    try {
+      state.mentionAbortController.abort();
+    } catch (_) {
+      // Ignore abort errors.
+    }
+    state.mentionAbortController = null;
+  }
+  state.mentionSeq += 1;
+  const prevInput = state.mentionInputEl;
+  state.mentionOpen = false;
+  state.mentionInputEl = null;
+  state.mentionTrigger = '';
+  state.mentionQuery = '';
+  state.mentionItems = [];
+  state.mentionActiveIndex = 0;
+
+  if (prevInput && typeof prevInput.removeAttribute === 'function') {
+    prevInput.removeAttribute('aria-activedescendant');
+  }
+  const popover = getMentionPopoverEl();
+  if (popover) {
+    popover.hidden = true;
+    popover.innerHTML = '';
+  }
+}
+
+function measureCaretCoordinates(inputEl, caretIndex) {
+  if (typeof window === 'undefined' || !inputEl || typeof inputEl.getBoundingClientRect !== 'function') {
+    return { x: 12, top: 64, bottom: 92 };
+  }
+  const rect = inputEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)) {
+    return { x: 12, top: 64, bottom: 92 };
+  }
+
+  const fallbackBottom = Number.isFinite(rect.bottom) ? rect.bottom : (rect.top + 36);
+  if (typeof window.getComputedStyle !== 'function' || typeof document.createElement !== 'function') {
+    return { x: rect.left, top: rect.top, bottom: fallbackBottom };
+  }
+
+  try {
+    if (!mentionMirrorEl) {
+      mentionMirrorEl = document.createElement('div');
+      mentionMirrorEl.style.position = 'fixed';
+      mentionMirrorEl.style.visibility = 'hidden';
+      mentionMirrorEl.style.pointerEvents = 'none';
+      mentionMirrorEl.style.top = '-9999px';
+      mentionMirrorEl.style.left = '-9999px';
+      mentionMirrorEl.style.overflow = 'hidden';
+      if (document.body && typeof document.body.appendChild === 'function') {
+        document.body.appendChild(mentionMirrorEl);
+      }
+    }
+    const cs = window.getComputedStyle(inputEl);
+    const props = [
+      'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight',
+      'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+      'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+      'boxSizing', 'tabSize', 'textTransform', 'textIndent',
+    ];
+    props.forEach((prop) => {
+      if (cs[prop] !== undefined) mentionMirrorEl.style[prop] = cs[prop];
+    });
+    const isTextarea = String(inputEl.tagName || '').toUpperCase() === 'TEXTAREA';
+    mentionMirrorEl.style.whiteSpace = isTextarea ? 'pre-wrap' : 'pre';
+    mentionMirrorEl.style.wordWrap = isTextarea ? 'break-word' : 'normal';
+    mentionMirrorEl.style.width = isTextarea ? `${rect.width}px` : 'auto';
+
+    const value = String(inputEl.value || '');
+    const safeIdx = Math.max(0, Math.min(caretIndex, value.length));
+    mentionMirrorEl.textContent = value.slice(0, safeIdx);
+    const marker = document.createElement('span');
+    marker.textContent = value.slice(safeIdx, safeIdx + 1) || '\u200b';
+    mentionMirrorEl.appendChild(marker);
+
+    const fontSize = parseFloat(cs.fontSize) || 14;
+    const lineHeight = parseFloat(cs.lineHeight) || Math.round(fontSize * 1.45);
+    const rawX = rect.left + (marker.offsetLeft || 0) - (inputEl.scrollLeft || 0);
+    const rawTop = rect.top + (marker.offsetTop || 0) - (inputEl.scrollTop || 0);
+    const clampedX = Math.max(rect.left, Math.min(rawX, rect.right || (rect.left + 200)));
+    const clampedTop = Math.max(rect.top, Math.min(rawTop, fallbackBottom - lineHeight));
+    return {
+      x: clampedX,
+      top: clampedTop,
+      bottom: Math.min(fallbackBottom, clampedTop + lineHeight),
+    };
+  } catch (_) {
+    return { x: rect.left, top: rect.top, bottom: fallbackBottom };
+  }
+}
+
+function positionMentionAutocomplete() {
+  const popover = getMentionPopoverEl();
+  const inputEl = state.mentionInputEl;
+  if (!popover || !inputEl || !state.mentionOpen) return;
+
+  const viewportW = (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0)
+    ? window.innerWidth
+    : 1024;
+  const viewportH = (typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0)
+    ? window.innerHeight
+    : 768;
+
+  const coords = measureCaretCoordinates(inputEl, state.mentionTokenStart);
+  const popoverW = Math.min(popover.offsetWidth || 280, Math.max(180, viewportW - 24));
+  const popoverH = Math.min(popover.offsetHeight || 220, 260);
+  const left = Math.max(12, Math.min(coords.x, viewportW - popoverW - 12));
+
+  let top;
+  if (coords.bottom + 6 + popoverH <= viewportH - 12) {
+    top = coords.bottom + 6;
+  } else if (coords.top - 6 - popoverH >= 12) {
+    top = coords.top - popoverH - 6;
+  } else {
+    top = Math.max(12, viewportH - popoverH - 12);
+  }
+
+  popover.style.left = `${Math.round(left)}px`;
+  popover.style.top = `${Math.round(top)}px`;
+}
+
+function renderMentionAutocomplete() {
+  const popover = getMentionPopoverEl();
+  if (!popover) return;
+  if (!state.mentionOpen || !state.mentionItems.length) {
+    popover.hidden = true;
+    popover.innerHTML = '';
+    return;
+  }
+
+  const isUser = state.mentionTrigger === '@';
+  popover.innerHTML = state.mentionItems.map((item, idx) => {
+    const active = idx === state.mentionActiveIndex;
+    const optionId = `mention-ac-opt-${idx}`;
+    const label = isUser ? `@${item.username || ''}` : `#${item.name || ''}`;
+    const sub = isUser
+      ? (item.bio ? String(item.bio) : `${Math.max(0, Number(item.postCount) || 0)} 篇笔记`)
+      : `${Math.max(0, Number(item.count) || 0)} 篇`;
+    return (
+      `<button class="mention-ac-item${active ? ' is-active' : ''}" type="button" id="${optionId}" role="option" aria-selected="${active}" data-testid="mention-ac-item" data-index="${idx}">` +
+      '<span class="mention-ac-main">' +
+      `<span class="mention-ac-label">${safeText(label)}</span>` +
+      '</span>' +
+      `<span class="mention-ac-sub">${safeText(sub)}</span>` +
+      '</button>'
+    );
+  }).join('');
+
+  popover.hidden = false;
+  if (state.mentionInputEl && typeof state.mentionInputEl.setAttribute === 'function') {
+    state.mentionInputEl.setAttribute('aria-activedescendant', `mention-ac-opt-${state.mentionActiveIndex}`);
+  }
+  positionMentionAutocomplete();
+
+  const activeEl = popover.querySelector && popover.querySelector('.mention-ac-item.is-active');
+  if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+    try {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    } catch (_) {
+      // Ignore scrollIntoView errors in mocked environments.
+    }
+  }
+}
+
+function applyMentionSelection(index) {
+  const inputEl = state.mentionInputEl;
+  const item = state.mentionItems[index];
+  if (!inputEl || !item) {
+    closeMentionAutocomplete();
+    return;
+  }
+
+  const value = String(inputEl.value || '');
+  const start = Math.max(0, Math.min(state.mentionTokenStart, value.length));
+  const end = Math.max(start, Math.min(state.mentionTokenEnd, value.length));
+  const isSearch = inputEl.id === 'search-input';
+  let insertion = '';
+
+  if (state.mentionTrigger === '@') {
+    const username = String(item.username || '').trim();
+    if (isSearch) {
+      insertion = state.mentionHasFromPrefix ? `@${username} ` : `from:@${username} `;
+    } else {
+      insertion = `@${username} `;
+    }
+  } else {
+    const tagName = String(item.name || '').trim();
+    insertion = isSearch ? `tag:${tagName} ` : `#${tagName} `;
+  }
+
+  const nextValue = value.slice(0, start) + insertion + value.slice(end);
+  const nextCaret = start + insertion.length;
+  inputEl.value = nextValue;
+
+  closeMentionAutocomplete();
+  if (typeof inputEl.focus === 'function') inputEl.focus();
+  if (typeof inputEl.setSelectionRange === 'function') {
+    try {
+      inputEl.setSelectionRange(nextCaret, nextCaret);
+    } catch (_) {
+      // Ignore selection range errors.
+    }
+  }
+
+  if (inputEl.id === 'search-input') {
+    updateSearchClear();
+    clearTimeout(searchTimer);
+    closeSearchDropdown();
+    applySearch(inputEl.value, { recordHistory: true });
+  } else if (inputEl.id === 'compose-content') {
+    const counter = $('compose-content-counter');
+    if (counter) counter.textContent = `${inputEl.value.length} / 20000`;
+    saveComposeDraft();
+  }
+}
+
+async function fetchMentionSuggestions(inputEl, token, seq) {
+  if (state.mentionAbortController) {
+    try {
+      state.mentionAbortController.abort();
+    } catch (_) {
+      // Ignore abort errors.
+    }
+    state.mentionAbortController = null;
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  state.mentionAbortController = controller;
+
+  const endpoint = token.trigger === '@'
+    ? `/api/suggest/users?q=${encodeURIComponent(token.query)}&limit=${MENTION_LIMIT}`
+    : `/api/suggest/tags?q=${encodeURIComponent(token.query)}&limit=${MENTION_LIMIT}`;
+
+  try {
+    const opts = controller ? { signal: controller.signal } : {};
+    const result = await api(endpoint, opts);
+    if (seq !== state.mentionSeq) return;
+    if (!result.ok || !result.data) {
+      closeMentionAutocomplete();
+      return;
+    }
+    const items = token.trigger === '@'
+      ? (Array.isArray(result.data.users) ? result.data.users : [])
+      : (Array.isArray(result.data.tags) ? result.data.tags : []);
+    if (items.length === 0) {
+      closeMentionAutocomplete();
+      return;
+    }
+    state.mentionOpen = true;
+    state.mentionInputEl = inputEl;
+    state.mentionTrigger = token.trigger;
+    state.mentionQuery = token.query;
+    state.mentionTokenStart = token.start;
+    state.mentionTokenEnd = token.end;
+    state.mentionHasFromPrefix = Boolean(token.hasFromPrefix);
+    state.mentionItems = items.slice(0, MENTION_LIMIT);
+    state.mentionActiveIndex = 0;
+    renderMentionAutocomplete();
+  } catch (_) {
+    if (seq === state.mentionSeq) {
+      closeMentionAutocomplete();
+    }
+  }
+}
+
+function handleMentionInputChange(inputEl, event = null) {
+  if (!inputEl || isMentionImeComposing(inputEl, event)) return;
+  const token = detectMentionToken(inputEl);
+  if (!token) {
+    if (state.mentionOpen && state.mentionInputEl === inputEl) {
+      closeMentionAutocomplete();
+    }
+    return;
+  }
+  if (state.mentionDebounceTimer != null) {
+    clearTimeout(state.mentionDebounceTimer);
+    state.mentionDebounceTimer = null;
+  }
+  const seq = ++state.mentionSeq;
+  state.mentionInputEl = inputEl;
+  state.mentionTrigger = token.trigger;
+  state.mentionQuery = token.query;
+  state.mentionTokenStart = token.start;
+  state.mentionTokenEnd = token.end;
+  state.mentionHasFromPrefix = Boolean(token.hasFromPrefix);
+
+  state.mentionDebounceTimer = setTimeout(() => {
+    state.mentionDebounceTimer = null;
+    if (seq !== state.mentionSeq || isMentionImeComposing(inputEl, null)) return;
+    fetchMentionSuggestions(inputEl, token, seq);
+  }, MENTION_DEBOUNCE_MS);
+}
+
+function bindMentionAutocomplete() {
+  const inputIds = ['compose-content', 'comment-input', 'search-input'];
+  inputIds.forEach((id) => {
+    const inputEl = $(id);
+    if (!inputEl) return;
+
+    inputEl.addEventListener('compositionstart', () => {
+      mentionComposingInputs.add(inputEl);
+      if (state.mentionDebounceTimer != null) {
+        clearTimeout(state.mentionDebounceTimer);
+        state.mentionDebounceTimer = null;
+      }
+      if (state.mentionOpen) closeMentionAutocomplete();
+    });
+    inputEl.addEventListener('compositionend', () => {
+      mentionComposingInputs.delete(inputEl);
+      handleMentionInputChange(inputEl);
+    });
+    inputEl.addEventListener('input', (e) => {
+      handleMentionInputChange(inputEl, e);
+    });
+    inputEl.addEventListener('click', (e) => {
+      handleMentionInputChange(inputEl, e);
+    });
+    inputEl.addEventListener('keyup', (e) => {
+      if (isMentionImeComposing(inputEl, e)) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+        handleMentionInputChange(inputEl, e);
+      }
+    });
+    inputEl.addEventListener('keydown', (e) => {
+      if (!state.mentionOpen || state.mentionInputEl !== inputEl) return;
+      if (isMentionImeComposing(inputEl, e)) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        state.mentionActiveIndex = (state.mentionActiveIndex + 1) % state.mentionItems.length;
+        renderMentionAutocomplete();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        state.mentionActiveIndex = (state.mentionActiveIndex - 1 + state.mentionItems.length) % state.mentionItems.length;
+        renderMentionAutocomplete();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        applyMentionSelection(state.mentionActiveIndex);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        closeMentionAutocomplete();
+      }
+    });
+    inputEl.addEventListener('blur', () => {
+      if (state.mentionOpen && state.mentionInputEl === inputEl) {
+        closeMentionAutocomplete();
+      }
+    });
+  });
+
+  const popover = getMentionPopoverEl();
+  if (popover) {
+    popover.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    popover.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('[data-testid="mention-ac-item"]')
+        : null;
+      if (!btn) return;
+      const idx = Number(btn.dataset.index);
+      if (Number.isFinite(idx)) {
+        applyMentionSelection(idx);
+      }
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!state.mentionOpen) return;
+    const target = e.target;
+    if (target === state.mentionInputEl) return;
+    if (target && typeof target.closest === 'function' && target.closest('#mention-autocomplete')) return;
+    closeMentionAutocomplete();
   });
 }
 
